@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const API = 'https://fapi.bitunix.com';
 const BINANCE = 'https://fapi.binance.com/fapi/v1';
 const positive = value => Number.isFinite(value) && value > 0;
+export const BITUNIX_MIN_GAP_BPS = 100;
 
 async function getJson(url) {
   const reply = await fetch(url, { signal: AbortSignal.timeout(8000), redirect: 'error' });
@@ -135,7 +136,8 @@ export function normalizeBook(message, at) {
   return { at, exchangeMs: message.ts, ask, bid, askQty, bidQty, levels: { asks, bids } };
 }
 
-export function planEntry({ signal, snapshot, rule, notionalUsdt, baseQuantity, sizePrice, minGapBps = 70, limitShare = .5 }) {
+export function planEntry({ signal, snapshot, rule, notionalUsdt, baseQuantity, sizePrice,
+  minGapBps = BITUNIX_MIN_GAP_BPS, limitShare = .5 }) {
   const reject = reason => ({ reason });
   if (!snapshot.usable || !['buy', 'sell'].includes(signal.side)) return reject('quote_not_usable');
   if (snapshot.targetMs - signal.at.wallMs > 500) return reject('signal_stale');

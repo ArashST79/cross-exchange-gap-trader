@@ -9,7 +9,7 @@ The runner starts from [the saved symbols](../src/saved-pairs.json). It checks b
 ## Signal and order price
 
 1. Use Binance futures aggregate trades. A move of at least 60 basis points in a 100 ms exchange-time window produces a buy or sell signal. A Binance aggregate-trade ID gap resets the short move window. The same pair has a two-second signal cooldown.
-2. Compare the Binance last price with the executable Bitunix touch. For a buy, use the ask and calculate `10,000 × (Binance / ask − 1)`. For a sell, use the bid and calculate `10,000 × (1 − Binance / bid)`. Require at least 70 bps, valid uncrossed books, and current exchange and local receipt timestamps.
+2. Compare the Binance last price with the executable Bitunix touch. For a buy, use the ask and calculate `10,000 × (Binance / ask − 1)`. For a sell, use the bid and calculate `10,000 × (1 − Binance / bid)`. Require at least 100 bps, valid uncrossed books, and current exchange and local receipt timestamps.
 3. Require Bitunix spread at or below about one quarter of the absolute Binance move, rounded in bps and bounded by 15 and 30 bps. For entry, local age on both venues is at most 500 ms, the Binance trade may be no more than 1,000 ms old, and the Bitunix book no more than 750 ms old. Reject a signal older than 500 ms at dispatch.
 4. Set the Bitunix limit halfway between Binance and the Bitunix ask for a buy or bid for a sell. Round a buy down and a sell up to the supported precision. Reject if the rounded order is no longer marketable or the displayed depth within the limit cannot cover the proposed size.
 5. Recompute the plan immediately before dispatch. A skip sends no order and spends no order-attempt cooldown. A sent order starts an independently randomized 19.7–20.3 second cooldown.

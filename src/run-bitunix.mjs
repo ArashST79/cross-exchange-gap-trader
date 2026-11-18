@@ -5,7 +5,7 @@ import { finished } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { clock, Market, Signals } from './strategy.mjs';
-import { normalizeBook, planEntry, validateUniverse } from './bitunix/market.mjs';
+import { BITUNIX_MIN_GAP_BPS, normalizeBook, planEntry, validateUniverse } from './bitunix/market.mjs';
 import { checkAccount } from './bitunix/account-check.mjs';
 import { accountExposure, BITUNIX_ACTION_JITTER_MS, BITUNIX_GTC_CANCEL_MS, BITUNIX_STOP_BPS,
   drawActionDelayMs, drawOrderValue, planLiveEntry, planScheduledEntry, readLeverage, readSizingBalance, savedSizing, tradeOnce } from './bitunix/live.mjs';
@@ -38,7 +38,7 @@ if (duration === '--check-account') {
 }
 const seconds = Number(duration);
 const moveThresholdBps = Number(process.env.BITUNIX_MOVE_BPS ?? 60);
-const minGapBps = Number(process.env.BITUNIX_MIN_GAP_BPS ?? 70);
+const minGapBps = Number(process.env.BITUNIX_MIN_GAP_BPS ?? BITUNIX_MIN_GAP_BPS);
 const notionalUsdt = Number(process.env.BITUNIX_OBSERVATION_SIZE_USDT ?? 100);
 if (!/^\d+$/.test(duration) || ![moveThresholdBps, minGapBps, notionalUsdt]
   .every(value => Number.isFinite(value) && value > 0)) throw Error('invalid monitor settings');
