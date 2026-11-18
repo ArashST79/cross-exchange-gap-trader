@@ -1,0 +1,31 @@
+# Strategy and execution rules
+
+## Universe and inputs
+
+The runner starts from [the saved symbols](../src/saved-pairs.json). It checks both exchanges' current USDT perpetual listings and Bitunix contract precision, minimum size, maximum limit volume, and trading status. In continuous mode it adds up to ten positive and ten negative 24-hour movers from Binance, refreshed hourly. Ten more contracts are ranked by absolute close-to-close change over the latest ten completed one-minute intervals, refreshed every ten minutes. The sets are deduplicated. Ranking runs in a worker. The saved, daily-mover and short-window feeds use their own WebSocket connections. Membership changes wait for an idle lifecycle, and new pairs need fresh data and verified leverage before entry.
+
+## Signal and order price
+
+1. Use Binance futures aggregate trades. A move of at least 60 basis points in a 100 ms exchange-time window produces a buy or sell signal. A Binance aggregate-trade ID gap resets the short move window. The same pair has a two-second signal cooldown.
+2. Compare the Binance last price with the executable Bitunix touch. For a buy, use the ask and calculate `10,000 × (Binance / ask − 1)`. For a sell, use the bid and calculate `10,000 × (1 − Binance / bid)`. Require at least 70 bps, valid uncrossed books, and current exchange and local receipt timestamps.
+3. Require Bitunix spread at or below about one quarter of the absolute Binance move, rounded in bps and bounded by 15 and 30 bps. For entry, local age on both venues is at most 500 ms, the Binance trade may be no more than 1,000 ms old, and the Bitunix book no more than 750 ms old. Reject a signal older than 500 ms at dispatch.
+4. Set the Bitunix limit halfway between Binance and the Bitunix ask for a buy or bid for a sell. Round a buy down and a sell up to the supported precision. Reject if the rounded order is no longer marketable or the displayed depth within the limit cannot cover the proposed size.
+5. Recompute the plan immediately before dispatch. A skip sends no order and spends no order-attempt cooldown. A sent order starts the 20-second minimum between attempts.
+
+Example: Binance last is 101.00 and Bitunix ask is 100.00. A buy IOC can pay up to 100.50. It takes available quantity at 100.50 or less and cancels the unfilled remainder immediately. A sell IOC has the corresponding price floor. The order cannot earn a gap by itself. This runner opens exposure only on Bitunix.
+
+## Sizing and settlement
+
+In continuous mode the runner draws a target uniformly from 70–100% of available USDT margin and multiplies it by the contract's verified leverage at or below 10×. It checks single, long, short and general leverage settings. The current configuration has no fixed USDT notional cap. It still rounds down to exchange quantity precision and respects contract sizes and visible depth. Short sizing uses the displayed bid so the proposed quantity stays within its size budget at that reference. Exchange fills, fees and available balance may differ from these estimates. The runner refreshes its sizing balance after a verified close.
+
+An HTTP acknowledgment does not prove a fill. The adapter correlates the exact venue order ID with terminal status and cumulative executed quantity, and joins deal rows by order ID. A confirmed zero-fill IOC returns the bot to waiting. A partial fill starts exit management for the executed quantity. A lost acknowledgment after dispatch keeps exposure unresolved and blocks another entry. A browser error before dispatch is recorded separately. The web adapter does not blindly retry order writes.
+
+## Exit
+
+The first confirmed fill observation starts the holding clock. A software stop triggers on an estimated loss of 150 bps including fees, using executable Bitunix depth and a 6 bps per-side fee assumption for the trigger calculation. A position may hit the stop before the normal minimum hold. The position-scoped close uses the exact Bitunix position ID and is followed by fresh account checks. Actual transaction fees and realized P&L come from position history when available.
+
+For a reverse-gap exit, compare bid with bid on a long and ask with ask on a short. The threshold is 60 bps through the first ten minutes and 15 bps thereafter. A random draw gives half the trades a 10-second minimum before a reverse-gap exit and the other half a ten-minute gate. The independently drawn maximum hold ranges from 5 to 20 minutes, skewed toward the longer end. After a verified close the runner waits 60 seconds before another entry.
+
+## Accounting
+
+The dispatch gap uses Bitunix's executable bid or ask, so entry spread is reflected. Retained gap substitutes the actual Bitunix entry fill price for that touch while holding the Binance dispatch reference fixed. It captures the effect of entry slippage. Fee costs, exit slippage, estimated exit-book spread and depth cost, and realized P&L are tracked separately. A high retained gap can coexist with a realized loss because the strategy holds one unhedged Bitunix position and exit prices can move.

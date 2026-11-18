@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>BTCC Execution Monitor</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="top">
+      <div class="identity">
+        <span class="mark" aria-hidden="true">↗</span>
+        <div><div class="venue">BINANCE <span>→</span> BTCC</div><h1>Execution monitor</h1></div>
+      </div>
+      <div class="status"><span id="health" class="badge"><i></i>Connecting</span><span id="updated" class="muted">Local · Read-only</span></div>
+    </header>
+
+    <div class="toolbar">
+      <div class="context"><span id="symbolCount">—</span><span id="bookRate">—</span><span id="strategy">—</span></div>
+      <div class="filters">
+        <label>Window <select id="filterTime"><option value="all">Recent sessions</option><option value="current">Current session</option><option value="hour">Last hour</option></select></label>
+        <label>Pair <select id="filterSymbol"><option value="all">All pairs</option></select></label>
+      </div>
+    </div>
+
+    <section class="metrics" aria-label="Performance summary">
+      <article class="metric"><span>Signals</span><strong id="signals">—</strong><small id="signalDetail">Recorded by the runner</small></article>
+      <article class="metric"><span>Median gap captured</span><strong id="captured">—</strong><small id="captureDetail">Against the Binance price at decision</small></article>
+      <article class="metric"><span>Signal → fetch</span><strong id="dispatch">—</strong><small id="dispatchDetail">Latest timing format</small></article>
+      <article class="metric"><span>Order HTTP round trip</span><strong id="http">—</strong><small id="httpDetail">Venue response timing</small></article>
+    </section>
+
+    <section class="panels">
+      <article class="panel gap-panel">
+        <div class="panel-head"><div><h2>Gap at decision and after slippage</h2><p>Each pair of points represents an entry attempt. Click a point to inspect it.</p></div><span class="unit">BPS</span></div>
+        <div id="chartEmpty" class="empty" hidden>No entry attempts in this view.</div>
+        <canvas id="chart" aria-label="Entry gap compared with the gap remaining at the fill price"></canvas>
+        <div class="legend"><span><i></i>Gap at decision</span><span><i></i>Gap captured vs. decision reference</span></div>
+      </article>
+      <article class="panel">
+        <div class="panel-head"><div><h2>Why signals were skipped</h2><p>A signal can have several reasons.</p></div></div>
+        <div id="reasons" class="reasons"></div>
+      </article>
+    </section>
+
+    <section class="panel journal">
+      <div class="panel-head tab-head">
+        <div><h2>Activity journal</h2><p id="journalHint">Newest first · UTC</p></div>
+        <div class="tabs" role="group" aria-label="Journal view">
+          <button type="button" data-tab="signals" aria-pressed="true">Signals</button>
+          <button type="button" data-tab="attempts" aria-pressed="false">Orders &amp; fills</button>
+        </div>
+      </div>
+      <div id="detail" class="detail" hidden></div>
+      <div class="scroll"><table><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
+      <div id="tableEmpty" class="empty" hidden>No journal rows match these filters.</div>
+      <footer><span id="rowCount"></span><button type="button" id="more" hidden>Show more</button></footer>
+    </section>
+    <p class="note">Gap captured compares the actual BTCC fill price with the Binance reference at decision time. It excludes fees. Execution-time gap requires a verified fill timestamp and matching Binance quote.</p>
+  </main>
+</body>
+</html>

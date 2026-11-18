@@ -1,0 +1,12 @@
+{
+  "name": "bitunix-gap-trader",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18.0" },
+  "scripts": {
+    "test": "node --test src/bitunix/live.test.mjs src/bitunix/ioc-safety.test.mjs",
+    "monitor": "node src/run-bitunix.mjs",
+    "dashboard": "node src/dashboard/dashboard.mjs"
+  }
+}
