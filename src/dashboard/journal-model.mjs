@@ -132,7 +132,10 @@ export function journalModel(files) {
           break;
         }
         case 'ioc_recovery':
-          if (active && active.orderId === row.orderId && !row.unresolved) active.status = row.filledAmount > 0 ? 'filled' : 'unfilled';
+          if (active?.symbol === row.symbol && (!active.orderId || active.orderId === row.orderId) && !row.unresolved) {
+            active.orderId = row.orderId;
+            active.status = row.status === 'NOT_SENT' ? 'skipped' : row.filledAmount > 0 ? 'filled' : 'unfilled';
+          }
           break;
         case 'position_confirmed':
           if (active?.symbol !== row.symbol) break;
@@ -181,7 +184,7 @@ export function journalModel(files) {
           if (active) active.status = 'unknown';
           break;
         case 'live_attempt_end':
-          if (active && row.outcome === 'flat') {
+          if (active && (row.outcome === 'flat' || row.outcome === 'flat_unprotected')) {
             active.flatConfirmed = true;
             active.status = 'closed';
           }

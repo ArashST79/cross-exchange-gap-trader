@@ -8,6 +8,18 @@ const validId = value => (typeof value === 'string' || Number.isSafeInteger(valu
   /^[1-9][0-9]*$/.test(String(value));
 export const savedSizing = { leverage: 10, marginMinShare: 0.70, marginMaxShare: 1 };
 export const BITUNIX_STOP_BPS = 150;
+export const BITUNIX_ENTRY_DEADLINE_MS = 1000;
+const feeRate = 0.0006;
+
+export function venueStopPrice(side, limit, priceDigits) {
+  const threshold = BITUNIX_STOP_BPS / 10000;
+  const long = side === 'buy';
+  const factor = long ? (1 + feeRate - threshold) / (1 - feeRate) : (1 - feeRate + threshold) / (1 + feeRate);
+  const scale = 10 ** priceDigits;
+  const ticks = (long ? Math.ceil : Math.floor)(limit * factor * scale);
+  const trigger = ticks / scale;
+  return positive(trigger) && (long ? trigger < limit : trigger > limit) ? trigger : null;
+}
 
 export function drawOrderValue(balance, leverage = savedSizing.leverage, rng = Math.random) {
   const { marginMinShare, marginMaxShare } = savedSizing;
@@ -49,24 +61,31 @@ function positionDetails(row) {
   const quantity = Number(row.amount ?? row.qty);
   const price = Number(row.openPrice ?? row.avgPrice);
   if (!validId(id) || !positive(quantity)) throw Error('bitunix_position_response_invalid');
-  return { id: String(id), symbol: row.symbol, side: Number(row.side), quantity, price };
+  return { id: String(id), symbol: row.symbol, side: Number(row.side), quantity, price, tpSl: row.tpSl };
+}
+
+function matchesVenueStop(row, trigger) {
+  return Number(row?.stopLossPrice) === trigger && Number(row?.stopLossType) === 2 &&
+    [0, 2].includes(Number(row.slOrderType ?? 0)) && !positive(Number(row.slOrderPrice));
+}
+
+async function getClosedPosition(client, id, symbol, side) {
+  const data = dataOf(await client.call('/position/history', { method: 'GET', params: { page: 1, pageSize: 20 } }));
+  return data?.records?.find(item => validId(item.id) && String(item.id) === id &&
+    item.symbol === symbol && Number(item.side) === side);
 }
 
 async function journalClose(client, position, exitReason, write, wait) {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const data = dataOf(await client.call('/position/history', {
-        method: 'GET', params: { page: 1, pageSize: 20 },
-      }));
-      const row = data?.records?.find(item => validId(item.id) && String(item.id) === position.id &&
-        item.symbol === position.symbol && Number(item.side) === position.side);
+      const row = await getClosedPosition(client, position.id, position.symbol, position.side);
       if (row && positive(Number(row.closePrice)) &&
           Math.abs(Number(row.closeAmount) - position.quantity) <= position.quantity * 1e-8) {
         const readNumber = value => value == null || value === '' || !Number.isFinite(Number(value)) ? null : Number(value);
         write({ event: 'close_verified', symbol: position.symbol, positionId: position.id, exitReason,
           closePrice: Number(row.closePrice), roundTripFeesUsdt: readNumber(row.positionFee),
           netUsdt: readNumber(row.profitReal), fundingUsdt: readNumber(row.fundingAmount) });
-        return 'flat';
+        return exitReason === 'venue_stop_unverified' ? 'flat_unprotected' : 'flat';
       }
     } catch {
       // The account is already flat. Delay only the history retry.
@@ -74,7 +93,7 @@ async function journalClose(client, position, exitReason, write, wait) {
     if (attempt < 2) await wait(350);
   }
   write({ event: 'close_verified', symbol: position.symbol, positionId: position.id, exitReason, closePrice: null });
-  return 'flat';
+  return exitReason === 'venue_stop_unverified' ? 'flat_unprotected' : 'flat';
 }
 
 function bookVwap(levels, quantity) {
@@ -100,9 +119,78 @@ export function planLiveEntry({ signal, snapshot, rule, quantity, notionalUsdt, 
   return plan;
 }
 
+async function recoverEntry({ client, symbol, venueSide, sentAt, sentQuote, acknowledgement, write, now, wait }) {
+  let cancelAccepted = false;
+  let lastNotice = -Infinity;
+  for (;;) {
+    const ack = acknowledgement();
+    if (ack?.notSent) return ack;
+    const acknowledgedId = validId(ack?.orderId) ? String(ack.orderId) : null;
+    try {
+      const pending = dataOf(await client.orders({ pageSize: 50 })).records;
+      if (!Array.isArray(pending)) throw Error('bitunix_pending_response_invalid');
+      if (acknowledgedId && !cancelAccepted &&
+          pending.some(row => row.symbol === symbol && String(row.orderId) === acknowledgedId)) {
+        const response = await client.cancel(acknowledgedId, symbol);
+        dataOf(response);
+        cancelAccepted = true;
+        write({ event: 'ioc_deadline_cancel', symbol, orderId: acknowledgedId });
+      }
+
+      const history = dataOf(await client.call('/order/history', {
+        method: 'GET', params: { page: 1, pageSize: 50, side: 0 },
+      })).records;
+      const candidates = history.filter(row => row.symbol === symbol && validId(row.orderId) &&
+        (acknowledgedId ? String(row.orderId) === acknowledgedId :
+          Number(row.side) === venueSide && Number(row.effectType) === 3 &&
+          row.reductionOnly === false && Number(row.price) === sentQuote.price &&
+          Number(row.amount) === sentQuote.quantity && Date.parse(row.ctime) >= Math.floor(sentAt.wallMs / 1000) * 1000));
+      const row = candidates.length === 1 ? candidates[0] : null;
+      const status = String(row?.orderStatus ?? row?.status ?? '').toUpperCase();
+      let executed = row?.dealAmount != null && String(row.dealAmount).trim() !== '' ? Number(row.dealAmount) : NaN;
+      if (Number.isNaN(executed) && status === 'FILLED' && Number(row.amount) === sentQuote.quantity) {
+        executed = sentQuote.quantity;
+      }
+      const quantityValid = Number.isFinite(executed) && executed >= 0 && executed <= sentQuote.quantity &&
+        (status !== 'FILLED' || executed === sentQuote.quantity) &&
+        (!status.startsWith('PART') || executed > 0);
+      if (row && client.isTerminal(status) && quantityValid) {
+        const exposure = await accountExposure(client);
+        const orderId = String(row.orderId);
+        if (executed === 0 && acknowledgedId && exposure.flat) {
+          return { ...ack, orderId, status, settled: true, unresolved: false, noFill: true, filledAmount: 0 };
+        }
+        if (executed > 0 && exposure.flat && validId(row.positionId)) {
+          const closed = await getClosedPosition(client, String(row.positionId), symbol, venueSide);
+          if (closed && Number(closed.closeAmount) === executed) {
+            return { ...ack, orderId, status, settled: true, unresolved: false, filledAmount: executed,
+              position: positionDetails(closed), positionAlreadyClosed: true };
+          }
+        }
+        if (executed > 0 && exposure.positions.length === 1 && !exposure.openOrders) {
+          const position = positionDetails(exposure.positions[0]);
+          if (position.symbol === symbol && position.side === venueSide && position.quantity === executed &&
+              (validId(row.positionId) ? String(row.positionId) === position.id : acknowledgedId)) {
+            return { ...ack, orderId, status, settled: true, unresolved: false, filledAmount: executed, position };
+          }
+        }
+      }
+    } catch (error) {
+      if (now().monoMs - lastNotice >= 5000) {
+        write({ event: 'ioc_recovery_failed', symbol, orderId: acknowledgedId, error: error.message });
+      }
+    }
+    if (now().monoMs - lastNotice >= 5000) {
+      lastNotice = now().monoMs;
+      write({ event: 'ioc_recovery_pending', symbol, orderId: acknowledgedId });
+    }
+    await wait(500);
+  }
+}
+
 export async function tradeOnce({
   client, market, signal, rule, plan, quantity, notionalUsdt, minGapBps, write, stopping,
-  now = clock, wait = delay, rng = Math.random,
+  now = clock, wait = delay, rng = Math.random, entryDeadlineMs = BITUNIX_ENTRY_DEADLINE_MS,
 }) {
   const { symbol, side } = signal;
   if (side !== 'buy' && side !== 'sell') throw Error('invalid_live_side');
@@ -113,32 +201,63 @@ export async function tradeOnce({
   let sentAt;
   let sentQuote;
   let recheck;
+  let timer;
+  let ack;
+  const observation = new AbortController();
+  let deadlineReached;
+  const deadline = new Promise(resolve => { deadlineReached = resolve; });
   try {
-    result = await client.submitIoc({
+    const submit = client.submitIoc({
       symbol, side: venueSide, price: plan.price.toFixed(rule.priceDigits),
-      amount: plan.quantity.toFixed(rule.qtyDigits), referencePrice: plan.reference,
+      amount: plan.quantity.toFixed(rule.qtyDigits), referencePrice: plan.reference, ackOnly: true,
       beforeSend() {
         const at = now();
         const snapshot = market.snapshot(symbol, side, at.wallMs);
         const fresh = planLiveEntry({ signal, snapshot, rule, quantity, notionalUsdt, minGapBps });
-        const reason = stopping() ? 'operator_stop' : fresh.reason;
+        const stopPrice = fresh.reason ? null : venueStopPrice(side, fresh.price, rule.priceDigits);
+        const stopHasRoom = positive(stopPrice) &&
+          (long ? stopPrice < snapshot.lbank?.bid : stopPrice > snapshot.lbank?.ask);
+        const reason = stopping() ? 'operator_stop' : fresh.reason ?? (stopHasRoom ? null : 'venue_stop_already_crossed');
         if (reason) {
           recheck = { reason, gapBps: snapshot.directionalGapBps, spreadBps: snapshot.spreadBps,
             bitunixBookAgeMs: snapshot.lbank?.ageMs ?? null, signalToRecheckMs: at.monoMs - signal.at.monoMs };
           return false;
         }
         sentAt = at;
-        sentQuote = { ...fresh, gapBps: snapshot.directionalGapBps, spreadBps: snapshot.spreadBps };
+        sentQuote = { ...fresh, gapBps: snapshot.directionalGapBps, spreadBps: snapshot.spreadBps, venueStopPrice: stopPrice };
+        timer = setTimeout(() => deadlineReached({ ...ack, unresolved: true, deadlineReached: true }), entryDeadlineMs);
         return { price: fresh.price.toFixed(rule.priceDigits), referencePrice: fresh.reference,
-          amount: fresh.quantity.toFixed(rule.qtyDigits) };
+          amount: fresh.quantity.toFixed(rule.qtyDigits), stopLossPrice: stopPrice.toFixed(rule.priceDigits),
+          fetchDeadlineMs: Date.now() + entryDeadlineMs };
       },
+    }).then(async response => {
+      ack = response;
+      if (!sentAt || response.notSent || response.settled) return response;
+      if (observation.signal.aborted || !response.accepted || !validId(response.orderId)) return deadline;
+      try {
+        const filled = await client.observeIoc({ orderId: response.orderId, amount: sentQuote.quantity, side: venueSide,
+          price: sentQuote.price, referencePrice: sentQuote.reference, dispatchMs: sentAt.wallMs,
+          fillTimeoutMs: entryDeadlineMs, signal: observation.signal });
+        if (filled.settled) return { ...response, ...filled };
+      } catch (error) {
+        ack = { ...response, error: error.message };
+      }
+      return deadline;
+    }, error => {
+      ack = { unresolved: true, uncertain: true, error: error.message };
+      return sentAt ? deadline : ack;
     });
+    result = await Promise.race([submit, deadline]);
   } catch (error) {
     result = { unresolved: true, uncertain: true, error: error.message };
+  } finally {
+    clearTimeout(timer);
+    observation.abort();
   }
   if (result.notSent) {
     write({ event: 'entry_skipped_at_dispatch', symbol,
-      reason: result.transportError ? 'browser_error_before_dispatch' : recheck?.reason ?? 'dispatch_recheck',
+      reason: result.deadlineExpired ? 'browser_dispatch_deadline' :
+        result.transportError ? 'browser_error_before_dispatch' : recheck?.reason ?? 'dispatch_recheck',
       recheck, pacingMs: result.pacingMs, error: result.transportError });
     return 'skip';
   }
@@ -151,19 +270,13 @@ export async function tradeOnce({
     signalToSendMs: sentAt ? sentAt.monoMs - signal.at.monoMs : null,
     binanceEventToSendMs: sentAt && sentQuote ? sentAt.wallMs - signal.eventMs : null,
     executionTimestampMs: null, executionGapBps: null,
-    filledAmount: result.filledAmount, unresolved: result.unresolved, error: result.error ?? result.transportError, fills: result.fills });
-  if (result.unresolved && result.accepted && validId(result.orderId)) {
-    const original = result;
-    try {
-      const recovered = await client.observeIoc({ orderId: original.orderId, amount: sentQuote?.quantity ?? plan.quantity, side: venueSide,
-        price: sentQuote?.price ?? plan.price, referencePrice: sentQuote?.reference ?? plan.reference,
-        dispatchMs: sentAt?.wallMs, fillTimeoutMs: 8000 });
-      result = { ...original, ...recovered, fillVisibleMs: original.fillVisibleMs ?? recovered.fillVisibleMs };
-      write({ event: 'ioc_recovery', symbol, orderId: result.orderId, status: result.status,
-        filledAmount: result.filledAmount, unresolved: result.unresolved, fills: result.fills });
-    } catch (error) {
-      write({ event: 'ioc_recovery_failed', symbol, orderId: original.orderId, error: error.message });
-    }
+    filledAmount: result.filledAmount, unresolved: result.unresolved, entryDeadlineReached: result.deadlineReached,
+    error: result.error ?? result.transportError, fills: result.fills });
+  if (result.deadlineReached) {
+    result = await recoverEntry({ client, symbol, venueSide, sentAt, sentQuote, acknowledgement: () => ack, write, now, wait });
+    write({ event: 'ioc_recovery', symbol, orderId: result.orderId, status: result.notSent ? 'NOT_SENT' : result.status,
+      filledAmount: result.filledAmount, unresolved: false });
+    if (result.notSent) return 'skip';
   }
   if (result.noFill === true && result.settled === true) return 'no_fill';
   const confirmedQuantity = result.settled && positive(result.filledAmount) ? result.filledAmount : null;
@@ -176,14 +289,23 @@ export async function tradeOnce({
     ? sentAt.monoMs + result.fillVisibleMs : now().monoMs;
   const maxHoldMs = Math.round(300000 + 900000 * Math.pow(rng(), HOLD_SKEW));
   const gapGateMs = rng() < EXIT_LATE_GAP_SHARE ? EXIT_LATE_GAP_GATE_MS : EXIT_MIN_HOLD_MS;
-  let position;
+  let position = result.position;
+  let positionAlreadyClosed = result.positionAlreadyClosed;
   for (let attempt = 0; attempt < 8 && !position; attempt++) {
     try {
       const exposure = await accountExposure(client);
       const row = exposure.positions.length === 1 && !exposure.openOrders
         ? positionDetails(exposure.positions[0]) : null;
       if (row?.symbol === symbol && row.side === venueSide &&
+          (!validId(result.positionId) || row.id === String(result.positionId)) &&
           Math.abs(row.quantity - confirmedQuantity) <= confirmedQuantity * 1e-8) position = row;
+      if (attempt === 7 && exposure.flat && validId(result.positionId)) {
+        const closed = await getClosedPosition(client, String(result.positionId), symbol, venueSide);
+        if (closed && Number(closed.closeAmount) === confirmedQuantity) {
+          position = positionDetails(closed);
+          positionAlreadyClosed = true;
+        }
+      }
     } catch (error) {
       write({ event: 'account_recheck_failed', symbol, error: error.message });
     }
@@ -204,12 +326,26 @@ export async function tradeOnce({
     entryGapAgainstDispatchReferenceBps: receivedGap, fillGapAtPositionObservationBps: fillGap,
     binancePriceAtPositionObservation: observedQuote.binance?.lastTrade ?? null });
 
-  const feeRate = 0.0006;
+  if (positionAlreadyClosed) return journalClose(client, position, 'venue_position_closed', write, wait);
+
+  const trigger = sentQuote.venueStopPrice;
+  let stopVerified = matchesVenueStop(position.tpSl, trigger);
   const entryFees = position.price * position.quantity * feeRate;
-  let exitReason = 'price_unavailable';
+  let exitReason = stopVerified ? 'price_unavailable' : 'venue_stop_unverified';
   if (positive(position.price)) {
+    const verifyBy = observed.monoMs + 1500;
+    let verifiedLogged = false;
+    let readingStop = false;
+    let nextStopRead = observed.monoMs;
+    let positionMissing = false;
+    let readingPosition = false;
+    let nextPositionRead = observed.monoMs + 5000;
     for (;;) {
       const at = now();
+      if (stopVerified && !verifiedLogged) {
+        verifiedLogged = true;
+        write({ event: 'venue_stop_verified', symbol, positionId: position.id, triggerPrice: trigger, stopBps: BITUNIX_STOP_BPS });
+      }
       const snapshot = market.snapshot(symbol, side, at.wallMs);
       const elapsedMs = at.monoMs - firstFillMs;
       const exitPrice = snapshot.lbankUsable
@@ -220,13 +356,36 @@ export async function tradeOnce({
         binanceBid: snapshot.binanceBook?.usable ? snapshot.binanceBook.bid : null,
         binanceAsk: snapshot.binanceBook?.usable ? snapshot.binanceBook.ask : null,
         elapsedMs, maxHoldMs, gapGateMs, stopBps: BITUNIX_STOP_BPS });
-      if (stopping() || elapsedMs >= maxHoldMs || (decision && decision.reason !== 'watch_50bps')) {
-        exitReason = stopping() ? 'operator_stop' : elapsedMs >= maxHoldMs ? 'maximum_hold' : decision.reason;
+      const reason = positionMissing ? 'venue_position_closed' : stopping() ? 'operator_stop' :
+        !stopVerified && at.monoMs >= verifyBy ? 'venue_stop_unverified' :
+        elapsedMs >= maxHoldMs ? 'maximum_hold' : decision?.reason;
+      if (reason && reason !== 'watch_50bps') {
+        exitReason = reason;
         const midpoint = snapshot.lbankUsable ? (snapshot.lbank.bid + snapshot.lbank.ask) / 2 : null;
         const estimatedExitSpreadBps = midpoint && exitPrice ? sign * (midpoint - exitPrice) / position.price * 10000 : null;
         write({ event: 'exit_decision', symbol, elapsedMs, exitReason, estimatedExitPrice: exitPrice,
-          estimatedExitSpreadBps, stopBps: BITUNIX_STOP_BPS, ...decision });
+          estimatedExitSpreadBps, stopBps: BITUNIX_STOP_BPS, ...decision, reason: exitReason });
         break;
+      }
+      if (!stopVerified && !readingStop && at.monoMs >= nextStopRead) {
+        readingStop = true;
+        nextStopRead = at.monoMs + 350;
+        void client.pendingStops(symbol).then(response => {
+          const records = dataOf(response)?.records;
+          stopVerified = Array.isArray(records) && records.some(row =>
+            row.symbol === symbol && validId(row.positionId) && String(row.positionId) === position.id &&
+            (row.type === 'POSITION_TPSL' || Number(row.slQty) === position.quantity) && matchesVenueStop(row, trigger));
+        }).catch(() => {}).finally(() => { readingStop = false; });
+      }
+      if (!readingPosition && at.monoMs >= nextPositionRead) {
+        readingPosition = true;
+        nextPositionRead = at.monoMs + 5000;
+        void client.positions(symbol).then(async response => {
+          const rows = dataOf(response);
+          if (Array.isArray(rows) && !rows.some(row => String(row.positionId ?? row.id) === position.id)) {
+            positionMissing = (await accountExposure(client)).flat;
+          }
+        }).catch(() => {}).finally(() => { readingPosition = false; });
       }
       await wait(150);
     }

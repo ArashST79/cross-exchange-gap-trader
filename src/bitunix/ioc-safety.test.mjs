@@ -66,6 +66,43 @@ test('browser timeout during session preparation never dispatches an order', asy
   assert.equal(result.transportError, 'browser session lookup timed out');
 });
 
+test('the browser drops a queued IOC before fetch if its dispatch deadline passed', async () => {
+  let fetches = 0;
+  let submittedBody;
+  let browserTime = 1001;
+  const client = await open({
+    connectBrowser: async () => ({
+      attachPage: async () => {},
+      evaluate: async (expression, isFetch) => {
+        if (!isFetch) return JSON.stringify({ userid: 'fixture' });
+        return Function('Date', 'performance', 'fetch', 'return ' + expression)(
+          { now: () => browserTime },
+          { now: () => 0, timeOrigin: 0 },
+          async (url, options) => {
+            fetches++;
+            assert.ok(url.endsWith('/order/limit'));
+            submittedBody = JSON.parse(options.body);
+            return { status: 200, text: async () => JSON.stringify({ code: 0, data: { orderId } }) };
+          },
+        );
+      },
+    }),
+  });
+  const params = { ...order, ackOnly: true,
+    beforeSend: () => ({ ...order, stopLossPrice: '1775.40', fetchDeadlineMs: 1000 }) };
+  const expired = await client.submitIoc(params);
+  assert.equal(expired.notSent, true);
+  assert.equal(expired.deadlineExpired, true);
+  assert.equal(fetches, 0);
+  browserTime = 999;
+  const accepted = await client.submitIoc(params);
+  assert.equal(accepted.orderId, orderId);
+  assert.equal(fetches, 1);
+  assert.equal(submittedBody.stopLossPrice, '1775.40');
+  assert.equal(submittedBody.stopLossType, 2);
+  assert.equal(submittedBody.slOrderPrice, undefined);
+});
+
 test('warm IOC reuses browser session and skipped rechecks spend no request pacing', async () => {
   const { client, writes, sessionReads } = await mockClient({
     history: rows([orderRow('CANCELED', '0')]),

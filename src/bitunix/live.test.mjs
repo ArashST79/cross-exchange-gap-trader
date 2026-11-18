@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { accountExposure, BITUNIX_STOP_BPS, drawOrderValue, planLiveEntry, tradeOnce } from './live.mjs';
+import { accountExposure, BITUNIX_STOP_BPS, drawOrderValue, planLiveEntry, tradeOnce, venueStopPrice } from './live.mjs';
 import { bitunixModel } from './dashboard-model.mjs';
 import { moveOverTenMinutes, rankFastMovers, rankMovers } from './market.mjs';
 import { decideExit } from '../strategy.mjs';
@@ -18,14 +18,17 @@ const openPosition = { positionId: '301', symbol, side: 2, amount: '0.002', open
 const standard = data => ({ status: 200, body: { code: 0, data } });
 
 function scenario({ submit, recover, latest = quote, stopAtExit = false, direction = signal,
-  initialPlan = plan, position = openPosition, closePrice = '101' }) {
+  initialPlan = plan, position = openPosition, closePrice = '101', wait = async () => {}, venueStop = true }) {
   const calls = [], events = [];
   let closed = false, dispatched = false;
+  let elapsed = 0;
+  let tpSl;
   const client = {
     async submitIoc(params) {
       const fresh = params.beforeSend();
       if (!fresh) return { notSent: true };
       dispatched = true;
+      if (venueStop) tpSl = { stopLossPrice: fresh.stopLossPrice, stopLossType: 2 };
       calls.push(['submit', fresh.price, params.amount, params.side]);
       return submit;
     },
@@ -33,8 +36,9 @@ function scenario({ submit, recover, latest = quote, stopAtExit = false, directi
       calls.push(['observe', params.orderId]);
       return recover;
     },
-    async positions() { return standard(closed ? [] : [position]); },
+    async positions() { return standard(closed || !position ? [] : [{ ...position, tpSl }]); },
     async orders() { return standard({ records: [] }); },
+    async pendingStops() { return standard({ records: [] }); },
     async call(path) {
       assert.equal(path, '/position/history');
       return standard({ records: [{ id: '301', symbol, side: position.side, closePrice, closeAmount: '0.002',
@@ -49,14 +53,44 @@ function scenario({ submit, recover, latest = quote, stopAtExit = false, directi
   return {
     calls, events, client,
     run: () => tradeOnce({ client, market: { snapshot: () => latest }, signal: direction, rule, plan: initialPlan, quantity, minGapBps: 70,
-      write: event => events.push(event), now: () => ({ wallMs: 1000, monoMs: 1000 }),
-      wait: async () => {}, stopping: () => dispatched && stopAtExit }),
+      write: event => events.push(event), now: () => ({ wallMs: 1000 + elapsed, monoMs: 1000 + elapsed }),
+      wait: async ms => { elapsed += ms; await wait(ms); },
+      entryDeadlineMs: 10, stopping: () => dispatched &&
+        (typeof stopAtExit === 'function' ? stopAtExit(events) : stopAtExit) }),
   };
 }
 
 test('a buy entry caps the price at the fresh midpoint', () => {
   assert.equal(plan.price, 100.50);
   assert.equal(plan.quantity, 0.003);
+});
+
+test('the exchange stop uses the worst IOC fill, fees and inward tick rounding for both sides', () => {
+  assert.equal(venueStopPrice('buy', 0.4887, 4), 0.4820);
+  assert.equal(venueStopPrice('sell', 100, 2), 101.37);
+  assert.equal(venueStopPrice('buy', 1, 0), null);
+});
+
+test('a confirmed fill without a verified exchange stop is flattened and trading halts', async () => {
+  const s = scenario({ submit: { settled: true, filledAmount: 0.002 }, venueStop: false });
+  s.client.pendingStops = async () => standard({ records: [{
+    symbol, positionId: '999', type: 'POSITION_TPSL', stopLossPrice: '99.12', stopLossType: 2,
+  }] });
+  assert.equal(await s.run(), 'flat_unprotected');
+  assert.equal(s.events.find(x => x.event === 'exit_decision').exitReason, 'venue_stop_unverified');
+  assert.deepEqual(s.calls.at(-1), ['close', symbol, '301']);
+});
+
+test('a market stop listed for the exact position and full fill quantity verifies protection', async () => {
+  const s = scenario({ submit: { settled: true, filledAmount: 0.002 }, venueStop: false,
+    stopAtExit: events => events.some(row => row.event === 'venue_stop_verified') });
+  s.client.pendingStops = async () => standard({ records: [{
+    symbol, positionId: '301', slQty: '0.002',
+    stopLossPrice: String(venueStopPrice('buy', 100.50, 2)), stopLossType: 2, slOrderType: 2,
+  }] });
+  assert.equal(await s.run(), 'flat');
+  assert.equal(s.events.find(x => x.event === 'venue_stop_verified').positionId, '301');
+  assert.equal(s.events.find(x => x.event === 'exit_decision').exitReason, 'operator_stop');
 });
 
 test('margin sizing scales past 400 USDT and quantity stays within the selected order value', () => {
@@ -78,15 +112,13 @@ test('failed dispatch recheck sends no order', async () => {
   assert.deepEqual(s.calls, []);
 });
 
-test('confirmed no fill skips while an unacknowledged IOC stops unresolved', async () => {
+test('confirmed no fill skips immediately', async () => {
   const empty = scenario({ submit: { settled: true, noFill: true, filledAmount: 0 } });
-  const unknown = scenario({ submit: { unresolved: true } });
   assert.equal(await empty.run(), 'no_fill');
-  assert.equal(await unknown.run(), 'unresolved');
-  assert.deepEqual(unknown.calls, [['submit', '100.50', '0.003', 2]]);
+  assert.ok(!empty.events.find(x => x.entryDeadlineReached));
 });
 
-test('a known order ID recovers a partial fill and verifies flat after a lost close response', async () => {
+test('an acknowledged order resolves a partial fill and verifies flat after a lost close response', async () => {
   const latest = { ...quote, binance: { lastTrade: 101.4 } };
   const s = scenario({
     submit: { accepted: true, orderId: '101', unresolved: true },
@@ -96,12 +128,57 @@ test('a known order ID recovers a partial fill and verifies flat after a lost cl
   assert.equal(await s.run(), 'flat');
   assert.deepEqual(s.calls, [['submit', '100.70', '0.003', 2], ['observe', '101'], ['close', symbol, '301']]);
   assert.equal(s.events.find(x => x.event === 'position_confirmed').quantity, 0.002);
+  assert.equal(s.events.find(x => x.event === 'venue_stop_verified').triggerPrice, venueStopPrice('buy', 100.70, 2));
   const attempt = bitunixModel([['test', { rows: s.events }]]).attempts[0];
   assert.equal(attempt.flatConfirmed, true);
   assert.equal(attempt.closePrice, 101);
   assert.equal(attempt.economics.netUsdt, 0.0018);
   assert.equal(attempt.economics.feeCostBps, 10);
   assert.equal(attempt.gapAtExecutionBps, null);
+});
+
+test('deadline cancels only the exact pending order and verifies terminal zero fill', async () => {
+  const s = scenario({ submit: { accepted: true, orderId: '101' }, recover: { settled: false }, position: null });
+  let canceled = false;
+  s.client.orders = async () => standard({ records: canceled ? [] : [
+    { orderId: '102', symbol }, { orderId: '101', symbol },
+  ] });
+  s.client.cancel = async (id, market) => {
+    s.calls.push(['cancel', id, market]);
+    canceled = true;
+    return standard(null);
+  };
+  s.client.call = async () => standard({ records: [
+    { orderId: '101', symbol, orderStatus: 'CANCELED', dealAmount: '0' },
+  ] });
+  s.client.isTerminal = status => status === 'CANCELED';
+  assert.equal(await s.run(), 'no_fill');
+  assert.deepEqual(s.calls, [['submit', '100.50', '0.003', 2], ['observe', '101'], ['cancel', '101', symbol]]);
+  assert.equal(s.events.find(x => x.event === 'ioc_outcome').entryDeadlineReached, true);
+  assert.equal(s.events.find(x => x.event === 'ioc_recovery').status, 'CANCELED');
+});
+
+test('a lost ack keeps checking through empty and zero-fill history, then manages a linked late fill', async () => {
+  let reads = 0;
+  const s = scenario({ submit: new Promise(() => {}), stopAtExit: true,
+    position: { ...openPosition, amount: '0.003' },
+    wait: async () => assert.ok(reads < 6),
+  });
+  const row = { orderId: '101', symbol, side: 2, amount: '0.003', price: '100.50',
+    effectType: 3, reductionOnly: false, ctime: '1970-01-01T00:00:17Z' };
+  s.client.call = async path => {
+    if (path !== '/order/history') return standard({ records: [] });
+    reads++;
+    if (reads === 1) return standard({ records: [] });
+    if (reads === 2) return standard({ records: [{ ...row, orderStatus: 'CANCELED', dealAmount: '0' }] });
+    return standard({ records: [{ ...row, orderStatus: 'FILLED', dealAmount: '0.003',
+      positionId: reads === 3 ? '999' : '301' }] });
+  };
+  s.client.isTerminal = status => ['FILLED', 'CANCELED'].includes(status);
+  assert.equal(await s.run(), 'flat');
+  assert.equal(reads, 4);
+  assert.deepEqual(s.calls, [['submit', '100.50', '0.003', 2], ['close', symbol, '301']]);
+  assert.equal(s.events.find(x => x.event === 'ioc_recovery').orderId, '101');
 });
 
 test('a short uses a midpoint floor, opens with side 1 and closes against ask depth', async () => {

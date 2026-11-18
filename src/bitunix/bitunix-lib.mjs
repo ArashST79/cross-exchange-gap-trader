@@ -78,10 +78,19 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
     const qs = o.params ? '?' + new URLSearchParams(o.params).toString() : '';
     const fresh = o.beforeSend?.();
     if (fresh === false) return { notSent: true };
-    const body = o.data ? JSON.stringify(fresh ? { ...o.data, price: fresh.price,
-      amount: fresh.amount ?? o.data.amount, frontAmount: fresh.amount ?? o.data.frontAmount } : o.data) : null;
+    const data = fresh ? { ...o.data, price: fresh.price,
+      amount: fresh.amount ?? o.data.amount, frontAmount: fresh.amount ?? o.data.frontAmount } : o.data;
+    if (fresh?.stopLossPrice !== undefined) {
+      // Match the web preset: mark-price trigger and no limit execution price.
+      data.stopLossPrice = fresh.stopLossPrice;
+      data.stopLossType = 2;
+    }
+    const body = data ? JSON.stringify(data) : null;
     const url = BASE + path + qs;
-    const expr = "(async function(){var h=" + requestHeaders
+    const expire = Number.isFinite(o.fetchDeadlineMs)
+      ? "if(Date.now()>=" + o.fetchDeadlineMs + ")return '{\"notSent\":true,\"deadlineExpired\":true}';"
+      : '';
+    const expr = "(async function(){var h=" + requestHeaders + ";" + expire
       + ";var t0=performance.now();var r=await fetch(" + JSON.stringify(url)
       + ",{method:" + JSON.stringify(method) + ",headers:h,credentials:'include'"
       + (body ? ",body:" + JSON.stringify(body) : '')
@@ -98,10 +107,13 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
   }
 
   async function call(path, opts) {
-    const now = Date.now();
-    const wait = Math.max(0, lastCall + MIN_GAP - now);
-    opts?.onPacing?.(wait);
-    if (wait) await new Promise(function (r) { setTimeout(r, wait); });
+    const started = Date.now();
+    let wait = Math.max(0, lastCall + MIN_GAP - started);
+    const paced = wait > 0;
+    for (; wait > 0; wait = lastCall + MIN_GAP - Date.now()) {
+      await new Promise(r => setTimeout(r, wait));
+    }
+    opts?.onPacing?.(paced ? Date.now() - started : 0);
     let res = await callRaw(path, opts);
     for (let i = 0; opts?.retryRateLimit !== false && i < 3 && res?.body?.code === 110006; i++) {
       await new Promise(function (r) { setTimeout(r, 350 * (i + 1)); });
@@ -130,17 +142,22 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
     assets: function () { return call('/assets/query', { method: 'GET', params: { accountType: 1 } }); },
     positions: function (symbol) { return call('/position/pending', { method: 'GET', params: symbol ? { symbol: symbol } : {} }); },
     orders: function (extra) { return call('/order/pending/page', { method: 'GET', params: Object.assign({ page: 1, pageSize: 20, side: 0 }, extra || {}) }); },
+    pendingStops: function (symbol) {
+      return call('/stop-profit-loss/pending', { method: 'GET', params: { symbol, showBreakEven: true } });
+    },
     deals: function (extra) { return call('/order/deals/page', { method: 'GET', params: Object.assign({ page: 1, pageSize: 20 }, extra || {}) }); },
     placeLimit: function (p) {
       if (p.effectType == null) throw new Error('effectType required: 1=GTC 2=FOK 3=IOC (never default to GTC)');
       var d = { amount: String(p.amount), side: String(p.side), price: String(p.price), symbol: p.symbol, effectType: p.effectType, reductionOnly: !!p.reductionOnly, couponClose: false, orderUnit: 1, usePercentage: false, frontAmount: String(p.amount) };
       if (p.clientId) d.clientId = String(p.clientId);
       return call('/order/limit', { data: d, retryRateLimit: Number(p.effectType) !== 3,
-        beforeSend: p.beforeSend, onDispatch: p.onDispatch, onPacing: p.onPacing });
+        beforeSend: p.beforeSend, onDispatch: p.onDispatch, onPacing: p.onPacing,
+        get fetchDeadlineMs() { return p.fetchDeadlineMs; } });
     },
     submitIoc: async function (p) {
       const clientId = p.clientId || ('b' + Date.now());
       let dispatchMs = null;
+      let dispatchDeadlineMs;
       let pacingMs = 0;
       let sentPrice = p.price;
       let sentAmount = p.amount;
@@ -148,10 +165,12 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
       try {
         res = await this.placeLimit({ symbol: p.symbol, side: p.side, price: p.price, amount: p.amount, effectType: 3, clientId: clientId, reductionOnly: p.reductionOnly,
           onDispatch: () => { dispatchMs = Date.now(); },
+          get fetchDeadlineMs() { return dispatchDeadlineMs; },
           onPacing: ms => { pacingMs = ms; },
           beforeSend: p.beforeSend && (() => {
             const fresh = p.beforeSend();
             if (fresh === false) return false;
+            dispatchDeadlineMs = fresh.fetchDeadlineMs;
             sentPrice = fresh.price;
             sentAmount = fresh.amount ?? p.amount;
             return fresh;
@@ -161,10 +180,11 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
         if (dispatchMs === null) return { clientId, notSent: true, transportError, pacingMs, safeToRetry: false };
         // Shape matches are diagnostic. A missing match cannot rule out a fill.
         const ackMs = Date.now() - dispatchMs;
-        const recent = await this.findRecentOrder({ symbol: p.symbol, side: p.side, amount: sentAmount, price: sentPrice, sinceMs: dispatchMs - 5000 });
+        const recent = p.ackOnly ? undefined :
+          await this.findRecentOrder({ symbol: p.symbol, side: p.side, amount: sentAmount, price: sentPrice, sinceMs: dispatchMs - 5000 });
         return { clientId, ackMs, pacingMs, accepted: false, transportError, reconcile: recent, uncertain: true, safeToRetry: false, settled: false, unresolved: true, filledAmount: null, noFill: false };
       }
-      if (res.notSent) return { notSent: true, noFill: false, safeToRetry: false, pacingMs };
+      if (res.notSent) return { notSent: true, deadlineExpired: res.deadlineExpired, noFill: false, safeToRetry: false, pacingMs };
       const ackMs = Date.now() - dispatchMs;
       const body = res.body || {};
       const rawOrderId = body.data?.orderId;
@@ -174,6 +194,7 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
       const out = { clientId, ackMs, pacingMs, apiMs: res.ms, browserFetchStartedAtMs: res.fetchStartedAtMs,
         code: body.code, msg: body.msg, orderId, accepted, retried: res.retried || 0, fills: [], safeToRetry: false };
 
+      if (p.ackOnly) return out;
       if (!accepted) {
         out.reconcile = orderId ? await this.reconcile({ orderId, symbol: p.symbol }) :
           await this.findRecentOrder({ symbol: p.symbol, side: p.side, amount: sentAmount, price: sentPrice, sinceMs: dispatchMs - 5000 });
@@ -222,8 +243,9 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
         if (quantity === 0 && (status.startsWith('PART') || firstFillMs !== null)) return null;
         return quantity;
       };
-      while (Date.now() < deadline) {
+      while (!p.signal?.aborted && Date.now() < deadline) {
         await collectDeals();
+        if (p.signal?.aborted) break;
         // poll status every 3rd tick: an IOC never rests, so pending can be skipped,
         // and this keeps us under the venue's rate limit
         if (tick++ % 3 === 0) {
@@ -236,7 +258,7 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
         }
         filledAmount = finalQuantity();
         if (filledAmount !== null) {
-          if (observedFilledAmount < filledAmount && Date.now() < deadline) {
+          if (!p.signal?.aborted && observedFilledAmount < filledAmount && Date.now() < deadline) {
             await collectDeals();
             filledAmount = finalQuantity();
           }
@@ -245,6 +267,7 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
         await new Promise(r => setTimeout(r, 150));
       }
       out.status = status;
+      out.positionId = history?.positionId;
       out.settled = filledAmount !== null;
       out.unresolved = !out.settled;
       out.uncertain = out.unresolved;

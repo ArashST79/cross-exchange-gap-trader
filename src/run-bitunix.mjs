@@ -7,7 +7,7 @@ import { Worker } from 'node:worker_threads';
 import { clock, Market, Signals } from './strategy.mjs';
 import { normalizeBook, planEntry, validateUniverse } from './bitunix/market.mjs';
 import { checkAccount } from './bitunix/account-check.mjs';
-import { accountExposure, BITUNIX_STOP_BPS, drawOrderValue, planLiveEntry, readLeverage, readSizingBalance,
+import { accountExposure, BITUNIX_ENTRY_DEADLINE_MS, BITUNIX_STOP_BPS, drawOrderValue, planLiveEntry, readLeverage, readSizingBalance,
   savedSizing, tradeOnce } from './bitunix/live.mjs';
 import { acquireLock } from './live/lock.mjs';
 
@@ -127,6 +127,7 @@ let stopping = false;
 let activeTrade = null;
 let rotating = false;
 let unresolved = false;
+let reconcilingEntry = false;
 let lastAttempt = -Infinity;
 let lastVerifiedClose = -Infinity;
 let ordersSubmitted = 0;
@@ -141,7 +142,8 @@ catch (error) {
 const totals = { bitunixBooks: 0, binanceTrades: 0, signals: 0, eligible: 0 };
 const write = row => file.write(JSON.stringify({ ...row, at: row.at ?? clock() }) + '\n');
 const startup = { event: 'startup', mode: live ? 'live' : 'monitor', symbols, excluded, moveThresholdBps, minGapBps,
-  ...(live ? { sides: ['buy', 'sell'], stopBps: BITUNIX_STOP_BPS,
+  ...(live ? { sides: ['buy', 'sell'], stopBps: BITUNIX_STOP_BPS, venueStopTriggerType: 'mark_price',
+    entryDeadlineMs: BITUNIX_ENTRY_DEADLINE_MS,
     maxFilledEntries: liveAll ? null : 1, tradingSymbols: [...readySymbols], executionExcluded } :
     { observationSizeUsdt: notionalUsdt }),
   ...(liveAll ? { sizing: savedSizing, sizingBalanceUsdt: balance,
@@ -243,15 +245,17 @@ function tradeFrame(payload, at) {
             if (row.event === 'ioc_outcome' && row.sentAt) {
               ordersSubmitted++;
               lastAttempt = row.sentAt.monoMs;
+              reconcilingEntry = row.entryDeadlineReached === true;
             }
+            if (row.event === 'ioc_recovery') reconcilingEntry = false;
             write(row);
             console.log(JSON.stringify(row));
           } }).then(async outcome => {
           unresolved = outcome === 'unresolved';
-          if (unresolved || (outcome === 'flat' && !liveAll)) stopping = true;
+          if (unresolved || outcome === 'flat_unprotected' || (outcome === 'flat' && !liveAll)) stopping = true;
           write({ event: 'live_attempt_end', outcome });
           console.log(JSON.stringify({ event: 'live_attempt_end', outcome }));
-          if (outcome === 'flat') {
+          if (outcome === 'flat' || outcome === 'flat_unprotected') {
             tradesClosed++;
             lastVerifiedClose = clock().monoMs;
             while (liveAll && !stopping && !fatal) {
@@ -371,7 +375,7 @@ function heartbeat() {
     pairsWithBooks: [...state.values()].filter(pair => pair.bitunix > 0).length,
     pairsWithTrades: [...state.values()].filter(pair => pair.binance > 0).length,
     ordersSubmitted, ...(live ? { tradesClosed,
-      tradingState: unresolved ? 'unresolved' : activeTrade ? 'managing' : 'waiting' } : {}) };
+      tradingState: unresolved ? 'unresolved' : reconcilingEntry ? 'reconciling' : activeTrade ? 'managing' : 'waiting' } : {}) };
   lastBooks = totals.bitunixBooks;
   lastTrades = totals.binanceTrades;
   write(message);
