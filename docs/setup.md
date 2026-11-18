@@ -35,6 +35,8 @@ npm run dashboard
 
 The [shared dashboard](adapters.md#feed-the-dashboard) opens at `http://127.0.0.1:18793/` and displays monitor, paper, and live journals. It runs in a separate, read-only process. Port 18793 can be changed with `npm run dashboard -- 18794`. See the [LBank guide](lbank.md) for its venue-specific setup.
 
+Click a closed Bitunix position and expand **Millisecond timeline** for its order events, nearby Binance trades, and the venue-reported entry fill second. A signed-in local Bitunix browser session lets the dashboard recover fill times when the journal lacks deal records. The dashboard caches historical timelines under the journal directory and marks older or unavailable data in the detail view.
+
 ## Browser transport and live execution
 
 The live adapter attaches to a Bitunix tab through local Chrome DevTools Protocol (CDP). Use a dedicated Chromium profile with remote debugging bound to loopback, open the Bitunix futures page, and sign in interactively to your own account. The default CDP port is `18801`. Set `BITUNIX_CDP_PORT` to the port for your browser profile. Treat this port as equivalent to access to the signed-in session and keep it off public and shared interfaces.

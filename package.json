@@ -5,7 +5,7 @@
   "type": "module",
   "engines": { "node": ">=22.18.0" },
   "scripts": {
-    "test": "node --test src/bitunix/live.test.mjs src/bitunix/ioc-safety.test.mjs src/lbank/offline.test.mjs src/lbank-live.test.mjs src/paper.test.mjs src/universe.test.mjs src/core/session.test.mjs",
+    "test": "node --test src/bitunix/live.test.mjs src/bitunix/ioc-safety.test.mjs src/bitunix/position-timeline.test.mjs src/lbank/offline.test.mjs src/lbank-live.test.mjs src/paper.test.mjs src/universe.test.mjs src/core/session.test.mjs",
     "monitor": "node src/run-bitunix.mjs",
     "exchange": "node src/run-exchange.mjs",
     "monitor:lbank": "node src/run-shadow.mjs",

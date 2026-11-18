@@ -79,6 +79,12 @@ tbody tr:hover { background: #192a25; }
 .detail dl { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 8px; margin: 0; }
 .detail dt { color: var(--muted); }
 .detail dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.position-timeline { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 9px; }
+.position-timeline summary { cursor: pointer; color: var(--teal); font-weight: 600; margin-bottom: 7px; }
+.position-timeline-scroll { max-height: 360px; overflow: auto; border: 1px solid var(--line); }
+.position-timeline-scroll table { min-width: 680px; font-variant-numeric: tabular-nums; }
+.position-timeline-scroll th { position: sticky; top: 0; z-index: 1; }
+.position-timeline-event td { color: var(--teal); }
 footer { padding: 9px 15px; min-height: 41px; }
 .empty { padding: 20px 17px; color: var(--muted); font-size: 13px; }
 .note { padding-top: 14px; line-height: 1.5; }

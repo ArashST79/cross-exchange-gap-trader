@@ -1,3 +1,5 @@
+import { positionTimelinePanel } from './position-timeline.js';
+
 const $ = id => document.getElementById(id);
 const count = new Intl.NumberFormat('en-US');
 const time = new Intl.DateTimeFormat('en-GB', {
@@ -230,7 +232,9 @@ function details(row) {
     }
     grid.append(section);
   }
-  $('detail').replaceChildren(header,assessment,grid);
+  const timeline = row.venue?.toLowerCase() === 'bitunix' && row.flatConfirmed && row.fillPriceVerified && row.positionId
+    ? positionTimelinePanel(row) : null;
+  $('detail').replaceChildren(header,assessment,grid,...(timeline ? [timeline] : []));
 }
 
 function table(rows) {

@@ -15,6 +15,7 @@ chrome-profile/
 auth/
 runtime/
 journals/
+position-timelines/
 *.status.json
 *.status.json.pause
 *authorization.local.json

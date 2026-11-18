@@ -3,6 +3,7 @@ import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { journalModel } from './journal-model.mjs';
+import { createPositionTimelines, positionTimelinePath } from '../bitunix/position-timeline.mjs';
 
 const assetRoot = new URL('./', import.meta.url);
 const roots = process.env.DASHBOARD_JOURNAL_DIR
@@ -10,18 +11,26 @@ const roots = process.env.DASHBOARD_JOURNAL_DIR
   : [new URL('../bitunix/', import.meta.url), pathToFileURL(resolve('journals') + sep)];
 const port = Number(process.argv[2] ?? 18793);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('invalid dashboard port');
-const MAX_BYTES = 256 * 1024;
+const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_ROWS = 3000;
 const ASSETS = new Map(await Promise.all([
   ['/', 'dashboard.html', 'text/html'],
   ['/style.css', 'dashboard.css', 'text/css'],
   ['/app.js', 'dashboard.js', 'text/javascript'],
+  ['/position-timeline.js', 'position-timeline.js', 'text/javascript'],
 ].map(async ([path, file, type]) => {
   const body = await readFile(new URL(file, assetRoot), 'utf8');
   return [path, { body, type }];
 })));
 
 const cache = new Map();
+const timelines = createPositionTimelines({
+  directory: new URL('./position-timelines/', roots.at(-1)),
+  async openClient() {
+    const { open: connect } = await import('../bitunix/bitunix-lib.mjs');
+    return connect();
+  },
+});
 let snapshot = JSON.stringify({ sessions: [], signals: [], attempts: [], updatedAt: null });
 async function refresh() {
   const groups = await Promise.all(roots.map(async (root, index) => {
@@ -68,20 +77,25 @@ async function refresh() {
       size: end, mtime: info.mtimeMs });
   }
   if (changed) {
-    snapshot = JSON.stringify({ ...journalModel(files.map(file => [file.id, cache.get(file.id)])),
-      updatedAt: Date.now() });
+    const data = journalModel(files.map(file => [file.id, cache.get(file.id)]));
+    timelines.update(data.attempts.filter(row => row.venue?.toLowerCase() === 'bitunix'), cache);
+    snapshot = JSON.stringify({ ...data, updatedAt: Date.now() });
   }
 }
 
 async function poll() {
   try { await refresh(); } catch (error) { console.error('Dashboard journal read:', error.code ?? error.name); }
+  void timelines.poll();
   setTimeout(poll, 3000).unref();
 }
 await poll();
 createServer((req, res) => {
   if (req.method !== 'GET') { res.writeHead(405).end(); return; }
   const path = new URL(req.url, 'http://127.0.0.1').pathname;
-  const asset = path === '/api/snapshot' ? { body: snapshot, type: 'application/json' } : ASSETS.get(path);
+  const positionId = positionTimelinePath.exec(path)?.[1];
+  const timeline = positionId ? timelines.get(positionId) : null;
+  const asset = timeline ? { body: JSON.stringify(timeline), type: 'application/json' } :
+    path === '/api/snapshot' ? { body: snapshot, type: 'application/json' } : ASSETS.get(path);
   if (!asset) { res.writeHead(404).end(); return; }
   res.writeHead(200, { 'Content-Type': asset.type + '; charset=utf-8', 'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff' }).end(asset.body);
