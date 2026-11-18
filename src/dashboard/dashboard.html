@@ -64,7 +64,10 @@
         </select></label>
         <label>Close reason <select id="filterCloseReason"><option value="all">All reasons</option></select></label>
       </div>
-      <div id="detail" class="detail" hidden></div>
+      <div id="detail" class="detail" hidden>
+        <div id="detailSummary"></div>
+        <div id="detailTimeline"></div>
+      </div>
       <div class="scroll"><table><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
       <div id="tableEmpty" class="empty" hidden>No journal rows match these filters.</div>
       <footer><span id="rowCount"></span><button type="button" id="more" hidden>Show more</button></footer>

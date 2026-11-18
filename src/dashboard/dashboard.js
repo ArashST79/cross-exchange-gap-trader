@@ -32,6 +32,7 @@ let chartRows = [];
 let dots = [];
 let disconnected = false;
 let selectedAttempt = null;
+let detailSignature;
 let distributionSignature;
 const attemptKey = row => JSON.stringify([row.session,row.at,row.symbol]);
 
@@ -152,6 +153,9 @@ function draw() {
 function details(row) {
   $('detail').hidden = false;
   selectedAttempt = attemptKey(row);
+  const signature = JSON.stringify(row);
+  if (signature === detailSignature) return;
+  detailSignature = signature;
   const formatPrice = value => Number.isFinite(value) ? String(value) : '—';
   const venue = row.venue ?? 'Execution venue';
   const header = document.createElement('h3');
@@ -234,7 +238,11 @@ function details(row) {
   }
   const timeline = row.venue?.toLowerCase() === 'bitunix' && row.flatConfirmed && row.fillPriceVerified && row.positionId
     ? positionTimelinePanel(row) : null;
-  $('detail').replaceChildren(header,assessment,grid,...(timeline ? [timeline] : []));
+  $('detailSummary').replaceChildren(header, assessment, grid);
+  const timelineHost = $('detailTimeline');
+  if (timelineHost.firstElementChild !== timeline) {
+    timelineHost.replaceChildren(...(timeline ? [timeline] : []));
+  }
 }
 
 function table(rows) {

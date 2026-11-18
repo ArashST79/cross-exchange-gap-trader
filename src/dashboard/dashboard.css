@@ -94,6 +94,9 @@ tbody tr:hover { background: #192a25; }
 .detail dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 .position-timeline { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 9px; }
 .position-timeline summary { cursor: pointer; color: var(--teal); font-weight: 600; margin-bottom: 7px; }
+.position-timeline-controls { display: flex; flex-wrap: wrap; gap: 5px; margin: 10px 0 8px; }
+.position-timeline-controls button { padding: 5px 9px; color: var(--muted); }
+.position-timeline-controls button[aria-pressed="true"] { background: #204135; color: var(--teal); }
 .position-timeline-scroll { max-height: 360px; overflow: auto; border: 1px solid var(--line); }
 .position-timeline-scroll table { min-width: 680px; font-variant-numeric: tabular-nums; }
 .position-timeline-scroll th { position: sticky; top: 0; z-index: 1; }
