@@ -139,7 +139,8 @@ async function scan() {
         subscriptions = next;
       } else if (row.event === 'entry_candidate' && Date.now() - row.at.wallMs < 1000) {
         probes.set(row.symbol, { at: row.at.wallMs, promise: fetchDepth(row.symbol) });
-      } else if (row.event === 'ioc_outcome' && row.sentAt && row.sentQuote && Number.isFinite(row.ackMs)) {
+      } else if (['ioc_outcome', 'limit_entry_outcome'].includes(row.event) &&
+          row.sentAt && row.sentQuote && Number.isFinite(row.ackMs)) {
         const probe = probes.get(row.symbol);
         const candidate = probe && Math.abs(row.sentAt.wallMs - probe.at) < 1000 ? probe : null;
         const work = inspectAttempt(row, candidate)

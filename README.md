@@ -2,7 +2,7 @@
 
 A Node.js framework for detecting fast moves on a reference exchange and testing whether a second exchange still offers an executable price gap. The shared code covers signal detection, quote validation, paper execution, order reconciliation, and a dashboard that reads journals from any venue.
 
-The repository ships working public-feed configurations for Binance → Bitunix and Binance → LBank. Bitunix includes the authenticated IOC runner. LBank includes its paper simulator, browser transport, broker, and guarded live runner. A custom venue can plug into the same public-feed runner and dashboard. Live execution on a new venue requires a broker adapter that understands its order and recovery semantics.
+The repository ships working public-feed configurations for Binance → Bitunix and Binance → LBank. Bitunix includes an authenticated GTC runner with timed cancellation. LBank includes its paper simulator, browser transport, broker, and guarded live runner. A custom venue can plug into the same public-feed runner and dashboard. Live execution on a new venue requires a broker adapter that understands its order and recovery semantics.
 
 Start with [OpenClaw and DeepSeek Flash setup](docs/setup.md). The deterministic runner can also run on its own. OpenClaw can help operate or inspect the project. Model inference stays outside order dispatch.
 

@@ -150,11 +150,13 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
       if (p.effectType == null) throw new Error('effectType required: 1=GTC 2=FOK 3=IOC (never default to GTC)');
       var d = { amount: String(p.amount), side: String(p.side), price: String(p.price), symbol: p.symbol, effectType: p.effectType, reductionOnly: !!p.reductionOnly, couponClose: false, orderUnit: 1, usePercentage: false, frontAmount: String(p.amount) };
       if (p.clientId) d.clientId = String(p.clientId);
-      return call('/order/limit', { data: d, retryRateLimit: Number(p.effectType) !== 3,
+      return call('/order/limit', { data: d, retryRateLimit: p.retryRateLimit ?? (Number(p.effectType) !== 3),
         beforeSend: p.beforeSend, onDispatch: p.onDispatch, onPacing: p.onPacing,
         get fetchDeadlineMs() { return p.fetchDeadlineMs; } });
     },
-    submitIoc: async function (p) {
+    submitIoc: function (p) { return this.submitLimitEntry({ ...p, effectType: 3 }); },
+    submitLimitEntry: async function (p) {
+      if (p.effectType !== 1 && p.effectType !== 3) throw Error('entry_effect_type_required');
       const clientId = p.clientId || ('b' + Date.now());
       let dispatchMs = null;
       let dispatchDeadlineMs;
@@ -163,7 +165,8 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
       let sentAmount = p.amount;
       let res;
       try {
-        res = await this.placeLimit({ symbol: p.symbol, side: p.side, price: p.price, amount: p.amount, effectType: 3, clientId: clientId, reductionOnly: p.reductionOnly,
+        res = await this.placeLimit({ symbol: p.symbol, side: p.side, price: p.price, amount: p.amount,
+          effectType: p.effectType, retryRateLimit: false, clientId, reductionOnly: p.reductionOnly,
           onDispatch: () => { dispatchMs = Date.now(); },
           get fetchDeadlineMs() { return dispatchDeadlineMs; },
           onPacing: ms => { pacingMs = ms; },
@@ -200,10 +203,11 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
           await this.findRecentOrder({ symbol: p.symbol, side: p.side, amount: sentAmount, price: sentPrice, sinceMs: dispatchMs - 5000 });
         return { ...out, uncertain: true, settled: false, unresolved: true, filledAmount: null, noFill: false };
       }
-      return { ...out, ...await this.observeIoc({ orderId, amount: sentAmount, side: p.side, price: sentPrice,
+      return { ...out, ...await this.observeLimitEntry({ orderId, amount: sentAmount, side: p.side, price: sentPrice,
         referencePrice: res.referencePrice ?? p.referencePrice, dispatchMs, fillTimeoutMs: p.fillTimeoutMs }) };
     },
-    observeIoc: async function (p) {
+    observeIoc: function (p) { return this.observeLimitEntry(p); },
+    observeLimitEntry: async function (p) {
       const { orderId, dispatchMs = Date.now() } = p;
       const out = {};
       const deadline = Date.now() + (p.fillTimeoutMs || 6000);
@@ -246,8 +250,7 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
       while (!p.signal?.aborted && Date.now() < deadline) {
         await collectDeals();
         if (p.signal?.aborted) break;
-        // poll status every 3rd tick: an IOC never rests, so pending can be skipped,
-        // and this keeps us under the venue's rate limit
+        // Read terminal history here. The runner checks and cancels pending orders at its deadline.
         if (tick++ % 3 === 0) {
           const row = await this.findOrderRow(orderId, { skipPending: true });
           const st = row?.orderStatus || row?.status;
@@ -353,7 +356,10 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
     placeMarket: function (p) {
       return call('/order/market', { data: { amount: String(p.amount), side: String(p.side), symbol: p.symbol, reductionOnly: !!p.reductionOnly, couponClose: false, orderUnit: 1, usePercentage: false, frontAmount: String(p.amount) } });
     },
-    cancel: function (orderId, symbol) { return call('/order/cancel', { data: { orderId: String(orderId), symbol: symbol } }); },
+    cancel: function (orderId, symbol, opts) {
+      return call('/order/cancel', { data: { orderId: String(orderId), symbol },
+        onDispatch: opts?.onDispatch, retryRateLimit: opts?.retryRateLimit });
+    },
     cancelAll: function (side, symbol) { return call('/order/cancel-all', { data: symbol ? { side: side == null ? 0 : side, symbol: symbol } : { side: side == null ? 0 : side } }); },
     closePositionMarket: function (symbol, positionId) { return call('/position/close/market/all', { data: { symbol: symbol, positionId: String(positionId) }, retryRateLimit: false }); },
     close: function () { c.close(); }

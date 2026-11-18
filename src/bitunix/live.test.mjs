@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { accountExposure, BITUNIX_STOP_BPS, drawOrderValue, planLiveEntry, tradeOnce, venueStopPrice } from './live.mjs';
+import { accountExposure, BITUNIX_STOP_BPS, drawActionDelayMs, drawOrderValue, planLiveEntry, tradeOnce, venueStopPrice } from './live.mjs';
 import { bitunixModel } from './dashboard-model.mjs';
 import { moveOverTenMinutes, rankFastMovers, rankMovers } from './market.mjs';
 import { decideExit } from '../strategy.mjs';
@@ -24,7 +24,8 @@ function scenario({ submit, recover, latest = quote, stopAtExit = false, directi
   let elapsed = 0;
   let tpSl;
   const client = {
-    async submitIoc(params) {
+    async submitLimitEntry(params) {
+      assert.equal(params.effectType, 1);
       const fresh = params.beforeSend();
       if (!fresh) return { notSent: true };
       dispatched = true;
@@ -32,7 +33,7 @@ function scenario({ submit, recover, latest = quote, stopAtExit = false, directi
       calls.push(['submit', fresh.price, params.amount, params.side]);
       return submit;
     },
-    async observeIoc(params) {
+    async observeLimitEntry(params) {
       calls.push(['observe', params.orderId]);
       return recover;
     },
@@ -63,6 +64,13 @@ function scenario({ submit, recover, latest = quote, stopAtExit = false, directi
 test('a buy entry caps the price at the fresh midpoint', () => {
   assert.equal(plan.price, 100.50);
   assert.equal(plan.quantity, 0.003);
+});
+
+test('scheduled action jitter includes both bounds of the 700–1300ms GTC window', () => {
+  assert.equal(drawActionDelayMs(1000, () => 0), 700);
+  assert.equal(drawActionDelayMs(1000, () => 0.5), 1000);
+  assert.equal(drawActionDelayMs(1000, () => 0.999999), 1300);
+  assert.equal(drawActionDelayMs(60000, () => 0), 59700);
 });
 
 test('the exchange stop uses the worst IOC fill, fees and inward tick rounding for both sides', () => {
@@ -137,13 +145,14 @@ test('an acknowledged order resolves a partial fill and verifies flat after a lo
   assert.equal(attempt.gapAtExecutionBps, null);
 });
 
-test('deadline cancels only the exact pending order and verifies terminal zero fill', async () => {
+test('deadline dispatches cancel by acknowledged ID and verifies terminal zero fill', async () => {
   const s = scenario({ submit: { accepted: true, orderId: '101' }, recover: { settled: false }, position: null });
   let canceled = false;
   s.client.orders = async () => standard({ records: canceled ? [] : [
     { orderId: '102', symbol }, { orderId: '101', symbol },
   ] });
-  s.client.cancel = async (id, market) => {
+  s.client.cancel = async (id, market, options) => {
+    options.onDispatch();
     s.calls.push(['cancel', id, market]);
     canceled = true;
     return standard(null);
@@ -154,8 +163,42 @@ test('deadline cancels only the exact pending order and verifies terminal zero f
   s.client.isTerminal = status => status === 'CANCELED';
   assert.equal(await s.run(), 'no_fill');
   assert.deepEqual(s.calls, [['submit', '100.50', '0.003', 2], ['observe', '101'], ['cancel', '101', symbol]]);
-  assert.equal(s.events.find(x => x.event === 'ioc_outcome').entryDeadlineReached, true);
-  assert.equal(s.events.find(x => x.event === 'ioc_recovery').status, 'CANCELED');
+  assert.equal(s.events.find(x => x.event === 'limit_entry_outcome').entryDeadlineReached, true);
+  assert.equal(s.events.find(x => x.event === 'gtc_cancel_dispatch').cancelDelayMs, 10);
+  assert.equal(s.events.find(x => x.event === 'limit_entry_recovery').status, 'CANCELED');
+});
+
+test('a GTC fill racing a failed cancel is managed using confirmed cumulative quantity', async () => {
+  const s = scenario({ submit: { accepted: true, orderId: '101' }, recover: { settled: false }, stopAtExit: true });
+  s.client.cancel = async (id, market) => {
+    s.calls.push(['cancel', id, market]);
+    return { status: 200, body: { code: 10004 } };
+  };
+  const call = s.client.call;
+  s.client.call = async path => path !== '/order/history' ? call(path) : standard({ records: [
+    { orderId: '101', symbol, orderStatus: 'PART_FILLED_CANCELED', dealAmount: '0.002', positionId: '301' },
+  ] });
+  s.client.isTerminal = status => status === 'PART_FILLED_CANCELED';
+  assert.equal(await s.run(), 'flat');
+  assert.deepEqual(s.calls, [['submit', '100.50', '0.003', 2], ['observe', '101'], ['cancel', '101', symbol], ['close', symbol, '301']]);
+});
+
+test('lost GTC ack recovers and cancels a unique pending order with the matching stop', async () => {
+  const s = scenario({ submit: new Promise(() => {}), position: null });
+  const row = { orderId: '101', symbol, side: 2, amount: '0.003', price: '100.50', effectType: 1,
+    reductionOnly: false, ctime: '1970-01-01T00:00:01Z', orderStatus: 'CANCELED', dealAmount: '0',
+    tpSl: { stopLossPrice: String(venueStopPrice('buy', 100.50, 2)), stopLossType: 2 } };
+  let canceled = false;
+  s.client.orders = async () => standard({ records: canceled ? [] : [row] });
+  s.client.cancel = async (id, market) => {
+    s.calls.push(['cancel', id, market]);
+    canceled = true;
+    return standard(null);
+  };
+  s.client.call = async () => standard({ records: [row] });
+  s.client.isTerminal = status => status === 'CANCELED';
+  assert.equal(await s.run(), 'no_fill');
+  assert.deepEqual(s.calls, [['submit', '100.50', '0.003', 2], ['cancel', '101', symbol]]);
 });
 
 test('a lost ack keeps checking through empty and zero-fill history, then manages a linked late fill', async () => {
@@ -165,7 +208,7 @@ test('a lost ack keeps checking through empty and zero-fill history, then manage
     wait: async () => assert.ok(reads < 6),
   });
   const row = { orderId: '101', symbol, side: 2, amount: '0.003', price: '100.50',
-    effectType: 3, reductionOnly: false, ctime: '1970-01-01T00:00:17Z' };
+    effectType: 1, reductionOnly: false, ctime: '1970-01-01T00:00:17Z' };
   s.client.call = async path => {
     if (path !== '/order/history') return standard({ records: [] });
     reads++;
@@ -178,7 +221,7 @@ test('a lost ack keeps checking through empty and zero-fill history, then manage
   assert.equal(await s.run(), 'flat');
   assert.equal(reads, 4);
   assert.deepEqual(s.calls, [['submit', '100.50', '0.003', 2], ['close', symbol, '301']]);
-  assert.equal(s.events.find(x => x.event === 'ioc_recovery').orderId, '101');
+  assert.equal(s.events.find(x => x.event === 'limit_entry_recovery').orderId, '101');
 });
 
 test('a short uses a midpoint floor, opens with side 1 and closes against ask depth', async () => {

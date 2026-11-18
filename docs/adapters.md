@@ -23,7 +23,7 @@ The generic CLI detects and journals signals in monitor mode. Paper mode uses th
 
 ## Add execution
 
-Use the exported `Strategy` class with your own broker and explicit risk settings or build a venue-specific runner around the same signal and journal model. The [LBank broker](../src/live/lbank-broker.mjs) illustrates the shared strategy interface. The [Bitunix runner](../src/run-bitunix.mjs) illustrates a dedicated IOC lifecycle built around venue-specific semantics.
+Use the exported `Strategy` class with your own broker and explicit risk settings or build a venue-specific runner around the same signal and journal model. The [LBank broker](../src/live/lbank-broker.mjs) illustrates the shared strategy interface. The [Bitunix runner](../src/run-bitunix.mjs) illustrates a dedicated GTC lifecycle with timed cancellation and reconciliation.
 
 Implement and test capability checks, `rules`, `account`, `submitIoc`, `reconcile`, `openOrders`, `cancelOrder` and any venue-specific fill lookup. Use exact identifiers and cumulative executed quantities. Verify precision, minimum size, side conventions, partial fills, close behavior, and restart recovery. Write results in base units. Only an account observation can confirm flat. If an order acknowledgment is lost, pause new submissions and reconcile before resuming. Install a separate authenticated live command only after verifying the intended venue semantics. The generic public runner has only monitor and paper modes.
 

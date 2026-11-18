@@ -88,19 +88,27 @@ test('the browser drops a queued IOC before fetch if its dispatch deadline passe
       },
     }),
   });
-  const params = { ...order, ackOnly: true,
+  const params = { ...order, effectType: 1, ackOnly: true,
     beforeSend: () => ({ ...order, stopLossPrice: '1775.40', fetchDeadlineMs: 1000 }) };
-  const expired = await client.submitIoc(params);
+  const expired = await client.submitLimitEntry(params);
   assert.equal(expired.notSent, true);
   assert.equal(expired.deadlineExpired, true);
   assert.equal(fetches, 0);
   browserTime = 999;
-  const accepted = await client.submitIoc(params);
+  const accepted = await client.submitLimitEntry(params);
   assert.equal(accepted.orderId, orderId);
   assert.equal(fetches, 1);
   assert.equal(submittedBody.stopLossPrice, '1775.40');
+  assert.equal(submittedBody.effectType, 1);
   assert.equal(submittedBody.stopLossType, 2);
   assert.equal(submittedBody.slOrderPrice, undefined);
+});
+
+test('rate limiting does not cause a blind repeat of a GTC entry', async () => {
+  const { client, writes } = await mockClient({ submit: { code: 110006 } });
+  const result = await client.submitLimitEntry({ ...order, effectType: 1, ackOnly: true });
+  assert.equal(result.accepted, false);
+  assert.equal(writes(), 1);
 });
 
 test('warm IOC reuses browser session and skipped rechecks spend no request pacing', async () => {

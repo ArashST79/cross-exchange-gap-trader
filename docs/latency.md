@@ -25,7 +25,7 @@ These are historical measurements from one host and session, not an exchange ben
 
 - Persistent browser CDP connection with session headers prepared on startup account reads. Completion clears CDP timeout handles and the live client does not retain unsolicited browser events.
 - Asynchronous ranking in a separate worker, independent feed connections per watchlist group, bounded in-memory market history and a separate dashboard process.
-- The final gap check runs just before dispatch. A skipped candidate spends neither venue-request pacing nor the 20-second order-attempt cooldown. Actual venue response pacing is kept for requests that were sent.
+- The final gap check runs just before dispatch. A skipped candidate spends neither venue-request pacing nor the 19.7–20.3 second order-attempt cooldown. The journal records the requested GTC cancel delay, the actual time to send the cancellation, and the venue response.
 - Record timing checkpoints and skip reasons in the structured JSONL journal. Market messages are retained briefly in memory. The journal records signals, order lifecycle events and heartbeat counters. It is not a raw tick archive.
 
 ## Reproduce an entry-timing investigation

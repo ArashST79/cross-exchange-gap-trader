@@ -7,8 +7,8 @@ import { Worker } from 'node:worker_threads';
 import { clock, Market, Signals } from './strategy.mjs';
 import { normalizeBook, planEntry, validateUniverse } from './bitunix/market.mjs';
 import { checkAccount } from './bitunix/account-check.mjs';
-import { accountExposure, BITUNIX_ENTRY_DEADLINE_MS, BITUNIX_STOP_BPS, drawOrderValue, planLiveEntry, readLeverage, readSizingBalance,
-  savedSizing, tradeOnce } from './bitunix/live.mjs';
+import { accountExposure, BITUNIX_ACTION_JITTER_MS, BITUNIX_GTC_CANCEL_MS, BITUNIX_STOP_BPS,
+  drawActionDelayMs, drawOrderValue, planLiveEntry, readLeverage, readSizingBalance, savedSizing, tradeOnce } from './bitunix/live.mjs';
 import { acquireLock } from './live/lock.mjs';
 
 const [mode = '0', liveSymbol, quantityArg, ...extra] = process.argv.slice(2);
@@ -128,8 +128,8 @@ let activeTrade = null;
 let rotating = false;
 let unresolved = false;
 let reconcilingEntry = false;
-let lastAttempt = -Infinity;
-let lastVerifiedClose = -Infinity;
+let nextAttemptAt = -Infinity;
+let nextAfterCloseAt = -Infinity;
 let ordersSubmitted = 0;
 let tradesClosed = 0;
 file.on('error', error => { fatal = error; });
@@ -143,7 +143,7 @@ const totals = { bitunixBooks: 0, binanceTrades: 0, signals: 0, eligible: 0 };
 const write = row => file.write(JSON.stringify({ ...row, at: row.at ?? clock() }) + '\n');
 const startup = { event: 'startup', mode: live ? 'live' : 'monitor', symbols, excluded, moveThresholdBps, minGapBps,
   ...(live ? { sides: ['buy', 'sell'], stopBps: BITUNIX_STOP_BPS, venueStopTriggerType: 'mark_price',
-    entryDeadlineMs: BITUNIX_ENTRY_DEADLINE_MS,
+    entryTimeInForce: 'GTC', cancelTargetMs: BITUNIX_GTC_CANCEL_MS, actionJitterMs: BITUNIX_ACTION_JITTER_MS,
     maxFilledEntries: liveAll ? null : 1, tradingSymbols: [...readySymbols], executionExcluded } :
     { observationSizeUsdt: notionalUsdt }),
   ...(liveAll ? { sizing: savedSizing, sizingBalanceUsdt: balance,
@@ -227,8 +227,8 @@ function tradeFrame(payload, at) {
         planEntry({ signal, snapshot, rule, notionalUsdt, minGapBps });
       const reason = plan.reason ?? (live && (
         stopping || fatal ? 'operator_stop' : activeTrade ? 'busy' : rotating ? 'universe_refresh' :
-          evaluated.monoMs - lastAttempt < 20000 ? 'attempt_gap' :
-            evaluated.monoMs - lastVerifiedClose < 60000 ? 'global_cooldown' : null));
+        evaluated.monoMs < nextAttemptAt ? 'attempt_gap' :
+        evaluated.monoMs < nextAfterCloseAt ? 'global_cooldown' : null));
       if (!reason) totals.eligible++;
       write({ event: reason ? 'signal_skipped' : 'entry_candidate', at: evaluated,
         symbol: signal.symbol, side: signal.side, moveBps: signal.moveBps,
@@ -242,22 +242,25 @@ function tradeFrame(payload, at) {
           notionalUsdt: orderValue, minGapBps,
           stopping: () => stopping || Boolean(fatal),
           write: row => {
-            if (row.event === 'ioc_outcome' && row.sentAt) {
+            if (row.event === 'limit_entry_outcome' && row.sentAt) {
               ordersSubmitted++;
-              lastAttempt = row.sentAt.monoMs;
+              row.attemptCooldownMs = drawActionDelayMs(20000);
+              nextAttemptAt = row.sentAt.monoMs + row.attemptCooldownMs;
               reconcilingEntry = row.entryDeadlineReached === true;
             }
-            if (row.event === 'ioc_recovery') reconcilingEntry = false;
+            if (row.event === 'limit_entry_recovery') reconcilingEntry = false;
             write(row);
             console.log(JSON.stringify(row));
           } }).then(async outcome => {
           unresolved = outcome === 'unresolved';
           if (unresolved || outcome === 'flat_unprotected' || (outcome === 'flat' && !liveAll)) stopping = true;
-          write({ event: 'live_attempt_end', outcome });
+          const closed = outcome === 'flat' || outcome === 'flat_unprotected';
+          const postCloseCooldownMs = closed ? drawActionDelayMs(60000) : undefined;
+          write({ event: 'live_attempt_end', outcome, postCloseCooldownMs });
           console.log(JSON.stringify({ event: 'live_attempt_end', outcome }));
-          if (outcome === 'flat' || outcome === 'flat_unprotected') {
+          if (closed) {
             tradesClosed++;
-            lastVerifiedClose = clock().monoMs;
+            nextAfterCloseAt = clock().monoMs + postCloseCooldownMs;
             while (liveAll && !stopping && !fatal) {
               try {
                 balance = await readSizingBalance(client);

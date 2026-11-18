@@ -119,7 +119,8 @@ export function journalModel(files) {
           }
           break;
         }
-        case 'ioc_outcome': {
+        case 'ioc_outcome':
+        case 'limit_entry_outcome': {
           const quote = row.sentQuote;
           active = { session: id, venue: session.venue, at: wall(row.sentAt) ?? at, symbol: row.symbol, side: row.side ?? 'buy',
             status: row.unresolved ? 'unknown' : row.filledAmount > 0 ? 'filled' : 'unfilled',
@@ -132,6 +133,7 @@ export function journalModel(files) {
           break;
         }
         case 'ioc_recovery':
+        case 'limit_entry_recovery':
           if (active?.symbol === row.symbol && (!active.orderId || active.orderId === row.orderId) && !row.unresolved) {
             active.orderId = row.orderId;
             active.status = row.status === 'NOT_SENT' ? 'skipped' : row.filledAmount > 0 ? 'filled' : 'unfilled';
