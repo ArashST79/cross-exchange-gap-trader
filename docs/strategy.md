@@ -1,5 +1,7 @@
 # Strategy and execution rules
 
+The common model uses two independently timestamped streams. Detect a short-window move on the reference venue, compare it with executable prices on the second venue, and measure how much of that difference survives entry and exit. Order semantics, position sizes, fees and exit thresholds belong to the execution adapter. The settings below describe the Bitunix implementation. [LBank has its own configuration](lbank.md).
+
 ## Universe and inputs
 
 The runner starts from [the saved symbols](../src/saved-pairs.json). It checks both exchanges' current USDT perpetual listings and Bitunix contract precision, minimum size, maximum limit volume, and trading status. In continuous mode it adds up to ten positive and ten negative 24-hour movers from Binance, refreshed hourly. Ten more contracts are ranked by absolute close-to-close change over the latest ten completed one-minute intervals, refreshed every ten minutes. The sets are deduplicated. Ranking runs in a worker. The saved, daily-mover and short-window feeds use their own WebSocket connections. Membership changes wait for an idle lifecycle, and new pairs need fresh data and verified leverage before entry.

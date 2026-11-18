@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>BTCC Execution Monitor</title>
+  <title>Cross-Exchange Execution Monitor</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
@@ -13,7 +13,7 @@
     <header class="top">
       <div class="identity">
         <span class="mark" aria-hidden="true">↗</span>
-        <div><div class="venue">BINANCE <span>→</span> BTCC</div><h1>Execution monitor</h1></div>
+        <div><div class="venue" id="venueLabel">Cross-exchange</div><h1>Execution monitor</h1></div>
       </div>
       <div class="status"><span id="health" class="badge"><i></i>Connecting</span><span id="updated" class="muted">Local · Read-only</span></div>
     </header>
@@ -21,6 +21,8 @@
     <div class="toolbar">
       <div class="context"><span id="symbolCount">—</span><span id="bookRate">—</span><span id="strategy">—</span></div>
       <div class="filters">
+        <label>Venue <select id="filterVenue"><option value="all">All venues</option></select></label>
+        <label>Mode <select id="filterMode"><option value="all">All modes</option><option value="live">Live</option><option value="paper">Paper</option><option value="monitor">Monitor</option></select></label>
         <label>Window <select id="filterTime"><option value="all">Recent sessions</option><option value="current">Current session</option><option value="hour">Last hour</option></select></label>
         <label>Pair <select id="filterSymbol"><option value="all">All pairs</option></select></label>
       </div>
@@ -29,7 +31,7 @@
     <section class="metrics" aria-label="Performance summary">
       <article class="metric"><span>Signals</span><strong id="signals">—</strong><small id="signalDetail">Recorded by the runner</small></article>
       <article class="metric"><span>Median gap captured</span><strong id="captured">—</strong><small id="captureDetail">Against the Binance price at decision</small></article>
-      <article class="metric"><span>Signal → fetch</span><strong id="dispatch">—</strong><small id="dispatchDetail">Latest timing format</small></article>
+      <article class="metric"><span>Signal → dispatch</span><strong id="dispatch">—</strong><small id="dispatchDetail">Latest timing format</small></article>
       <article class="metric"><span>Order HTTP round trip</span><strong id="http">—</strong><small id="httpDetail">Venue response timing</small></article>
     </section>
 
@@ -59,7 +61,7 @@
       <div id="tableEmpty" class="empty" hidden>No journal rows match these filters.</div>
       <footer><span id="rowCount"></span><button type="button" id="more" hidden>Show more</button></footer>
     </section>
-    <p class="note">Gap captured compares the actual BTCC fill price with the Binance reference at decision time. It excludes fees. Execution-time gap requires a verified fill timestamp and matching Binance quote.</p>
+    <p class="note">Gap captured compares the entry fill with the reference quote at dispatch. It excludes fees. Paper fills are simulated. Execution-time gap requires a verified fill timestamp and a matching reference quote.</p>
   </main>
 </body>
 </html>

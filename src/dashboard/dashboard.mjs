@@ -1,10 +1,13 @@
 import { createServer } from 'node:http';
 import { open, readdir, readFile, stat } from 'node:fs/promises';
-import { bitunixModel } from '../bitunix/dashboard-model.mjs';
+import { resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { journalModel } from './journal-model.mjs';
 
-const venue = 'Bitunix';
 const assetRoot = new URL('./', import.meta.url);
-const root = new URL('../bitunix/', import.meta.url);
+const roots = process.env.DASHBOARD_JOURNAL_DIR
+  ? [pathToFileURL(resolve(process.env.DASHBOARD_JOURNAL_DIR) + sep)]
+  : [new URL('../bitunix/', import.meta.url), pathToFileURL(resolve('journals') + sep)];
 const port = Number(process.argv[2] ?? 18793);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('invalid dashboard port');
 const MAX_BYTES = 256 * 1024;
@@ -14,27 +17,33 @@ const ASSETS = new Map(await Promise.all([
   ['/style.css', 'dashboard.css', 'text/css'],
   ['/app.js', 'dashboard.js', 'text/javascript'],
 ].map(async ([path, file, type]) => {
-  let body = await readFile(new URL(file, assetRoot), 'utf8');
-  if (path === '/') body = body.replaceAll('BTCC', 'Bitunix')
-    .replace('<html lang="en">', '<html lang="en" data-venue="Bitunix">')
-    .replace('Signal → fetch', 'Signal → dispatch');
+  const body = await readFile(new URL(file, assetRoot), 'utf8');
   return [path, { body, type }];
 })));
 
 const cache = new Map();
 let snapshot = JSON.stringify({ sessions: [], signals: [], attempts: [], updatedAt: null });
 async function refresh() {
-  const pattern = /^bitunix-(?:live|monitor)-\d{4}(?:-[\dTZ.]+)+\.jsonl$/;
-  const names = (await readdir(root)).filter(name => pattern.test(name))
-    .sort((a, b) => a.split('-').slice(2).join('-').localeCompare(b.split('-').slice(2).join('-'))).slice(-32);
+  const groups = await Promise.all(roots.map(async (root, index) => {
+    let names;
+    try { names = await readdir(root); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    return Promise.all(names.filter(name => (index === 0 && roots.length > 1
+      ? /^bitunix-(?:live|monitor)-.*\.jsonl$/.test(name) : /^[\w.-]+\.jsonl$/.test(name)
+    )).map(async name => {
+      const url = new URL(name, root);
+      return { name, id: index + '/' + name, url, info: await stat(url) };
+    }));
+  }));
+  const files = groups.flat().filter(file => file.info.isFile())
+    .sort((a, b) => a.info.mtimeMs - b.info.mtimeMs).slice(-32);
+  const ids = new Set(files.map(file => file.id));
   let changed = false;
   for (const key of cache.keys()) {
-    if (!names.includes(key)) { cache.delete(key); changed = true; }
+    if (!ids.has(key)) { cache.delete(key); changed = true; }
   }
-  for (const name of names) {
-    const url = new URL(name, root);
-    const info = await stat(url);
-    const prev = cache.get(name);
+  for (const { id, url, info } of files) {
+    const prev = cache.get(id);
     if (prev?.size === info.size && prev?.mtime === info.mtimeMs) continue;
     changed = true;
     const end = info.size;
@@ -54,12 +63,12 @@ async function refresh() {
     }
     const startup = prev?.startup ?? rows.find(row => row.event === 'startup');
     const tail = rows.slice(-MAX_ROWS);
-    cache.set(name, { rows: startup && !tail.includes(startup) ? [startup, ...tail] : tail, startup,
+    cache.set(id, { rows: startup && !tail.includes(startup) ? [startup, ...tail] : tail, startup,
       offset: start + Math.max(0, lastLine + 1),
       size: end, mtime: info.mtimeMs });
   }
   if (changed) {
-    snapshot = JSON.stringify({ ...bitunixModel(names.filter(name => cache.has(name)).map(name => [name, cache.get(name)])),
+    snapshot = JSON.stringify({ ...journalModel(files.map(file => [file.id, cache.get(file.id)])),
       updatedAt: Date.now() });
   }
 }
@@ -76,4 +85,4 @@ createServer((req, res) => {
   if (!asset) { res.writeHead(404).end(); return; }
   res.writeHead(200, { 'Content-Type': asset.type + '; charset=utf-8', 'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff' }).end(asset.body);
-}).listen(port, '127.0.0.1', () => console.log(venue + ' dashboard http://127.0.0.1:' + port + '/'));
+}).listen(port, '127.0.0.1', () => console.log('Execution dashboard http://127.0.0.1:' + port + '/'));

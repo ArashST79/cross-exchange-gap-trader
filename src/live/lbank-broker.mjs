@@ -1,0 +1,760 @@
+// Account-authorized LBank SwapU futures adapter.
+//
+// Transport is injected. Production passes live/lbank-transport.mjs; tests pass
+// fixtures. Request field names, serialization, Direction/OffsetFlag values and
+// the page-signed POST path are preserved from the supplied micro-handoff.
+//
+// Verified versus unverified venue semantics are reported by probe() and are
+// never silently assumed. Mutation methods refuse without an authorization
+// object from live/authorization.mjs.
+import { randomUUID } from 'node:crypto';
+import { GateError } from './authorization.mjs';
+import { clock } from '../strategy.mjs';
+
+const EPS = 1e-12;
+const num = value => Number.isFinite(Number(value)) ? Number(value) : null;
+const positive = value => Number.isFinite(value) && value > 0;
+const list = data => Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : null;
+
+const RULES = symbol => '/cfd/instrment/v1/tradeRuleDetail?productGroup=SwapU&instrument=' + encodeURIComponent(symbol.toLowerCase());
+const POSITIONS = '/cfd/query/v1.0/Position?ProductGroup=SwapU';
+const ORDERS = '/cfd/query/v1.0/Order';
+const TRADES = (page, size) => '/cfd/query/v1.0/Trade?pageNo=' + page + '&pageSize=' + size;
+const TRADE_PAGE_SIZE = 100;
+const TRADE_MAX_PAGES = 10;
+const SEND = '/cfd/cff/v1/SendOrderInsert';
+const ACTION = '/cfd/action/v1.0/SendOrderAction';
+
+function positionRows(row) {
+  const value = num(row?.Position ?? row?.Volume ?? row?.position);
+  return value === null ? null : value;
+}
+
+function rowSide(row) {
+  // Observed on this account: PosiDirection "0" = long, "1" = short.
+  const posi = String(row?.PosiDirection ?? '').trim();
+  if (posi === '0') return 'buy';
+  if (posi === '1') return 'sell';
+  const raw = row?.Direction ?? row?.PositionSide ?? row?.Side ?? row?.positionSide;
+  const text = String(raw ?? '').toLowerCase();
+  if (raw === 0 || raw === '0' || text === 'long' || text === 'buy') return 'buy';
+  if (raw === 1 || raw === '1' || text === 'short' || text === 'sell') return 'sell';
+  const value = positionRows(row);
+  // LBank position rows observed in the supervised round-trip exposed a signed
+  // Position and a PosiDirection field whose encoding is not yet verified.
+  // Fall back to the sign only; a positive position was observed for a long.
+  if (value !== null && value > 0) return 'buy';
+  if (value !== null && value < 0) return 'sell';
+  return null;
+}
+
+function rowLeverage(row) {
+  return num(row?.Leverage ?? row?.LeverageMultiple ?? row?.lever ?? row?.leverage);
+}
+
+function rowMarginMode(row) {
+  const raw = row?.MarginMode ?? row?.MarginType ?? row?.marginMode;
+  const text = String(raw ?? '').toLowerCase();
+  if (text === 'isolated' || raw === 1 && row?.IsIsolated !== undefined) return 'isolated';
+  if (text === 'cross' || text === 'crossed') return 'cross';
+  if (row?.IsIsolated !== undefined) {
+    const flag = Number(row.IsIsolated);
+    if (flag === 1) return 'isolated';
+    if (flag === 0) return 'cross';
+  }
+  return null;
+}
+
+function orderIdOf(row) {
+  const raw = row?.OrderSysID ?? row?.OrderSysId ?? row?.OrderID ?? row?.orderSysID;
+  return raw === undefined || raw === null ? null : String(raw);
+}
+
+function orderRemain(row) {
+  const remain = num(row?.VolumeRemain ?? row?.RemainVolume ?? row?.remainVolume);
+  if (remain !== null) return remain;
+  const volume = num(row?.Volume);
+  const filled = num(row?.FilledVolume ?? row?.Filled ?? row?.TradeVolume);
+  if (volume !== null && filled !== null) return Math.max(0, volume - filled);
+  return null; // unknown, counted as open
+}
+
+function orderFilled(row) {
+  const filled = num(row?.FilledVolume ?? row?.Filled ?? row?.TradeVolume);
+  if (filled !== null) return filled;
+  const volume = num(row?.Volume);
+  const remain = orderRemain(row);
+  if (volume !== null && remain !== null) return Math.max(0, volume - remain);
+  return null;
+}
+
+function orderFillPrice(row) {
+  return num(row?.AvgPrice ?? row?.AveragePrice ?? row?.TradePrice ?? row?.FillPrice);
+}
+
+function orderStatusOf(row) {
+  const raw = row?.OrderStatus ?? row?.OrderState ?? row?.Status ?? row?.OrderStatusName ?? row?.orderStatus;
+  return raw === undefined || raw === null ? null : String(raw).trim().toLowerCase();
+}
+
+// Only explicit textual terminal states are trusted. Numeric status codes are not guessed.
+function statusKind(row) {
+  const status = orderStatusOf(row);
+  if (!status) return null;
+  if (/cancel|cancelled|expired|revoked/.test(status)) return 'canceled';
+  if (/reject|invalid|error/.test(status)) return 'rejected';
+  if (/filled|done|complete/.test(status)) return 'filled';
+  if (/partial/.test(status)) return 'partial';
+  return 'other';
+}
+
+export class LbankFuturesBroker {
+  constructor({ transport, journal, authorization = null, volumeMultiple = null,
+    now = clock, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+    pollMs = 250, reconcileTimeoutMs = 5000, cancelTimeoutMs = 3000,
+    entryFillGraceMs = 0, flatConfirmMs = 400, closeFillGraceMs = 350, capabilities = null,
+    ruleTtlMs = 300000 } = {}) {
+    if (!transport || typeof transport.request !== 'function') throw new Error('transport_required');
+    if (!journal || typeof journal !== 'function') throw new Error('journal_required');
+    this.transport = transport;
+    this.journal = journal;
+    this.authorization = authorization;
+    this.volumeMultiple = volumeMultiple;
+    this.now = now;
+    this.sleep = sleep;
+    this.pollMs = pollMs;
+    this.reconcileTimeoutMs = reconcileTimeoutMs;
+    this.cancelTimeoutMs = cancelTimeoutMs;
+    this.entryFillGraceMs = entryFillGraceMs;
+    // A close that is canceled the instant it rests cannot fill on a moving book.
+    this.closeFillGraceMs = closeFillGraceMs;
+    this.flatConfirmMs = flatConfirmMs;
+    this.entryGraceApplied = new Set();
+    this.ruleTtlMs = ruleTtlMs;
+    this.capabilities = capabilities ?? {
+      timeInForceVerified: false,
+      fillLookupVerified: false,
+      reduceOnlyVerified: false,
+      clientOrderIdSupported: false,
+      leverageFieldVerified: false,
+      positionSideVerified: false,
+      nativeIoc: false,
+    };
+    this.rulesCache = new Map();
+    this.seen = new Map();
+    this.cancelAttempted = new Set();
+    this.partialReported = new Map();
+  }
+
+  get timeInForce() {
+    return this.capabilities.nativeIoc === true ? 'IOC' : 'emulated_by_cancel';
+  }
+
+  #approved() {
+    if (!this.authorization?.approved) throw new GateError('authorization_not_approved');
+    return this.authorization;
+  }
+
+  async rules(symbol) {
+    const cached = this.rulesCache.get(symbol);
+    if (cached && this.now().wallMs - cached.at < this.ruleTtlMs) return cached.rules;
+    const response = await this.transport.request({ path: RULES(symbol), method: 'GET' });
+    const data = response?.code === 200 ? response.data : null;
+    if (!data || typeof data !== 'object') throw new Error('rules_unavailable');
+    const priceTick = num(data.priceTick);
+    const volumeTick = num(data.volumeTick);
+    const minVolume = num(data.minOrderVolume);
+    const multiple = num(data.volumeMultiple ?? data.contractMultiplier) ?? num(this.volumeMultiple);
+    if (![priceTick, volumeTick, minVolume, multiple].every(positive)) throw new Error('invalid_instrument_rules');
+    if (volumeTick < minVolume - EPS) throw new Error('invalid_instrument_rules');
+    const rules = { priceTick, volumeTick, minVolume, contractMultiplier: multiple,
+      maxVolume: num(data.maxOrderVolume), riskLimit: num(data.availAmtRiskLimit),
+      minNotional: num(data.minOrderCost) };
+    this.rulesCache.set(symbol, { at: this.now().wallMs, rules });
+    return rules;
+  }
+
+  async positions({ gapMs = null } = {}) {
+    const response = await this.transport.request({ path: POSITIONS, method: 'GET', gapMs });
+    const rows = response?.code === 200 ? list(response.data) : null;
+    if (!rows) {
+      const error = new Error('positions_unavailable');
+      error.venueCode = response?.code ?? null;
+      error.httpStatus = response?.status ?? null;
+      throw error;
+    }
+    return rows;
+  }
+
+  // Order-linked fills from venue trade history. This is the only authoritative
+  // source of execution quantity and price; the order row aggregates and the
+  // position query cannot supply a fill price.
+  // Fills are deduplicated by trade ID and paginated to the end of history. A
+  // single 100-row page would silently lose an order's fills during busy periods,
+  // and duplicate rows would inflate both quantity and fees.
+  async fillsForOrder(orderId, { symbol = null, maxPages = TRADE_MAX_PAGES } = {}) {
+    if (typeof orderId !== 'string' || orderId.length === 0) return { fills: [], complete: false };
+    const byTradeId = new Map();
+    let complete = false;
+    for (let page = 1; page <= maxPages; page++) {
+      let response = null;
+      try { response = await this.transport.request({ path: TRADES(page, TRADE_PAGE_SIZE), method: 'GET' }); }
+      catch { return { fills: [...byTradeId.values()], complete: false, reason: 'trade_history_unavailable' }; }
+      const rows = response?.code === 200 ? list(response.data) : null;
+      if (!rows) return { fills: [...byTradeId.values()], complete: false, reason: 'trade_history_unavailable' };
+      for (const row of rows) {
+        if (String(row?.OrderSysID ?? '') !== orderId) continue;
+        if (symbol && String(row?.InstrumentID ?? '').toUpperCase() !== String(symbol).toUpperCase()) continue;
+        const tradeId = String(row?.TradeID ?? row?.BusinessNo ?? '');
+        if (tradeId.length === 0 || byTradeId.has(tradeId)) continue;
+        const quantity = num(row?.Volume);
+        const price = num(row?.Price);
+        if (!positive(quantity) || !positive(price)) continue;
+        byTradeId.set(tradeId, { id: tradeId, price, quantity,
+          fee: num(row?.Fee) ?? null,
+          exchangeExecutionMs: Number.isFinite(Number(row?.TradeTime)) ? Number(row.TradeTime) * 1000 : null,
+          source: 'venue_trade_history', aggregate: false });
+      }
+      if (rows.length < TRADE_PAGE_SIZE) { complete = true; break; }
+    }
+    return { fills: [...byTradeId.values()], complete };
+  }
+
+  async openOrders({ gapMs = null } = {}) {
+    const response = await this.transport.request({ path: ORDERS, method: 'GET', gapMs });
+    const rows = response?.code === 200 ? list(response.data) : null;
+    if (!rows) {
+      const error = new Error('orders_unavailable');
+      error.venueCode = response?.code ?? null;
+      error.httpStatus = response?.status ?? null;
+      throw error;
+    }
+    return rows.map(row => ({
+      orderId: orderIdOf(row), instrument: row?.InstrumentID ?? row?.InstrumentId ?? null,
+      side: rowSide(row), reduceOnlyFlag: row?.OffsetFlag === '1' || row?.OffsetFlag === 1,
+      volume: num(row?.Volume), remaining: orderRemain(row), filled: orderFilled(row),
+      fillPrice: orderFillPrice(row), raw: row,
+    })); // Keep rows without an ID: they still count as open exposure.
+  }
+
+  async account(symbol) {
+    // The pair is issued together on purpose: exposure and open orders must be
+    // read at the same instant, and serialising them by the rate-limit gap added
+    // ~130 ms to every entry.
+    const [positions, orders] = await Promise.all([
+      this.positions({ gapMs: 0 }), this.openOrders({ gapMs: 0 }),
+    ]);
+    const active = positions.filter(row => {
+      const quantity = positionRows(row);
+      return quantity !== null && Math.abs(quantity) > EPS;
+    });
+    // Read leverage/margin fields from any row for the instrument, including a flat row.
+    const row = positions.find(item => String(item?.InstrumentID ?? item?.InstrumentId ?? '').toUpperCase() === symbol.toUpperCase()) ?? null;
+    const quantity = row ? positionRows(row) ?? 0 : 0;
+    const side = row ? rowSide(row) : null;
+    const openOrderCount = orders.filter(order => order.remaining === null || order.remaining > EPS).length;
+    const multiple = num(this.volumeMultiple);
+    if (!positive(multiple)) throw new Error('contract_multiplier_unverified');
+    return {
+      flat: active.length === 0,
+      openOrderCount,
+      leverage: row ? rowLeverage(row) : null,
+      marginMode: row ? rowMarginMode(row) : null,
+      // A flat row still carries a PosiDirection; it is meaningless at zero size
+      // and must not look like a one-sided position to the strategy.
+      positionSide: row && Math.abs(quantity) > EPS ? side : null,
+      // Venue-reported average entry price, used when trade history has not caught
+      // up yet. It is authoritative venue data, not a reconstruction.
+      positionOpenPrice: row ? (num(row?.OpenPrice ?? row?.AvgPrice ?? row?.OpenAvgPrice) ?? null) : null,
+      // Strategy sizes in contracts; venue positions are base units.
+      positionQuantity: Math.abs(quantity) / multiple,
+      positionBase: Math.abs(quantity),
+      accountPositionCount: active.length,
+      rulesKnown: true,
+    };
+  }
+
+  #assertOrderWithinLimits({ symbol, side, price, quantity, reduceOnly }) {
+    const auth = this.#approved();
+    const allowed = Array.isArray(auth.scope?.symbols) ? auth.scope.symbols : [auth.scope?.symbol];
+    if (!allowed.includes(symbol)) throw new GateError('authorization_symbol_mismatch');
+    if (!positive(price) || !positive(quantity)) throw new GateError('order_size_or_price_invalid');
+    const multiple = num(this.volumeMultiple) ?? null;
+    if (!positive(multiple)) throw new GateError('contract_multiplier_unverified');
+    const baseQuantity = quantity * multiple;
+    const notional = baseQuantity * price;
+    if (!reduceOnly && baseQuantity > auth.scope.maxBaseQuantity + EPS) throw new GateError('authorization_base_quantity_exceeded');
+    if (!reduceOnly && notional > auth.scope.maxOrderNotionalUsdt + EPS) throw new GateError('authorization_order_notional_exceeded');
+    if (notional > auth.scope.maxTotalNotionalUsdt + EPS) throw new GateError('authorization_total_notional_exceeded');
+    return { baseQuantity, notional };
+  }
+
+  async submitIoc(request) {
+    const auth = this.#approved();
+    if (auth.grants.submitOrders !== true) throw new GateError('authorization_submit_not_granted');
+    const { clientOrderId, symbol, side, price, quantity, reduceOnly = false } = request;
+    if (typeof clientOrderId !== 'string' || !/^[\w-]{1,120}$/.test(clientOrderId)) throw new GateError('client_order_id_invalid');
+    if (side !== 'buy' && side !== 'sell') throw new GateError('order_side_invalid');
+    if (typeof reduceOnly !== 'boolean') throw new GateError('reduce_only_flag_invalid');
+    this.#assertOrderWithinLimits({ symbol, side, price, quantity, reduceOnly });
+
+    // Supervised multi-symbol mode removed the entry TIF gate. The adapter
+    // still reports emulated_by_cancel and cancels any resting remainder.
+    if (reduceOnly && auth.grants.cancelOrders !== true && this.timeInForce === 'emulated_by_cancel') {
+      throw new GateError('authorization_cancel_not_granted');
+    }
+
+    const body = {
+      InstrumentID: symbol,
+      ExchangeID: 'Exchange',
+      Direction: side === 'buy' ? '0' : '1',
+      OffsetFlag: reduceOnly ? '1' : '0',
+      OrderPriceType: '0',
+      OrderType: '0',
+      Price: price,
+      Volume: quantity,
+      orderProportion: '0.0000',
+    };
+    await this.journal({ event: 'order_send_attempt', clientOrderId, phase: request.phase ?? null,
+      symbol, side, reduceOnly, price, quantity, body, orderType: body.OrderType,
+      orderPriceType: body.OrderPriceType, offsetFlag: body.OffsetFlag, direction: body.Direction,
+      timeInForce: this.timeInForce });
+    const started = this.now();
+    let response;
+    try {
+      response = await this.transport.request({ path: SEND, method: 'POST', body });
+    } catch (error) {
+      await this.journal({ event: 'order_send_returned', clientOrderId, ok: false,
+        reason: 'transport_outcome_unknown', durationMs: this.now().monoMs - started.monoMs });
+      const gateError = new GateError('order_transport_outcome_unknown');
+      gateError.definitive = false;
+      throw gateError;
+    }
+    const returned = this.now();
+    const timing = timingOf(response, started, returned);
+    const accepted = response?.code === 200;
+    const orderId = orderIdOf(response?.data) ?? orderIdOf(response?.data?.data);
+    await this.journal({ event: 'order_send_returned', clientOrderId, ok: accepted && Boolean(orderId),
+      code: response?.code ?? null, httpStatus: response?.status ?? null, orderId, timing,
+      durationMs: returned.monoMs - started.monoMs });
+    if (!accepted) return { accepted: false, orderId, timing, wire: timing.wire,
+      timeInForce: this.timeInForce, reason: 'venue_rejected' };
+    if (!orderId) {
+      const data = response?.data;
+      const keys = data && typeof data === 'object' && !Array.isArray(data)
+        ? Object.keys(data).slice(0, 40) : [];
+      const nested = data?.data && typeof data.data === 'object' && !Array.isArray(data.data)
+        ? Object.keys(data.data).slice(0, 40) : [];
+      // Field names only; never response values or credentials.
+      await this.journal({ event: 'order_ack_without_id', clientOrderId, code: response?.code ?? null,
+        httpStatus: response?.status ?? null, keys, nestedKeys: nested });
+      const gateError = new GateError('order_ack_without_order_id');
+      gateError.definitive = false;
+      throw gateError;
+    }
+    this.seen.set(orderId, { orderId, volume: quantity, remaining: null, filled: null,
+      fillPrice: null, observedAt: returned.wallMs });
+    return { accepted: true, orderId, timing, wire: timing.wire, timeInForce: this.timeInForce };
+  }
+
+  async cancelOrder(orderId, { clientOrderId = null, reason = 'ioc_remainder' } = {}) {
+    const auth = this.#approved();
+    if (auth.grants.cancelOrders !== true) throw new GateError('authorization_cancel_not_granted');
+    if (typeof orderId !== 'string' || !/^[\w-]{1,120}$/.test(orderId)) throw new GateError('order_id_invalid');
+    this.cancelAttempted.add(orderId);
+    await this.journal({ event: 'order_cancel_request', clientOrderId, orderId, reason, at: this.now() });
+    const started = this.now();
+    let response;
+    try {
+      response = await this.transport.request({ path: ACTION, method: 'POST',
+        body: { ActionFlag: '1', OrderSysID: orderId } });
+    } catch {
+      await this.journal({ event: 'order_cancel_result', clientOrderId, orderId, state: 'unknown',
+        reason: 'cancel_transport_unknown', durationMs: this.now().monoMs - started.monoMs });
+      return { state: 'unknown', orderId };
+    }
+    const returned = this.now();
+    const accepted = response?.code === 200;
+    await this.journal({ event: 'order_cancel_ack', clientOrderId, orderId, accepted, code: response?.code ?? null,
+      httpStatus: response?.status ?? null, timing: timingOf(response, started, returned) });
+    // A rejected cancel is not finality: the order may have filled first.
+    return { state: accepted ? 'accepted' : 'rejected', orderId, code: response?.code ?? null };
+  }
+
+  async cancelAndReconcile(orderId, { clientOrderId = null, requestedQuantity = null, symbol = null, phase = null } = {}) {
+    const first = await this.cancelOrder(orderId, { clientOrderId, reason: 'ioc_remainder' });
+    if (first.state === 'unknown') return { state: 'unknown', orderId, reason: 'cancel_transport_unknown' };
+    const deadline = this.now().monoMs + this.cancelTimeoutMs;
+    let last = null, readFailures = 0;
+    while (true) {
+      let orders = null;
+      try { orders = await this.openOrders(); readFailures = 0; }
+      catch (error) { readFailures++; await this.journal({ event: 'order_read_failed', clientOrderId, orderId,
+        reason: 'open_orders_read_failed', stage: 'cancel_reconcile',
+        venueCode: error?.venueCode ?? null, httpStatus: error?.httpStatus ?? null,
+        message: String(error?.message ?? error).slice(0, 80), attempt: readFailures }); }
+      if (orders === null) {
+        if (this.now().monoMs >= deadline) {
+          await this.journal({ event: 'order_unknown', clientOrderId, orderId,
+            reason: 'order_read_unavailable' });
+          return { state: 'unknown', orderId, reason: 'order_read_unavailable', remaining: null };
+        }
+        await this.sleep(Math.min(1500, this.pollMs * 2 ** Math.min(readFailures, 3)));
+        continue;
+      }
+      const row = orders.find(order => order.orderId === orderId) ?? null;
+      if (!row) {
+        // Removed from the open list; distinguish filled from canceled by fills/position below.
+        return await this.#resolveAbsent(orderId, { clientOrderId, requestedQuantity, symbol, phase });
+      }
+      last = row;
+      if (row.filled !== null && row.filled > EPS && this.partialReported.get(orderId) !== row.filled) {
+        this.partialReported.set(orderId, row.filled);
+        await this.journal({ event: 'order_partial', clientOrderId, orderId,
+          filledQuantity: row.filled, remaining: row.remaining, price: row.fillPrice,
+          reason: 'cancel_race_partial' });
+      }
+      if (row.remaining !== null && row.remaining <= EPS) {
+        return this.#resolvedFromRow(row, { phase, clientOrderId });
+      }
+      if (this.now().monoMs >= deadline) break;
+      await this.sleep(this.pollMs);
+    }
+    await this.journal({ event: 'order_cancel_result', clientOrderId, orderId, state: 'unknown',
+      reason: 'cancel_finality_timeout', remaining: last?.remaining ?? null });
+    return { state: 'unknown', orderId, reason: 'cancel_finality_timeout', remaining: last?.remaining ?? null };
+  }
+
+  async reconcile(request) {
+    const { clientOrderId, symbol, side, quantity, reduceOnly = false, phase = null } = request;
+    const { orderId } = request;
+    if (!orderId) {
+      // LBank supplies no client-order ID. Matching an unknown order by attributes
+      // would guess identity; never cancel or terminate on that guess.
+      await this.journal({ event: 'order_unknown', clientOrderId,
+        reason: 'order_id_missing_no_client_id', symbol, side, quantity, reduceOnly, phase });
+      return { clientOrderId, terminal: false, remainingOpen: null, fills: [],
+        state: 'unknown', reason: 'order_id_missing_no_client_id' };
+    }
+    const deadline = this.now().monoMs + this.reconcileTimeoutMs;
+    let readFailures = 0;
+    while (true) {
+      let orders = null;
+      try { orders = await this.openOrders(); readFailures = 0; }
+      catch (error) { readFailures++; await this.journal({ event: 'order_read_failed', clientOrderId, orderId,
+        reason: 'open_orders_read_failed', stage: 'reconcile',
+        venueCode: error?.venueCode ?? null, httpStatus: error?.httpStatus ?? null,
+        message: String(error?.message ?? error).slice(0, 80), attempt: readFailures }); }
+      if (orders === null) {
+        if (this.now().monoMs >= deadline) {
+          await this.journal({ event: 'order_unknown', clientOrderId, orderId,
+            reason: 'order_read_unavailable' });
+          return { clientOrderId, terminal: false, remainingOpen: null, fills: [],
+            state: 'unknown', reason: 'order_read_unavailable' };
+        }
+        await this.sleep(Math.min(1500, this.pollMs * 2 ** Math.min(readFailures, 3)));
+        continue;
+      }
+      const row = orders.find(order => order.orderId === orderId) ?? null;
+      if (!row) return await this.#resolveAbsent(orderId, { requestedQuantity: quantity, symbol, phase, clientOrderId });
+      this.seen.set(orderId, { ...row, observedAt: this.now().wallMs });
+      if (row.remaining !== null && row.remaining <= EPS) {
+        return this.#resolvedFromRow(row, { phase, clientOrderId });
+      }
+      if (row.filled !== null && row.filled > EPS && this.partialReported.get(orderId) !== row.filled) {
+        this.partialReported.set(orderId, row.filled);
+        await this.journal({ event: 'order_partial', clientOrderId, orderId,
+          filledQuantity: row.filled, remaining: row.remaining, price: row.fillPrice });
+      }
+      // Give a marketable entry a short fill window before canceling. The old
+      // immediate cancel could kill an order before LBank matched it.
+      const graceMs = phase === 'open' ? this.entryFillGraceMs
+        : (typeof phase === 'string' && phase.startsWith('close') ? this.closeFillGraceMs : 0);
+      if (graceMs > 0 && !this.entryGraceApplied.has(orderId)) {
+        this.entryGraceApplied.add(orderId);
+        await this.sleep(graceMs);
+        continue;
+      }
+      // A resting remainder is canceled exactly once. This is required both for
+      // emulated IOC and for a supposedly-native IOC order that unexpectedly rests.
+      if (!this.cancelAttempted.has(orderId)) {
+        const result = await this.cancelAndReconcile(orderId, { clientOrderId, requestedQuantity: quantity, symbol, phase });
+        if (result.state === 'canceled' || result.state === 'filled' || result.state === 'partially_filled') {
+          return { clientOrderId, terminal: result.state !== 'partially_filled',
+            remainingOpen: result.state === 'partially_filled', fills: result.fills ?? [],
+            terminalReason: result.state === 'filled' ? 'filled' : 'canceled',
+            fillPriceSource: result.fillPriceSource ?? null, aggregate: result.aggregate === true };
+        }
+        await this.journal({ event: 'order_unknown', clientOrderId, orderId,
+          reason: result.reason ?? 'cancel_unresolved' });
+        return { clientOrderId, terminal: false, remainingOpen: null, fills: [],
+          state: 'unknown', reason: result.reason ?? 'cancel_unresolved' };
+      }
+      if (this.now().monoMs >= deadline) {
+        await this.journal({ event: 'order_unknown', clientOrderId, orderId,
+          reason: 'reconcile_timeout', remaining: row.remaining });
+        return { clientOrderId, terminal: false, remainingOpen: true, fills: [],
+          reason: 'order_still_open' };
+      }
+      await this.sleep(this.pollMs);
+    }
+  }
+
+  // Restart reconciliation: never submits, may cancel a known resting remainder.
+  async resolveExisting({ orderId = null, clientOrderId = null, symbol = null,
+    side = null, quantity = null, reduceOnly = false } = {}) {
+    if (!orderId) {
+      await this.journal({ event: 'order_unknown', clientOrderId,
+        reason: 'order_id_missing_no_client_id', phase: 'recovery' });
+      return { state: 'unknown', reason: 'order_id_missing_no_client_id' };
+    }
+    const result = await this.reconcile({ clientOrderId, orderId, symbol, side, quantity, reduceOnly, phase: 'recovery' });
+    const state = result.terminal
+      ? result.terminalReason === 'filled' ? 'filled'
+        : result.terminalReason === 'rejected' ? 'rejected' : 'canceled'
+      : 'unknown';
+    return { ...result, state, orderId };
+  }
+
+  #resolvedFromRow(row, { phase = null, clientOrderId = null } = {}) {
+    const fills = [];
+    const filled = row.filled;
+    const price = row.fillPrice;
+    if (filled !== null && filled > EPS) {
+      if (!positive(price)) {
+        return { clientOrderId, terminal: false, remainingOpen: false, fills: [],
+          state: 'unknown', reason: 'fill_price_unverified', fillPriceSource: null };
+      }
+      fills.push({ id: row.orderId + '-aggregate', price, quantity: filled,
+        aggregate: true, source: 'order_row_aggregate' });
+      return { clientOrderId, terminal: true, remainingOpen: false, fills,
+        state: 'filled', terminalReason: 'filled',
+        fillPriceSource: 'order_row_aggregate', aggregate: true, phase };
+    }
+    // Zero fill is terminal only when the venue states a terminal status.
+    const kind = statusKind(row.raw ?? row);
+    if (filled !== null && filled <= EPS && (kind === 'canceled' || kind === 'rejected')) {
+      return { clientOrderId, terminal: true, remainingOpen: false, fills: [],
+        state: kind, terminalReason: kind, fillPriceSource: null, aggregate: false, phase };
+    }
+    return { clientOrderId, terminal: false, remainingOpen: false, fills: [],
+      state: 'unknown',
+      reason: filled === null ? 'fill_quantity_unavailable' : 'zero_fill_terminal_status_unavailable',
+      phase };
+  }
+
+  async #resolveAbsent(orderId, { requestedQuantity = null, symbol = null, phase = null, clientOrderId = null } = {}) {
+    // Ask the venue what actually executed before inferring anything from an
+    // absent order row. Fill quantity and price exist only in trade history.
+    // Trade history lags the order row by a few hundred ms. Look a bounded number
+    // of times before concluding the outcome is unknown, so a normal fill is
+    // resolved as filled instead of forcing the recovery path.
+    let history = null;
+    if (symbol) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        history = await this.fillsForOrder(orderId, { symbol });
+        if (history?.fills?.length) break;
+        if (attempt < 2) await this.sleep(250 * (attempt + 1));
+      }
+    }
+    const historyFills = history?.fills ?? [];
+    if (historyFills.length > 0) {
+      const total = historyFills.reduce((sum, fill) => sum + fill.quantity, 0);
+      const tolerance = positive(requestedQuantity) ? requestedQuantity * 1e-9 + 1e-12 : 0;
+      if (positive(requestedQuantity) && total > requestedQuantity + tolerance) {
+        // More executed quantity than we asked for is a real discrepancy. Never
+        // clip it: report the fills and let the strategy halt and reconcile.
+        await this.journal({ event: 'fill_quantity_exceeds_request', clientOrderId, orderId, symbol, phase,
+          requestedQuantity, filledQuantity: total, excess: +(total - requestedQuantity).toFixed(8),
+          fillCount: historyFills.length, historyComplete: history.complete === true,
+          source: 'venue_trade_history' });
+        return { clientOrderId, terminal: false, remainingOpen: null, fills: historyFills,
+          state: 'unknown', reason: 'fills_exceed_request', fillPriceSource: 'venue_trade_history', phase };
+      }
+      await this.journal({ event: 'order_fills_recovered', clientOrderId, orderId, symbol, phase,
+        fillCount: historyFills.length, filledQuantity: total, requestedQuantity,
+        historyComplete: history.complete === true, source: 'venue_trade_history' });
+      return { clientOrderId, terminal: true, remainingOpen: false, state: 'filled', fills: historyFills,
+        terminalReason: 'filled', fillPriceSource: 'venue_trade_history', aggregate: false, phase };
+    }
+    if (history && history.complete === false) {
+      // Pagination stopped before the end of history: absence of fills here is
+      // not evidence of no fill, so the outcome stays unknown.
+      await this.journal({ event: 'order_unknown', clientOrderId, orderId, symbol, phase,
+        reason: 'trade_history_incomplete', requestedQuantity });
+      return { clientOrderId, terminal: false, remainingOpen: null, fills: [], state: 'unknown',
+        reason: 'trade_history_incomplete', phase };
+    }
+    const seen = this.seen.get(orderId);
+    if (seen) {
+      const filled = seen.filled ?? (seen.volume !== null && seen.remaining !== null
+        ? Math.max(0, seen.volume - seen.remaining) : null);
+      if (filled !== null && filled > EPS && positive(seen.fillPrice)) {
+        return { clientOrderId, terminal: true, remainingOpen: false, state: 'filled',
+          fills: [{ id: orderId + '-aggregate', price: seen.fillPrice, quantity: filled,
+            aggregate: true, source: 'last_seen_order' }],
+          terminalReason: 'filled', fillPriceSource: 'last_seen_order', aggregate: true, phase };
+      }
+      const kind = statusKind(seen.raw ?? seen);
+      if (filled !== null && filled <= EPS && (kind === 'canceled' || kind === 'rejected')) {
+        return { clientOrderId, terminal: true, remainingOpen: false, state: kind, fills: [],
+          terminalReason: kind, fillPriceSource: null, aggregate: false, phase };
+      }
+    }
+    // No order row and no authoritative fill record. A verified flat account with
+    // no open order proves there is no exposure, which is the fact risk decisions
+    // depend on; an unknown fill price alone must not turn a clean cancel into an
+    // incident that halts trading.
+    let account = null;
+    try { account = symbol ? await this.account(symbol) : null; } catch { account = null; }
+    const isExit = typeof phase === 'string' && phase.startsWith('close');
+    if (account !== null && account.flat === true && account.openOrderCount === 0) {
+      if (isExit) {
+        // For a reduce-only close, flat with no open order is the intended end
+        // state: the exit completed. The aggregate fill price is unavailable, so
+        // no fill is invented; the position facts are what matter here.
+        await this.journal({ event: 'exit_closed_price_unverified', clientOrderId, orderId,
+          reason: 'flat_account_no_open_orders', requestedQuantity });
+        return { clientOrderId, terminal: true, remainingOpen: false, state: 'filled',
+          fills: [], terminalReason: 'filled', fillPriceSource: null, aggregate: false,
+          priceUnverified: true, closedFlat: true, phase };
+      }
+      // An entry is not proven unfilled by one flat read: LBank's position view
+      // lands a beat after matching. Re-read after a short gap before concluding
+      // there is no exposure.
+      await this.sleep(this.flatConfirmMs);
+      let again = null;
+      try { again = await this.account(symbol); } catch { again = null; }
+      if (again !== null && again.flat === true && again.openOrderCount === 0 &&
+          !positive(again.positionQuantity)) {
+        await this.journal({ event: 'order_unfilled_confirmed', clientOrderId, orderId,
+          reason: 'flat_account_no_open_orders_confirmed', hadOrdinalRow: seen !== undefined && seen !== null,
+          requestedQuantity });
+        return { clientOrderId, terminal: true, remainingOpen: false, state: 'canceled',
+          fills: [], terminalReason: 'canceled', fillPriceSource: null, aggregate: false,
+          noExposure: true, phase };
+      }
+      await this.journal({ event: 'order_unknown', clientOrderId, orderId,
+        reason: 'flat_read_not_confirmed', roomForLateFill: true,
+        positionKnown: again !== null, flat: again?.flat ?? null,
+        positionSide: again?.positionSide ?? null, positionQuantity: again?.positionQuantity ?? null,
+        requestedQuantity });
+      return { clientOrderId, terminal: false, remainingOpen: null, fills: [], state: 'unknown',
+        reason: 'flat_read_not_confirmed', positionKnown: again !== null, flat: again?.flat ?? null,
+        positionSide: again?.positionSide ?? null, positionQuantity: again?.positionQuantity ?? null, phase };
+    }
+    await this.journal({ event: 'order_unknown', clientOrderId, orderId,
+      reason: seen ? 'terminal_status_unavailable' : 'order_history_or_fill_lookup_unavailable',
+      positionKnown: account !== null, flat: account?.flat ?? null,
+      positionSide: account?.positionSide ?? null, positionQuantity: account?.positionQuantity ?? null,
+      requestedQuantity });
+    return { clientOrderId, terminal: false, remainingOpen: null, state: 'unknown', fills: [],
+      reason: seen ? 'terminal_status_unavailable' : 'order_history_or_fill_lookup_unavailable', positionKnown: account !== null,
+      flat: account?.flat ?? null, positionSide: account?.positionSide ?? null,
+      positionQuantity: account?.positionQuantity ?? null, phase };
+  }
+
+  // Read-only capability probe. Never mutates account state.
+  async probe(symbol = 'BTCUSDT') {
+    const blockers = [];
+    let rules = null, positions = null, orders = null;
+    try { rules = await this.rules(symbol); } catch { blockers.push('instrument_rules_unavailable'); }
+    try { positions = await this.positions(); } catch { blockers.push('positions_unavailable'); }
+    try { orders = await this.openOrders(); } catch { blockers.push('open_orders_unavailable'); }
+    const positionSample = positions?.find(row => Math.abs(Number(row?.Position ?? row?.Volume ?? 0)) > 0) ?? positions?.[0] ?? null;
+    const orderSample = orders?.[0] ?? null;
+    const leverageFieldVerified = Boolean(positionSample && rowLeverage(positionSample) !== null);
+    const positionSideVerified = Boolean(positionSample && rowSide(positionSample) !== null);
+    // The open-order list is not a fill history. Absence is never proof of a fill
+    // or a cancel, and OffsetFlag presence alone does not prove reduce-only.
+    const fillLookupVerified = false;
+    const reduceOnlyVerified = false;
+    const microBase = num(this.authorization?.scope?.maxBaseQuantity) ?? 0.0001;
+    const minimumUnit = rules ? rules.volumeTick * rules.contractMultiplier : null;
+    const microRepresentable = positive(minimumUnit) && microBase + 1e-15 >= minimumUnit &&
+      Math.abs(microBase / minimumUnit - Math.round(microBase / minimumUnit)) < 1e-9;
+    if (!leverageFieldVerified) blockers.push('leverage_field_unverified');
+    if (!positionSideVerified) blockers.push('position_side_unverified');
+    if (!fillLookupVerified) blockers.push('fill_lookup_unverified');
+    if (!reduceOnlyVerified) blockers.push('reduce_only_flag_unverified');
+    if (!microRepresentable) blockers.push('micro_quantity_not_representable');
+    // The supplied SendOrderInsert body has no client-order-ID field.
+    blockers.push('client_order_id_unsupported');
+    // The supplied SendOrderInsert body has no explicit time-in-force field.
+    blockers.push('time_in_force_unverified');
+    const capabilities = {
+      nativeIoc: false,
+      timeInForceVerified: false,
+      clientOrderIdSupported: false,
+      fillLookupVerified,
+      reduceOnlyVerified,
+      leverageFieldVerified,
+      positionSideVerified,
+      instrumentRulesVerified: Boolean(rules && positive(rules.priceTick) && positive(rules.volumeTick) && positive(rules.minVolume)),
+      contractMultiplierVerified: Boolean(rules?.contractMultiplier > 0 && this.volumeMultiple !== null),
+      minimumBaseUnit: minimumUnit,
+      microRepresentable,
+    };
+    return { symbol, checkedAt: new Date(this.now().wallMs).toISOString(), capabilities,
+      blockers, rules, minimumBaseUnit: minimumUnit, microBaseQuantity: microBase, sample: { positionFields: positionSample ? Object.keys(positionSample).slice(0, 40) : [],
+        orderFields: orderSample ? Object.keys(orderSample.raw).slice(0, 40) : [] },
+      ready: blockers.length === 0 };
+  }
+
+  // Leverage change is never automatic. Kept for an explicitly approved action.
+  async setLeverage(symbol, leverage) {
+    const auth = this.#approved();
+    if (auth.grants.setLeverage !== true) throw new GateError('authorization_leverage_change_not_granted');
+    const allowed = Array.isArray(auth.scope?.symbols) ? auth.scope.symbols : [auth.scope?.symbol];
+    if (!allowed.includes(symbol)) throw new GateError('authorization_symbol_mismatch');
+    if (auth.scope.leveragePolicy === 'accept_current') {
+      if (!(Number.isInteger(leverage) && leverage >= 10 && leverage <= 50)) {
+        throw new GateError('supervised_leverage_out_of_range');
+      }
+    } else if (leverage !== auth.scope.leverage) {
+      throw new GateError('authorization_leverage_mismatch');
+    }
+    await this.journal({ event: 'leverage_change_request', symbol, leverage, at: this.now() });
+    const response = await this.transport.request({ path: '/cfd/position/v1/setMultiLeverage', method: 'POST',
+      body: { instrumentID: symbol, longLeverage: leverage, shortLeverage: leverage } });
+    const accepted = response?.code === 200;
+    await this.journal({ event: 'leverage_change_result', symbol, leverage, accepted,
+      code: response?.code ?? null, at: this.now() });
+    if (!accepted) throw new Error('leverage_change_rejected');
+    return { leverage, at: this.now() };
+  }
+}
+
+function timingOf(response, started, returned) {
+  const timing = response?.timing ?? {};
+  const network = response?.network ?? null;
+  const number = key => {
+    const value = Number(timing[key]);
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  };
+  const wire = {
+    dispatchToSendMs: null, // not measurable from the page API alone
+    sendToHeadersMs: Number.isFinite(network?.phases?.send_end_to_first_headers_ms)
+      ? network.phases.send_end_to_first_headers_ms : null,
+    signToFetchMs: number('auth_sign_ms'),
+    fetchToHeadersMs: number('fetch_to_headers_ms'),
+    bodyReadMs: number('response_body_ms'),
+    nodeTotalMs: number('node_total_ms'),
+    sessionSetupMs: number('session_setup_ms'),
+  };
+  return {
+    dispatchToAckMs: returned.monoMs - started.monoMs,
+    wire,
+    venueReportedMs: Number.isFinite(timing.node_total_ms) ? timing.node_total_ms : null,
+    network: network ? {
+      protocol: network.protocol ?? null,
+      connection_reused: network.connection_reused ?? null,
+      send_ms: network.phases?.send_ms ?? null,
+      send_end_to_first_headers_ms: network.phases?.send_end_to_first_headers_ms ?? null,
+      dns_ms: network.phases?.dns_ms ?? null,
+      connect_including_tls_ms: network.phases?.connect_including_tls_ms ?? null,
+    } : null,
+  };
+}
+
+export { RULES, POSITIONS, ORDERS, SEND, ACTION };

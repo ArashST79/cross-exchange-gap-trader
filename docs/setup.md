@@ -28,10 +28,12 @@ Use Node.js 22.18 or newer. Tests and the public market monitor require no third
 ```sh
 npm test
 npm run monitor -- 60
+npm run monitor:lbank -- 60
+npm run paper:lbank -- 60
 npm run dashboard
 ```
 
-The dashboard opens at `http://127.0.0.1:18793/`. It displays monitor and live journals in that folder, including historical sessions. It is a read-only local service and runs in a separate process. Port 18793 can be changed with `npm run dashboard -- 18794`.
+The [shared dashboard](adapters.md#feed-the-dashboard) opens at `http://127.0.0.1:18793/` and displays monitor, paper, and live journals. It runs in a separate, read-only process. Port 18793 can be changed with `npm run dashboard -- 18794`. See the [LBank guide](lbank.md) for its venue-specific setup.
 
 ## Browser transport and live execution
 

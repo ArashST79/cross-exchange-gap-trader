@@ -1,12 +1,17 @@
 {
-  "name": "bitunix-gap-trader",
-  "version": "1.0.0",
+  "name": "cross-exchange-gap-trader",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=22.18.0" },
   "scripts": {
-    "test": "node --test src/bitunix/live.test.mjs src/bitunix/ioc-safety.test.mjs",
+    "test": "node --test src/bitunix/live.test.mjs src/bitunix/ioc-safety.test.mjs src/lbank/offline.test.mjs src/lbank-live.test.mjs src/paper.test.mjs src/universe.test.mjs src/core/session.test.mjs",
     "monitor": "node src/run-bitunix.mjs",
+    "exchange": "node src/run-exchange.mjs",
+    "monitor:lbank": "node src/run-shadow.mjs",
+    "paper:lbank": "node src/run-paper.mjs",
+    "lbank:check": "node src/run-lbank-live.mjs check",
+    "lbank:probe": "node src/run-lbank-live.mjs probe",
     "dashboard": "node src/dashboard/dashboard.mjs"
   }
 }

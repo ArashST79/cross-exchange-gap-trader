@@ -1,6 +1,4 @@
 const $ = id => document.getElementById(id);
-const venue = document.documentElement.dataset.venue ?? 'BTCC';
-const bitunix = venue === 'Bitunix';
 const count = new Intl.NumberFormat('en-US');
 const time = new Intl.DateTimeFormat('en-GB', {
   month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'UTC',
@@ -15,7 +13,7 @@ const quantile = (sorted, fraction) => {
 };
 const labels = {
   quote_gate: 'Initial quote did not qualify', pre_dispatch_gate: 'Pre-dispatch gap too small',
-  quote_not_usable: 'Price feed missing or stale', no_book: 'Missing ' + venue + ' book',
+  quote_not_usable: 'Price feed missing or stale', no_book: 'Missing execution book',
   signal_stale: 'Signal too old', reserving: 'Another signal is being handled',
   attempt_gap: 'Minimum time between attempts', global_cooldown: 'Global cooldown',
   pair_cooldown: 'Pair cooldown', size_below_min: 'Below venue minimum size',
@@ -34,28 +32,30 @@ let selectedAttempt = null;
 const attemptKey = row => JSON.stringify([row.session,row.at,row.symbol]);
 
 function status(latest) {
+  set('venueLabel', latest?.venue ? latest.referenceVenue + ' → ' + latest.venue +
+    (latest.mode ? ' · ' + latest.mode.toUpperCase() + ' MODE' : '') : 'Cross-exchange');
   const age = latest?.heartbeat?.at == null ? Infinity : Date.now() - latest.heartbeat.at;
-  const live = !disconnected && !latest?.fatal && !latest?.ended && age < (bitunix ? 40000 : 95000);
+  const live = !disconnected && !latest?.fatal && !latest?.ended && age < 40000;
   const label = disconnected ? 'Reconnecting' : latest?.fatal ? String(latest.fatal) :
-    bitunix && live && latest?.heartbeat?.state === 'managing' ? 'Managing order or position' :
+    live && latest?.heartbeat?.state === 'managing' ? 'Managing order or position' :
     latest?.ended ? 'Session ended' : live ? (latest?.mode === 'live' ? 'Live feed active' : 'Feed active') :
       latest && Date.now() - latest.lastAt < 95000 ? 'Awaiting heartbeat' : 'Feed heartbeat unavailable';
   $('health').classList.toggle('good', live);
   $('health').lastChild.nodeValue = label;
   set('updated', snapshot?.updatedAt ? 'Local · ' + date(snapshot.updatedAt) + ' UTC' : 'Local · Read-only');
   set('symbolCount', latest?.symbols.length ? latest.symbols.length + ' monitored pairs' +
-    (bitunix && latest.tradingSymbols.length !== latest.symbols.length ? ' · ' + latest.tradingSymbols.length + ' enabled' : '') : 'Pairs unavailable');
-  $('symbolCount').title = bitunix ? [
+    (latest.tradingSymbols.length !== latest.symbols.length ? ' · ' + latest.tradingSymbols.length + ' enabled' : '') : 'Pairs unavailable');
+  $('symbolCount').title = [
     latest?.nextFastRotationAt && 'Next 10-minute ranking at ' + date(latest.nextFastRotationAt) + ' UTC',
     latest?.nextRotationAt && 'Next 24-hour ranking at ' + date(latest.nextRotationAt) + ' UTC',
-  ].filter(Boolean).join(' · ') : '';
+  ].filter(Boolean).join(' · ');
   set('bookRate', Number.isFinite(latest?.heartbeat?.booksPerMin) ?
     count.format(latest.heartbeat.booksPerMin) + ' book updates/min' : 'Book rate unavailable');
   set('strategy', latest?.moveBps != null && latest?.minGapBps != null ?
     latest.moveBps + ' bps trigger · ' + latest.minGapBps + ' bps minimum gap' +
-      (bitunix && latest.sizing ? ' · ' + Math.round(latest.sizing.marginMinShare * 100) + '–' +
+      (latest.sizing ? ' · ' + Math.round(latest.sizing.marginMinShare * 100) + '–' +
         Math.round(latest.sizing.marginMaxShare * 100) + '% margin' : '') +
-      (bitunix && latest.sides?.includes('sell') ? ' · Long and short' : '') : 'Strategy settings unavailable');
+      (latest.sides?.includes('sell') ? ' · Long and short' : '') : 'Strategy settings unavailable');
 }
 
 function metric(id, detailId, rows, field, unit, digits, label) {
@@ -149,7 +149,7 @@ function details(row) {
   $('detail').hidden = false;
   selectedAttempt = attemptKey(row);
   const formatPrice = value => Number.isFinite(value) ? String(value) : '—';
-  const socket = row.socket == null ? 'Unknown' : row.socket ? 'Reused' : 'New connection';
+  const venue = row.venue ?? 'Execution venue';
   const header = document.createElement('h3');
   header.textContent = row.symbol + ' · ' + (row.side === 'sell' ? 'Short' : row.side === 'buy' ? 'Long' : 'Side unknown') +
     ' · ' + date(row.at) + ' UTC';
@@ -178,16 +178,17 @@ function details(row) {
     ['Entry gap', [
       ['Gap at decision', format(row.gapBps,' bps')],
       ['Gap retained', format(row.captureBps,' bps') + (row.capturePct == null ? '' : ' · ' + format(row.capturePct,'%'))],
-      ['Binance at decision', formatPrice(row.binanceDecisionPrice)],
+      ['Reference price at decision', formatPrice(row.binanceDecisionPrice)],
       [venue + ' at decision', formatPrice(row.touch)],
-      [venue + ' entry fill', row.fillPriceVerified ? formatPrice(row.fillPrice) : 'Unverified'],
+      [venue + ' entry fill', row.fillPriceVerified ? formatPrice(row.fillPrice) :
+        row.basket != null ? formatPrice(row.fillPrice) + ' simulated' : 'Unverified'],
       ['Entry slippage',format(row.slippageBps,' bps')],
     ]],
     ['Trade outcome', [
       ['Exit reason',exitReason],
       [venue + ' exit fill',formatPrice(row.closePrice)],
       ['Gain at exit midpoint',format(costs.grossAtExitMidBps,' bps')],
-      [bitunix ? 'Estimated exit spread and depth cost' : 'Exit spread cost',format(costs.exitSpreadCostBps,' bps')],
+      ['Estimated exit spread and depth cost',format(costs.exitSpreadCostBps,' bps')],
       ['Exit slippage cost',format(costs.exitSlippageBps ?? row.exitSlippageBps,' bps')],
       ['Actual fill-to-fill return before fees',format(row.tradeMoveBps,' bps')],
       ['Round-trip fees',fees],
@@ -199,19 +200,12 @@ function details(row) {
     ['Execution evidence', [
       ['Order state',row.status],
       ['Gap at execution', row.gapAtExecutionBps == null ? 'Unknown' : format(row.gapAtExecutionBps,' bps')],
-      ['Binance event → execution',range(latency.binanceEventToExecutionWindowMs)],
-      ['Binance trade → execution',range(latency.binanceTradeToExecutionWindowMs)],
+      ['Reference event → execution',range(latency.binanceEventToExecutionWindowMs)],
+      ['Reference trade → execution',range(latency.binanceTradeToExecutionWindowMs)],
       ['Local signal → execution',range(latency.localExecutionWindowMs)],
-      ...(bitunix ? [
-        ['Dispatch → fill observed', format(row.fillObservedMs,' ms')],
+        [row.basket == null ? 'Dispatch → fill observed' : 'Signal → simulated fill', format(row.fillObservedMs,' ms')],
         ['Close HTTP round trip', format(row.closeHttpMs,' ms')],
         ['Venue order ID', row.orderId ?? '—'],
-      ] : [
-        [venue + ' timestamp resolution',format(latency.venueTimePrecisionMs,' ms',0)],
-        ['Signal → fill report',format(latency.signalToFillReportMs,' ms')],
-        ['Connection',socket + (row.protocol ? ' · ' + row.protocol : '')],
-        ['Time to wire',format(row.wireMs,' ms')],
-      ]),
     ]],
   ];
   const grid = document.createElement('div');
@@ -242,9 +236,9 @@ function details(row) {
 function table(rows) {
   const orders = tab === 'attempts';
   const keys = orders
-    ? ['Time (UTC)','Pair','Side',venue + ' status','Decision gap','Gap captured','Trade return',
-      bitunix ? 'Signal → dispatch' : 'Signal → fetch','HTTP round trip',bitunix ? 'Fill observed' : 'Socket']
-    : ['Time (UTC)','Pair','Side','Binance move','Gap','Spread','Outcome'];
+    ? ['Time (UTC)','Pair','Side','Order status','Decision gap','Gap captured','Trade return',
+      'Signal → dispatch','HTTP round trip','Fill observed']
+    : ['Time (UTC)','Pair','Side','Reference move','Gap','Spread','Outcome'];
   const head = document.createElement('tr');
   for (const key of keys) {
     const cell = document.createElement('th'); cell.scope = 'col';
@@ -258,7 +252,7 @@ function table(rows) {
     const cells = orders
       ? [date(row.at),row.symbol,side,row.status,format(row.gapBps,' bps'),format(row.captureBps,' bps'),
         format(row.tradeMoveBps,' bps'),format(row.preSendMs,' ms',2),format(row.httpMs,' ms',0),
-        bitunix ? format(row.fillObservedMs,' ms',0) : row.socket === true ? 'Reused' : row.socket === false ? 'New' : '—']
+        format(row.fillObservedMs,' ms',0)]
       : [date(row.at),row.symbol,side,format(row.moveBps,' bps'),format(row.gapBps,' bps'),
         format(row.spreadBps,' bps'),row.intent ? 'Entry intent' : row.reasons.map(reason).join(', ') || 'Skipped'];
     cells.forEach((value,col) => {
@@ -276,14 +270,26 @@ function table(rows) {
   $('tableEmpty').hidden = rows.length !== 0;
   $('more').hidden = rows.length <= limit;
   set('rowCount',rows.length ? 'Showing ' + nodes.length + ' of ' + count.format(rows.length) : '');
-  set('journalHint',orders ? 'Click a row to inspect the fill and ' + (bitunix ? 'execution' : 'connection') + ' timing.' : 'Newest first · UTC');
+  set('journalHint',orders ? 'Click a row to inspect the fill and execution timing.' : 'Newest first · UTC');
 }
 
 function render() {
   if (!snapshot) { status(null); return; }
-  const latest = snapshot.sessions[0];
+  const venueFilter = $('filterVenue');
+  const venueName = venueFilter.value;
+  const venues = [...new Set(snapshot.sessions.map(session => session.venue))].filter(Boolean).sort();
+  if ([...venueFilter.options].slice(1).map(option => option.value).join() !== venues.join()) {
+    venueFilter.replaceChildren(new Option('All venues','all'), ...venues.map(name => new Option(name,name)));
+    venueFilter.value = venues.includes(venueName) ? venueName : 'all';
+  }
+  const mode = $('filterMode').value;
+  const sessions = snapshot.sessions.filter(session => (venueFilter.value === 'all' || session.venue === venueFilter.value) &&
+    (mode === 'all' || session.mode === mode));
+  const sessionIds = new Set(sessions.map(session => session.id));
+  const latest = sessions[0];
   status(latest);
-  const pairs = [...new Set([...snapshot.sessions.flatMap(s => s.symbols), ...snapshot.signals.map(s => s.symbol)])].filter(Boolean).sort();
+  const pairs = [...new Set([...sessions.flatMap(s => s.symbols),
+    ...snapshot.signals.filter(row => sessionIds.has(row.session)).map(row => row.symbol)])].filter(Boolean).sort();
   const select = $('filterSymbol');
   const before = select.value;
   const movers = new Map([
@@ -300,22 +306,22 @@ function render() {
     select.value = pairs.includes(before) ? before : 'all';
   }
   const window = $('filterTime').value;
-  const include = row => (select.value === 'all' || row.symbol === select.value) &&
+  const include = row => sessionIds.has(row.session) && (select.value === 'all' || row.symbol === select.value) &&
     (window === 'all' || (window === 'current' && row.session === latest?.id) ||
       (window === 'hour' && row.at >= Date.now()-3600000));
   const signals = snapshot.signals.filter(include);
   const attempts = snapshot.attempts.filter(include);
-  const fills = attempts.filter(row => row.fillPriceVerified || row.status === 'filled' || row.status === 'closed');
+  const fills = attempts.filter(row => Number.isFinite(row.fillPrice) || row.status === 'filled' || row.status === 'closed');
   set('signals',count.format(signals.length));
   set('signalDetail',count.format(attempts.length) + ' entry intents · ' + count.format(fills.length) + ' filled');
-  metric('captured','captureDetail',attempts,'captureBps',' bps',1,samples => samples.length + ' venue-reported fills · before fees');
+  metric('captured','captureDetail',attempts,'captureBps',' bps',1,samples => samples.length + ' fills in this view · before fees');
   metric('dispatch','dispatchDetail',attempts,'preSendMs',' ms',2,samples => 'Median · ' + samples.length + ' instrumented orders');
   if (!values(attempts,'preSendMs').length) {
     const legacy = values(attempts,'legacyPreSendMs');
     if (legacy.length) set('dispatchDetail','Earlier pre-send checkpoint: ' + format(quantile(legacy,.5),' ms',2) + ' median');
   }
-  metric('http','httpDetail',bitunix ? attempts : fills,'httpMs',' ms',0,samples =>
-    'p95 ' + format(quantile(samples,.95),' ms',0) + ' · ' + samples.length + (bitunix ? ' submissions' : ' filled entries'));
+  metric('http','httpDetail',attempts,'httpMs',' ms',0,samples =>
+    'p95 ' + format(quantile(samples,.95),' ms',0) + ' · ' + samples.length + ' submissions');
   chartRows = attempts.filter(row => Number.isFinite(row.gapBps)).slice(0,24).reverse();
   draw();
   renderReasons(signals);
@@ -329,6 +335,8 @@ function render() {
 
 function reset() { limit = 20; selectedAttempt = null; $('detail').hidden = true; render(); }
 $('filterTime').addEventListener('change',reset);
+$('filterVenue').addEventListener('change',reset);
+$('filterMode').addEventListener('change',reset);
 $('filterSymbol').addEventListener('change',reset);
 for (const button of document.querySelectorAll('[data-tab]')) {
   button.addEventListener('click',() => {

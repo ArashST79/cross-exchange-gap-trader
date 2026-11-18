@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tokyo Futures Monitor</title>
+<style>
+:root{color-scheme:dark;--bg:#101519;--panel:#171f25;--line:#2b3942;--muted:#a1b2bd;--text:#edf3f5;--mint:#8ce1be;--yellow:#ffcf87;--blue:#a8c8ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px system-ui,sans-serif}
+main{width:min(1280px,100%);margin:auto;padding:26px clamp(14px,4vw,40px) 48px}
+header{display:flex;justify-content:space-between;gap:18px;align-items:flex-start;margin-bottom:25px;flex-wrap:wrap}
+h1{font-size:clamp(26px,4vw,40px);margin:0 0 6px}h2{font-size:18px;margin:0}p{margin:8px 0;line-height:1.45}
+.muted{color:var(--muted)}.mint{color:var(--mint)}.warn{color:var(--yellow)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(152px,1fr));gap:10px;margin-bottom:16px}
+.stat,.box{background:var(--panel);border:1px solid var(--line);border-radius:10px}
+.stat{padding:14px 16px}.stat strong{display:block;font-size:24px;margin-top:4px;font-variant-numeric:tabular-nums}
+.box{margin:16px 0;overflow:hidden}.boxhead{padding:14px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left}
+th,td{padding:10px 14px;border-top:1px solid var(--line);white-space:nowrap;font-variant-numeric:tabular-nums}
+th{color:var(--muted);font-size:12px;font-weight:600}td:first-child{font-weight:700}
+button,input{font:inherit;background:#202c33;border:1px solid #445862;color:var(--text);border-radius:7px;padding:8px 12px}
+button{cursor:pointer}button:disabled{opacity:.5;cursor:wait}button:focus-visible,input:focus-visible{outline:2px solid var(--blue)}
+#pause{border-color:#87624c;color:#ffd7b8}.detail{padding:0 16px 16px}
+details{border-top:1px solid var(--line);padding:12px 16px}summary{cursor:pointer}
+code{font-size:13px}#errors{min-height:20px}td:nth-child(4),td:nth-child(5){white-space:normal}
+.banner{margin:0 0 18px;padding:12px 16px;border-radius:9px;font-weight:700;letter-spacing:.02em;border:1px solid var(--line);background:var(--panel)}
+.banner.paper{color:var(--blue);border-color:#3d5674}
+.banner.live{color:#ffb4b4;background:#3a1717;border-color:#7d2f2f}
+.banner.blocked{color:var(--yellow);border-color:#7a6036}
+#live-box{display:none}
+</style>
+<main>
+  <header>
+    <div><h1>Tokyo Futures Monitor</h1><p class="muted" id="run">Waiting for collector status</p></div>
+    <button id="pause" disabled>Pause paper entries</button>
+  </header>
+  <div class="banner paper" id="mode-banner">PAPER MODE — simulated fills only. No live orders are enabled.</div>
+  <div class="grid">
+    <div class="stat">Discovery<strong id="discovery">—</strong></div>
+    <div class="stat">Monitoring<strong id="monitoring">—</strong></div>
+    <div class="stat">Fresh on both feeds<strong class="mint" id="fresh">—</strong></div>
+    <div class="stat">Paper / live enabled<strong id="trading">0 / 0</strong></div>
+    <div class="stat">Live micro-test candidate<strong id="candidate">—</strong></div>
+  </div>
+  <p class="warn" id="errors" role="status"></p>
+  <section class="box" id="live-box">
+    <div class="boxhead"><h2>Live execution · BTCUSDT</h2><span class="muted" id="live-state">—</span></div>
+    <div class="grid" style="padding:14px 16px 0">
+      <div class="stat">Account<strong id="live-account">—</strong></div>
+      <div class="stat">Exposure<strong id="live-exposure">—</strong></div>
+      <div class="stat">Unresolved orders<strong id="live-unresolved">—</strong></div>
+      <div class="stat">Live P&L (gross)<strong id="live-pnl">—</strong></div>
+      <div class="stat">Fees<strong id="live-fees">—</strong></div>
+      <div class="stat">Last ack<strong id="live-latency">—</strong></div>
+    </div>
+    <p class="warn" id="live-blockers"></p>
+    <div class="scroll"><table>
+      <thead><tr><th>Client order</th><th>Exchange id</th><th>Phase</th><th>Side</th><th>Qty</th><th>Filled</th><th>State</th></tr></thead>
+      <tbody id="live-orders"></tbody>
+    </table></div>
+  </section>
+  <section class="box">
+    <div class="boxhead"><h2>Paper results · simulated</h2><span class="muted" id="paper-state">Waiting for paper collector</span></div>
+    <div class="scroll"><table>
+      <thead><tr><th>Basket</th><th>Cash</th><th>Realized net</th><th>Unrealized net</th><th>Fees</th><th>Fills / closed</th><th>Canceled</th><th>State</th></tr></thead>
+      <tbody id="baskets"></tbody>
+    </table></div>
+    <div id="basket-rejections"></div>
+  </section>
+  <section class="box">
+    <div class="boxhead"><h2>Recent paper orders and fills</h2><span class="muted">Simulated execution · USDT</span></div>
+    <div class="scroll"><table>
+      <thead><tr><th>Time (UTC)</th><th>Basket</th><th>Pair</th><th>Event</th><th>Side</th><th>Price</th><th>Quantity</th><th>Signal → fill</th><th>Entry fill gap</th><th>Reason</th></tr></thead>
+      <tbody id="paper-events"></tbody>
+    </table></div>
+  </section>
+  <section class="box">
+    <div class="boxhead"><h2>Frozen universe</h2><input id="filter" type="search" placeholder="Find a pair" aria-label="Filter pairs"></div>
+    <div class="scroll"><table>
+      <thead><tr><th>Pair</th><th>Slot</th><th>LBank identifier</th><th>Binance trades</th><th>LBank depth</th><th>Invalid books</th><th>Instrument check</th></tr></thead>
+      <tbody id="pairs"></tbody>
+    </table></div>
+  </section>
+  <section class="box">
+    <div class="boxhead"><h2>Signals</h2><span class="muted" id="signal-counts">—</span></div>
+    <div class="scroll"><table>
+      <thead><tr><th>Pair</th><th>Side</th><th>Move (bps)</th><th>Gap (bps)</th><th>Disposition</th></tr></thead>
+      <tbody id="signals"></tbody>
+    </table></div>
+  </section>
+  <section class="box">
+    <div class="boxhead"><h2>Adaptive proposals</h2><span class="muted" id="proposals">No completed ranking input</span></div>
+    <div id="ranking"></div>
+  </section>
+</main>
+<script src="/ui.js" defer></script>

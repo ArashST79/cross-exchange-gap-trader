@@ -1,18 +1,24 @@
-# Binance–Bitunix Gap Trader
+# Cross-Exchange Gap Trader
 
-A Node.js futures strategy that watches Binance USDT perpetuals for fast moves and trades a lagging Bitunix book with price-capped Immediate-or-Cancel orders. It takes either side, manages one position at a time, and serves a local dashboard from journal files.
+A Node.js framework for detecting fast moves on a reference exchange and testing whether a second exchange still offers an executable price gap. The shared code covers signal detection, quote validation, paper execution, order reconciliation, and a dashboard that reads journals from any venue.
 
-Start with [OpenClaw and DeepSeek Flash setup](docs/setup.md). The deterministic runner can also run on its own. OpenClaw can help operate or inspect the project. The order path runs entirely in Node.js and the authenticated browser transport.
+The repository ships working public-feed configurations for Binance → Bitunix and Binance → LBank. Bitunix includes the authenticated IOC runner. LBank includes its paper simulator, browser transport, broker, and guarded live runner. A custom venue can plug into the same public-feed runner and dashboard. Live execution on a new venue requires a broker adapter that understands its order and recovery semantics.
+
+Start with [OpenClaw and DeepSeek Flash setup](docs/setup.md). The deterministic runner can also run on its own. OpenClaw can help operate or inspect the project. Model inference stays outside order dispatch.
 
 ```sh
 npm test
 npm run monitor -- 60
+npm run paper:lbank -- 60
+npm run dashboard
 ```
 
 | Guide | What it covers |
 |---|---|
 | [Setup](docs/setup.md) | OpenClaw, DeepSeek Flash, Node.js, monitoring, the browser session, live startup and stop |
-| [Strategy](docs/strategy.md) | Coin selection, exact signal and price rules, sizing, IOC fills, exits, and accounting |
+| [Strategy](docs/strategy.md) | Shared approach, then the exact Bitunix signal, sizing, entry, exit, and accounting rules |
+| [LBank](docs/lbank.md) | Saved universe, paper simulation, and the bundled guarded execution adapter |
+| [Add an exchange and reuse the dashboard](docs/adapters.md) | Feed and broker contracts, local journal format, and a working adapter example |
 | [Latency and measurement](docs/latency.md) | What was measured, warm browser transport, feed freshness, failed fills, and how to reproduce the measurements |
 
-The default runner command uses public market data and records candidates without submitting orders. Live trading requires a separate command and an authenticated Bitunix session. A favorable Binance reference measures a relative entry price. A single-venue position remains exposed to price movement until it closes, and the strategy has no demonstrated positive expected return.
+Monitoring and paper commands use public market data. A favorable reference price measures a relative entry price. A single-venue position remains exposed to price movement until it closes, and the strategy has no demonstrated positive expected return.

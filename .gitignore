@@ -14,3 +14,7 @@ node_modules/
 chrome-profile/
 auth/
 runtime/
+journals/
+*.status.json
+*.status.json.pause
+*authorization.local.json
