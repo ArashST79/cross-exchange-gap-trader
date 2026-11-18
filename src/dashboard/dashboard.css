@@ -62,6 +62,8 @@ button:hover, select:hover { border-color: var(--teal); }
 .tabs button { font-size: 12px; border-color: transparent; color: var(--muted); }
 .tabs button[aria-pressed="true"] { background: #204135; color: var(--teal); }
 .order-filters { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 0 17px 12px; color: var(--muted); font-size: 12px; }
+.schedule { padding: 12px 17px; margin-bottom: 14px; }
+.schedule p { color: var(--muted); margin-top: 4px; font-size: 12px; }
 .distributions { margin-top: 22px; }
 .distribution-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 10px; }
 .distribution-heading p, .distribution-card p { color: var(--muted); font-size: 12px; }

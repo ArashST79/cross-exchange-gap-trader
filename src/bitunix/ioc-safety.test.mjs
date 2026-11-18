@@ -28,7 +28,7 @@ async function mockClient({
           return JSON.stringify({ userid: 'fixture' });
         }
         let body;
-        if (expression.includes('/order/limit"')) {
+        if (expression.includes('/order/limit"') || expression.includes('/order/market"')) {
           writes++;
           if (submit instanceof Error) throw submit;
           body = submit;
@@ -109,6 +109,31 @@ test('rate limiting does not cause a blind repeat of a GTC entry', async () => {
   const result = await client.submitLimitEntry({ ...order, effectType: 1, ackOnly: true });
   assert.equal(result.accepted, false);
   assert.equal(writes(), 1);
+});
+
+test('scheduled market entry sends the refreshed amount and stop without a limit price', async () => {
+  let payload;
+  const client = await open({
+    connectBrowser: async () => ({
+      attachPage: async () => {},
+      evaluate: async (expression, isFetch) => {
+        if (!isFetch) return JSON.stringify({ userid: 'fixture' });
+        return Function('fetch', 'return ' + expression)(async (url, options) => {
+          assert.ok(url.endsWith('/order/market'));
+          payload = JSON.parse(options.body);
+          return { status: 200, text: async () => JSON.stringify({ code: 0, data: { orderId } }) };
+        });
+      },
+    }),
+  });
+  const response = await client.submitMarketEntry({ ...order, ackOnly: true,
+    beforeSend: () => ({ price: '1800.00', amount: '0.004', stopLossPrice: '1783.00' }) });
+  assert.equal(response.orderId, orderId);
+  assert.equal(payload.amount, '0.004');
+  assert.equal(payload.frontAmount, '0.004');
+  assert.equal(payload.price, undefined);
+  assert.equal(payload.effectType, undefined);
+  assert.equal(payload.stopLossPrice, '1783.00');
 });
 
 test('warm IOC reuses browser session and skipped rechecks spend no request pacing', async () => {

@@ -249,7 +249,7 @@ function table(rows) {
   const orders = tab === 'attempts';
   const keys = orders
     ? ['Time (UTC)','Pair','Side','Order status','Close reason','Decision gap','Gap captured','Trade return',
-      'Signal → dispatch','HTTP round trip','Fill observed']
+      'Signal → dispatch','HTTP round trip','Fill observed','Strategy']
     : ['Time (UTC)','Pair','Side','Reference move','Gap','Spread','Outcome'];
   const head = document.createElement('tr');
   for (const key of keys) {
@@ -265,7 +265,7 @@ function table(rows) {
       ? [date(row.at),row.symbol,side,row.status,positionClosed(row) ? closeReasonLabel(row.closeReason) : '—',
         format(row.gapBps,' bps'),format(row.captureBps,' bps'),
         format(row.tradeMoveBps,' bps'),format(row.preSendMs,' ms',2),format(row.httpMs,' ms',0),
-        format(row.fillObservedMs,' ms',0)]
+        format(row.fillObservedMs,' ms',0),row.strategy === 'scheduled' ? 'Scheduled' : 'Gap']
       : [date(row.at),row.symbol,side,format(row.moveBps,' bps'),format(row.gapBps,' bps'),
         format(row.spreadBps,' bps'),row.intent ? 'Entry intent' : row.reasons.map(reason).join(', ') || 'Skipped'];
     cells.forEach((value,col) => {
@@ -284,6 +284,19 @@ function table(rows) {
   $('more').hidden = rows.length <= limit;
   set('rowCount',rows.length ? 'Showing ' + nodes.length + ' of ' + count.format(rows.length) : '');
   set('journalHint',orders ? 'Click a row to inspect the fill and execution timing.' : 'Newest first · UTC');
+}
+
+function renderSchedule(slot) {
+  $('schedulePanel').hidden = !slot;
+  if (!slot) return;
+  const utc = value => new Date(value).toISOString().slice(11, 19);
+  const status = slot.status.charAt(0).toUpperCase() + slot.status.slice(1);
+  set('scheduleStatus', utc(slot.start) + '–' + utc(slot.end) + ' UTC · Drawn time ' + utc(slot.dueAt) + ' UTC · ' + status);
+  const intent = slot.intent;
+  const description = intent ? [intent.symbol, intent.side === 'buy' ? 'Long' : 'Short', intent.entryKind.toUpperCase(),
+    Math.round(intent.marginShare * 100) + '% margin at 20×', (intent.holdMs / 60000).toFixed(1) + ' min hold'] : [];
+  if (slot.waitingReason || slot.outcome) description.push(reason(slot.waitingReason ?? slot.outcome));
+  set('scheduleDetail', description.join(' · '));
 }
 
 function render() {
@@ -319,7 +332,13 @@ function render() {
     select.value = pairs.includes(before) ? before : 'all';
   }
   const window = $('filterTime').value;
+  const strategy = $('filterStrategy');
+  const hasScheduled = Boolean(latest?.schedule || snapshot.attempts.some(row => row.strategy === 'scheduled'));
+  $('strategyFilter').hidden = !hasScheduled;
+  if (!hasScheduled) strategy.value = 'all';
+  renderSchedule(latest?.schedule);
   const include = row => sessionIds.has(row.session) && (select.value === 'all' || row.symbol === select.value) &&
+    (strategy.value === 'all' || (row.strategy ?? 'gap') === strategy.value) &&
     (window === 'all' || (window === 'current' && row.session === latest?.id) ||
       (window === 'hour' && row.at >= Date.now()-3600000));
   const signals = snapshot.signals.filter(include);
@@ -365,6 +384,7 @@ $('filterTime').addEventListener('change',reset);
 $('filterVenue').addEventListener('change',reset);
 $('filterMode').addEventListener('change',reset);
 $('filterSymbol').addEventListener('change',reset);
+$('filterStrategy').addEventListener('change',reset);
 $('filterPosition').addEventListener('change',reset);
 $('filterCloseReason').addEventListener('change',reset);
 for (const button of document.querySelectorAll('[data-tab]')) {

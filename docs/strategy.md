@@ -33,3 +33,11 @@ For a reverse-gap exit, compare bid with bid on a long and ask with ask on a sho
 ## Accounting
 
 The dispatch gap uses Bitunix's executable bid or ask, so entry spread is reflected. Retained gap substitutes the actual Bitunix entry fill price for that touch while holding the Binance dispatch reference fixed. Its basis-point figure is relative to the fill price. The percentage retained divides the signed fill-to-reference price difference by the signed touch-to-reference price difference, using the same reference in both. Fee costs, exit slippage, estimated exit-book spread and depth cost, and realized P&L are tracked separately. A high retained gap can coexist with a realized loss because the strategy holds one unhedged Bitunix position and exit prices can move.
+
+## Scheduled Bitunix entries
+
+The optional `node src/run-bitunix.mjs --live-all --scheduled` mode adds a second entry source to the gap runner. Both share one exclusive lifecycle. A scheduled slot waits for a flat, idle account, including the ordinary cooldowns. A pending entry or open position from either strategy blocks the other.
+
+The runner persists one random time per fixed two-hour UTC window, saves the trade draw, and consumes the slot before order dispatch. An expired slot is skipped. A restart cannot retry a consumed slot. The draw chooses an eligible BTCUSDT, ETHUSDT or SOLUSDT contract whose Bitunix leverage settings verify at 20×. Gap entries keep their 10× ceiling. The runner reads the configured leverage and leaves account leverage settings to the operator.
+
+The draw uses 60–90% of the latest available margin at 20×, subject to contract size limits. It chooses either direction and either a market entry or an IOC with equal probability. IOC pricing is capped at 50 bps through the fresh executable quote and requires enough visible depth at that price. The fill has a 10–20 minute hold target and a 100 bps software stop based on estimated net loss. The entry also requests a verified Bitunix mark-price stop and the runner refreshes available margin after a verified close. The dashboard shows the slot and separates scheduled entries from gap entries.

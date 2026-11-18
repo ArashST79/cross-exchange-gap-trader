@@ -16,6 +16,7 @@ auth/
 runtime/
 journals/
 position-timelines/
+scheduled-entry-state.json
 *.status.json
 *.status.json.pause
 *authorization.local.json

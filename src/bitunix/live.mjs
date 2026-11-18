@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { clock, decideExit, entryMaxSpreadBps, EXIT_LATE_GAP_GATE_MS, EXIT_MIN_HOLD_MS,
   EXIT_LATE_GAP_SHARE, HOLD_SKEW } from '../strategy.mjs';
 import { planEntry } from './market.mjs';
+import { SCHEDULED_ENTRY } from '../scheduled-entry.mjs';
 
 const positive = x => Number.isFinite(x) && x > 0;
 const validId = value => (typeof value === 'string' || Number.isSafeInteger(value)) &&
@@ -18,8 +19,8 @@ export function drawActionDelayMs(centerMs, rng = Math.random) {
     Math.min(2 * BITUNIX_ACTION_JITTER_MS, Math.floor(rng() * (2 * BITUNIX_ACTION_JITTER_MS + 1)));
 }
 
-export function venueStopPrice(side, limit, priceDigits) {
-  const threshold = BITUNIX_STOP_BPS / 10000;
+export function venueStopPrice(side, limit, priceDigits, stopBps = BITUNIX_STOP_BPS) {
+  const threshold = stopBps / 10000;
   const long = side === 'buy';
   const factor = long ? (1 + feeRate - threshold) / (1 - feeRate) : (1 - feeRate + threshold) / (1 + feeRate);
   const scale = 10 ** priceDigits;
@@ -126,14 +127,35 @@ export function planLiveEntry({ signal, snapshot, rule, quantity, notionalUsdt, 
   return plan;
 }
 
-async function recoverEntry({ client, symbol, venueSide, sentAt, sentQuote, acknowledgement, write, now, wait }) {
+export function planScheduledEntry({ side, snapshot, rule, notionalUsdt, entryKind }) {
+  if (!snapshot.lbankUsable || !positive(notionalUsdt)) return { reason: 'scheduled_quote_or_balance_unusable' };
+  const buy = side === 'buy', touch = snapshot.lbank.executablePrice;
+  const scale = 10 ** rule.priceDigits, qtyScale = 10 ** rule.qtyDigits;
+  const offset = SCHEDULED_ENTRY.limitOffsetBps / 10000;
+  const touchTicks = Math.round(touch * scale);
+  if (!Number.isSafeInteger(touchTicks)) return { reason: 'scheduled_limit_price_invalid' };
+  const offsetTicks = Math.floor(touchTicks * SCHEDULED_ENTRY.limitOffsetBps / 10000);
+  const price = (touchTicks + (buy ? offsetTicks : -offsetTicks)) / scale;
+  if (!positive(price) || (buy ? price < touch : price > touch)) return { reason: 'scheduled_limit_price_invalid' };
+  const sizePrice = Math.max(snapshot.lbank.ask * (1 + offset), price);
+  const quantity = Math.floor(Math.min(notionalUsdt / sizePrice, rule.maxQuantity) * qtyScale) / qtyScale;
+  if (!positive(quantity) || quantity < rule.minQuantity) return { reason: 'scheduled_size_under_minimum' };
+  const levels = snapshot.lbank.levels?.[buy ? 'asks' : 'bids'] ?? [];
+  const available = levels.filter(([p]) => buy ? p <= price : p >= price).reduce((sum, [, q]) => sum + q, 0);
+  if (entryKind === 'ioc' && available + quantity * 1e-12 < quantity) return { reason: 'scheduled_depth_insufficient' };
+  return { touch, price, quantity, reference: null, visibleQuantity: available };
+}
+
+async function recoverEntry({ client, symbol, venueSide, sentAt, sentQuote, entryKind, acknowledgement, write, now, wait }) {
   let identifiedId;
   let cancelAttempts = 0;
   let nextCancelAt = -Infinity;
   let lastNotice = -Infinity;
   const matchesOrder = row => row.symbol === symbol && validId(row.orderId) &&
-    Number(row.side) === venueSide && Number(row.effectType) === GTC && row.reductionOnly === false &&
-    Number(row.price) === sentQuote.price && Number(row.amount) === sentQuote.quantity &&
+    Number(row.side) === venueSide && row.reductionOnly === false &&
+    (entryKind === 'market' ? Number(row.type) === 2 :
+      Number(row.effectType) === (entryKind === 'ioc' ? 3 : GTC) && Number(row.price) === sentQuote.price) &&
+    Number(row.amount) === sentQuote.quantity &&
     Date.parse(row.ctime) >= Math.floor(sentAt.wallMs / 1000) * 1000;
   for (;;) {
     const ack = acknowledgement();
@@ -141,10 +163,10 @@ async function recoverEntry({ client, symbol, venueSide, sentAt, sentQuote, ackn
     const acknowledgedId = ack?.accepted && validId(ack.orderId) ? String(ack.orderId) : null;
     try {
       let pending;
-      if (!acknowledgedId || cancelAttempts) {
+      if (entryKind !== 'gtc' || !acknowledgedId || cancelAttempts) {
         pending = dataOf(await client.orders({ pageSize: 50 })).records;
         if (!Array.isArray(pending)) throw Error('bitunix_pending_response_invalid');
-        if (!acknowledgedId && !identifiedId && pending.length === 1 &&
+        if (entryKind === 'gtc' && !acknowledgedId && !identifiedId && pending.length === 1 &&
             matchesOrder(pending[0]) && matchesVenueStop(pending[0].tpSl ?? pending[0], sentQuote.venueStopPrice)) {
           identifiedId = String(pending[0].orderId);
           write({ event: 'gtc_pending_recovered', symbol, orderId: identifiedId });
@@ -152,7 +174,8 @@ async function recoverEntry({ client, symbol, venueSide, sentAt, sentQuote, ackn
       }
       const knownId = acknowledgedId ?? identifiedId;
       const pendingConfirmed = pending?.some(row => row.symbol === symbol && String(row.orderId) === knownId);
-      if (knownId && now().monoMs >= nextCancelAt && (pendingConfirmed || (acknowledgedId && !cancelAttempts))) {
+      const sendAtDeadline = entryKind === 'gtc' && acknowledgedId && !cancelAttempts;
+      if (knownId && now().monoMs >= nextCancelAt && (pendingConfirmed || sendAtDeadline)) {
         cancelAttempts++;
         const attempt = cancelAttempts;
         nextCancelAt = now().monoMs + 1500;
@@ -220,13 +243,15 @@ async function recoverEntry({ client, symbol, venueSide, sentAt, sentQuote, ackn
 
 export async function tradeOnce({
   client, market, signal, rule, plan, quantity, notionalUsdt, minGapBps, write, stopping,
-  now = clock, wait = delay, rng = Math.random, entryDeadlineMs,
+  scheduled, now = clock, wait = delay, rng = Math.random, entryDeadlineMs,
 }) {
   const { symbol, side } = signal;
   if (side !== 'buy' && side !== 'sell') throw Error('invalid_live_side');
   const long = side === 'buy';
   const venueSide = long ? 2 : 1;
   const sign = long ? 1 : -1;
+  const entryKind = scheduled?.entryKind ?? 'gtc';
+  const stopBps = scheduled ? SCHEDULED_ENTRY.stopBps : BITUNIX_STOP_BPS;
   let result;
   let sentAt;
   let sentQuote;
@@ -237,30 +262,34 @@ export async function tradeOnce({
   let deadlineReached;
   const deadline = new Promise(resolve => { deadlineReached = resolve; });
   try {
-    const submit = client.submitLimitEntry({
-      symbol, side: venueSide, effectType: GTC, price: plan.price.toFixed(rule.priceDigits),
+    const send = entryKind === 'market' ? client.submitMarketEntry : client.submitLimitEntry;
+    const submit = send.call(client, {
+      symbol, side: venueSide, effectType: entryKind === 'ioc' ? 3 : GTC, price: plan.price.toFixed(rule.priceDigits),
       amount: plan.quantity.toFixed(rule.qtyDigits), referencePrice: plan.reference, ackOnly: true,
       beforeSend() {
         const at = now();
         const snapshot = market.snapshot(symbol, side, at.wallMs);
-        const fresh = planLiveEntry({ signal, snapshot, rule, quantity, notionalUsdt, minGapBps });
-        const stopPrice = fresh.reason ? null : venueStopPrice(side, fresh.price, rule.priceDigits);
+        const fresh = scheduled
+          ? planScheduledEntry({ side, snapshot, rule, notionalUsdt, entryKind })
+          : planLiveEntry({ signal, snapshot, rule, quantity, notionalUsdt, minGapBps });
+        const stopPrice = fresh.reason ? null : venueStopPrice(side, entryKind === 'market' ? fresh.touch : fresh.price, rule.priceDigits, stopBps);
         const stopHasRoom = positive(stopPrice) &&
           (long ? stopPrice < snapshot.lbank?.bid : stopPrice > snapshot.lbank?.ask);
-        const reason = stopping() ? 'operator_stop' : fresh.reason ?? (stopHasRoom ? null : 'venue_stop_already_crossed');
+        const reason = stopping() ? 'operator_stop' : scheduled && at.wallMs >= scheduled.end ? 'scheduled_window_expired' :
+          fresh.reason ?? (stopHasRoom ? null : 'venue_stop_already_crossed');
         if (reason) {
           recheck = { reason, gapBps: snapshot.directionalGapBps, spreadBps: snapshot.spreadBps,
             bitunixBookAgeMs: snapshot.lbank?.ageMs ?? null, signalToRecheckMs: at.monoMs - signal.at.monoMs };
           return false;
         }
         sentAt = at;
-        const cancelDelayMs = entryDeadlineMs ?? drawActionDelayMs(BITUNIX_GTC_CANCEL_MS, rng);
-        sentQuote = { ...fresh, gapBps: snapshot.directionalGapBps, spreadBps: snapshot.spreadBps,
+        const cancelDelayMs = entryDeadlineMs ?? (scheduled ? 1000 : drawActionDelayMs(BITUNIX_GTC_CANCEL_MS, rng));
+        sentQuote = { ...fresh, gapBps: scheduled ? null : snapshot.directionalGapBps, spreadBps: snapshot.spreadBps,
           venueStopPrice: stopPrice, cancelDelayMs };
         timer = setTimeout(() => deadlineReached({ ...ack, unresolved: true, deadlineReached: true }), cancelDelayMs);
         return { price: fresh.price.toFixed(rule.priceDigits), referencePrice: fresh.reference,
           amount: fresh.quantity.toFixed(rule.qtyDigits), stopLossPrice: stopPrice.toFixed(rule.priceDigits),
-          fetchDeadlineMs: Date.now() + cancelDelayMs };
+          fetchDeadlineMs: Math.min(Date.now() + cancelDelayMs, scheduled?.end ?? Infinity) };
       },
     }).then(async response => {
       ack = response;
@@ -293,7 +322,8 @@ export async function tradeOnce({
       recheck, pacingMs: result.pacingMs, error: result.transportError });
     return 'skip';
   }
-  write({ event: 'limit_entry_outcome', timeInForce: 'GTC', symbol, side, sentAt, sentQuote, status: result.status, orderId: result.orderId,
+  write({ event: 'limit_entry_outcome', timeInForce: entryKind.toUpperCase(), strategy: scheduled ? 'scheduled' : 'gap',
+    symbol, side, sentAt, sentQuote, status: result.status, orderId: result.orderId,
     ackMs: result.ackMs, pacingMs: result.pacingMs, browserHttpMs: result.apiMs,
     browserFetchStartedAtMs: result.browserFetchStartedAtMs,
     signalToBrowserFetchMs: Number.isFinite(result.browserFetchStartedAtMs)
@@ -303,9 +333,9 @@ export async function tradeOnce({
     binanceEventToSendMs: sentAt && sentQuote ? sentAt.wallMs - signal.eventMs : null,
     executionTimestampMs: null, executionGapBps: null,
     filledAmount: result.filledAmount, unresolved: result.unresolved, entryDeadlineReached: result.deadlineReached,
-    error: result.error ?? result.transportError, fills: result.fills });
+    httpStatus: result.httpStatus, venueCode: result.code, error: result.error ?? result.transportError, fills: result.fills });
   if (result.deadlineReached) {
-    result = await recoverEntry({ client, symbol, venueSide, sentAt, sentQuote, acknowledgement: () => ack, write, now, wait });
+    result = await recoverEntry({ client, symbol, venueSide, sentAt, sentQuote, entryKind, acknowledgement: () => ack, write, now, wait });
     write({ event: 'limit_entry_recovery', symbol, orderId: result.orderId, status: result.notSent ? 'NOT_SENT' : result.status,
       filledAmount: result.filledAmount, unresolved: false });
     if (result.notSent) return 'skip';
@@ -319,8 +349,8 @@ export async function tradeOnce({
 
   const firstFillMs = sentAt && result.fillVisibleMs != null
     ? sentAt.monoMs + result.fillVisibleMs : now().monoMs;
-  const maxHoldMs = Math.round(300000 + 900000 * Math.pow(rng(), HOLD_SKEW));
-  const gapGateMs = rng() < EXIT_LATE_GAP_SHARE ? EXIT_LATE_GAP_GATE_MS : EXIT_MIN_HOLD_MS;
+  const maxHoldMs = scheduled?.holdMs ?? Math.round(300000 + 900000 * Math.pow(rng(), HOLD_SKEW));
+  const gapGateMs = scheduled ? Infinity : rng() < EXIT_LATE_GAP_SHARE ? EXIT_LATE_GAP_GATE_MS : EXIT_MIN_HOLD_MS;
   let position = result.position;
   let positionAlreadyClosed = result.positionAlreadyClosed;
   for (let attempt = 0; attempt < 8 && !position; attempt++) {
@@ -356,7 +386,7 @@ export async function tradeOnce({
   write({ event: 'position_confirmed', symbol, side, positionId: position.id, quantity: position.quantity,
     entryPrice: positive(position.price) ? position.price : null, gapAtDispatchBps: sentQuote?.gapBps ?? null,
     entryGapAgainstDispatchReferenceBps: receivedGap, fillGapAtPositionObservationBps: fillGap,
-    binancePriceAtPositionObservation: observedQuote.binance?.lastTrade ?? null });
+    binancePriceAtPositionObservation: observedQuote.binance?.lastTrade ?? null, maxHoldMs, stopBps });
 
   if (positionAlreadyClosed) return journalClose(client, position, 'venue_position_closed', write, wait);
 
@@ -376,7 +406,7 @@ export async function tradeOnce({
       const at = now();
       if (stopVerified && !verifiedLogged) {
         verifiedLogged = true;
-        write({ event: 'venue_stop_verified', symbol, positionId: position.id, triggerPrice: trigger, stopBps: BITUNIX_STOP_BPS });
+        write({ event: 'venue_stop_verified', symbol, positionId: position.id, triggerPrice: trigger, stopBps });
       }
       const snapshot = market.snapshot(symbol, side, at.wallMs);
       const elapsedMs = at.monoMs - firstFillMs;
@@ -387,7 +417,7 @@ export async function tradeOnce({
         lbankAsk: snapshot.lbankUsable ? snapshot.lbank.ask : null,
         binanceBid: snapshot.binanceBook?.usable ? snapshot.binanceBook.bid : null,
         binanceAsk: snapshot.binanceBook?.usable ? snapshot.binanceBook.ask : null,
-        elapsedMs, maxHoldMs, gapGateMs, stopBps: BITUNIX_STOP_BPS });
+        elapsedMs, maxHoldMs, gapGateMs, stopBps });
       const reason = positionMissing ? 'venue_position_closed' : stopping() ? 'operator_stop' :
         result.closeResidual ? 'entry_residual_after_venue_close' :
         !stopVerified && at.monoMs >= verifyBy ? 'venue_stop_unverified' :
@@ -397,7 +427,7 @@ export async function tradeOnce({
         const midpoint = snapshot.lbankUsable ? (snapshot.lbank.bid + snapshot.lbank.ask) / 2 : null;
         const estimatedExitSpreadBps = midpoint && exitPrice ? sign * (midpoint - exitPrice) / position.price * 10000 : null;
         write({ event: 'exit_decision', symbol, elapsedMs, exitReason, estimatedExitPrice: exitPrice,
-          estimatedExitSpreadBps, stopBps: BITUNIX_STOP_BPS, ...decision, reason: exitReason });
+          estimatedExitSpreadBps, stopBps, ...decision, reason: exitReason });
         break;
       }
       if (!stopVerified && !readingStop && at.monoMs >= nextStopRead) {

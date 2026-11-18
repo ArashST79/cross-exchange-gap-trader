@@ -8,16 +8,19 @@ import { clock, Market, Signals } from './strategy.mjs';
 import { normalizeBook, planEntry, validateUniverse } from './bitunix/market.mjs';
 import { checkAccount } from './bitunix/account-check.mjs';
 import { accountExposure, BITUNIX_ACTION_JITTER_MS, BITUNIX_GTC_CANCEL_MS, BITUNIX_STOP_BPS,
-  drawActionDelayMs, drawOrderValue, planLiveEntry, readLeverage, readSizingBalance, savedSizing, tradeOnce } from './bitunix/live.mjs';
+  drawActionDelayMs, drawOrderValue, planLiveEntry, planScheduledEntry, readLeverage, readSizingBalance, savedSizing, tradeOnce } from './bitunix/live.mjs';
 import { acquireLock } from './live/lock.mjs';
+import { drawScheduledTrade, openEntrySchedule, SCHEDULED_ENTRY } from './scheduled-entry.mjs';
 
-const [mode = '0', liveSymbol, quantityArg, ...extra] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const scheduledEnabled = args.length === 2 && args[0] === '--live-all' && args[1] === '--scheduled';
+const [mode = '0', liveSymbol, quantityArg, ...extra] = scheduledEnabled ? args.slice(0, 1) : args;
 const liveAll = mode === '--live-all';
 const live = mode === '--live' || liveAll;
 const lockPath = new URL('./bitunix/bitunix-live.lock', import.meta.url);
 const stopPath = token => new URL('./bitunix/bitunix-live-' + token + '.stop', import.meta.url);
 if (extra.length || (mode === '--live' ? liveSymbol !== 'ETHUSDT' || !/^\d+(\.\d+)?$/.test(quantityArg ?? '') : liveSymbol !== undefined)) {
-  throw Error('usage: node run-bitunix.mjs [seconds | --check-account | --live ETHUSDT base-quantity | --live-all | --stop-live]');
+  throw Error('usage: node run-bitunix.mjs [seconds | --check-account | --live ETHUSDT base-quantity | --live-all [--scheduled] | --stop-live]');
 }
 if (mode === '--stop-live') {
   const { pid, token } = JSON.parse(await readFile(lockPath, 'utf8'));
@@ -41,7 +44,7 @@ if (!/^\d+$/.test(duration) || ![moveThresholdBps, minGapBps, notionalUsdt]
   .every(value => Number.isFinite(value) && value > 0)) throw Error('invalid monitor settings');
 
 const previous = live && !liveAll ? [] : JSON.parse(await readFile(new URL('./saved-pairs.json', import.meta.url), 'utf8'));
-const requested = liveAll ? previous : live ? [liveSymbol] :
+const requested = liveAll ? [...new Set([...previous, ...(scheduledEnabled ? SCHEDULED_ENTRY.symbols : [])])] : live ? [liveSymbol] :
   [...new Set(process.env.BITUNIX_SYMBOLS?.split(',').map(x => x.trim()).filter(Boolean) ?? previous)];
 let initialRankingError;
 function discoverMovers(dayMovers) {
@@ -76,7 +79,7 @@ const quantity = live && !liveAll ? Number(quantityArg) : undefined;
 const readySymbols = new Set();
 const leverageBySymbol = new Map();
 const executionExcluded = [];
-let client, lock, balance;
+let client, lock, balance, schedule;
 async function verifyLeverage(symbol) {
   try {
     const leverage = await readLeverage(client, symbol);
@@ -104,6 +107,7 @@ if (live) {
     if (!(await accountExposure(client)).flat) throw Error('Bitunix already has positions or open orders');
     if (liveAll) {
       balance = await readSizingBalance(client);
+      if (scheduledEnabled) schedule = await openEntrySchedule(new URL('./bitunix/scheduled-entry-state.json', import.meta.url));
       for (const symbol of symbols) {
         const failure = await verifyLeverage(symbol);
         if (failure) executionExcluded.push(failure);
@@ -125,6 +129,8 @@ let closing = false;
 let fatal = null;
 let stopping = false;
 let activeTrade = null;
+let scheduleWork = null;
+let scheduledPreparing = false;
 let rotating = false;
 let unresolved = false;
 let reconcilingEntry = false;
@@ -142,6 +148,7 @@ catch (error) {
 const totals = { bitunixBooks: 0, binanceTrades: 0, signals: 0, eligible: 0 };
 const write = row => file.write(JSON.stringify({ ...row, at: row.at ?? clock() }) + '\n');
 const startup = { event: 'startup', mode: live ? 'live' : 'monitor', symbols, excluded, moveThresholdBps, minGapBps,
+  ...(scheduledEnabled ? { scheduledEntry: SCHEDULED_ENTRY } : {}),
   ...(live ? { sides: ['buy', 'sell'], stopBps: BITUNIX_STOP_BPS, venueStopTriggerType: 'mark_price',
     entryTimeInForce: 'GTC', cancelTargetMs: BITUNIX_GTC_CANCEL_MS, actionJitterMs: BITUNIX_ACTION_JITTER_MS,
     maxFilledEntries: liveAll ? null : 1, tradingSymbols: [...readySymbols], executionExcluded } :
@@ -226,7 +233,7 @@ function tradeFrame(payload, at) {
         : { reason: 'execution_symbol_unverified' }) :
         planEntry({ signal, snapshot, rule, notionalUsdt, minGapBps });
       const reason = plan.reason ?? (live && (
-        stopping || fatal ? 'operator_stop' : activeTrade ? 'busy' : rotating ? 'universe_refresh' :
+        stopping || fatal ? 'operator_stop' : activeTrade || scheduledPreparing ? 'busy' : rotating ? 'universe_refresh' :
         evaluated.monoMs < nextAttemptAt ? 'attempt_gap' :
         evaluated.monoMs < nextAfterCloseAt ? 'global_cooldown' : null));
       if (!reason) totals.eligible++;
@@ -238,48 +245,123 @@ function tradeFrame(payload, at) {
         bitunixBookTimeMs: snapshot.lbank?.exchangeMs ?? null, bitunixBookAgeMs: snapshot.lbank?.ageMs ?? null,
         ...plan, reason: reason || undefined });
       if (live && !reason) {
-        activeTrade = tradeOnce({ client, market, signal: { ...signal, eventMs: data.E }, rule, plan, quantity,
-          notionalUsdt: orderValue, minGapBps,
-          stopping: () => stopping || Boolean(fatal),
-          write: row => {
-            if (row.event === 'limit_entry_outcome' && row.sentAt) {
-              ordersSubmitted++;
-              row.attemptCooldownMs = drawActionDelayMs(20000);
-              nextAttemptAt = row.sentAt.monoMs + row.attemptCooldownMs;
-              reconcilingEntry = row.entryDeadlineReached === true;
-            }
-            if (row.event === 'limit_entry_recovery') reconcilingEntry = false;
-            write(row);
-            console.log(JSON.stringify(row));
-          } }).then(async outcome => {
-          unresolved = outcome === 'unresolved';
-          if (unresolved || outcome === 'flat_unprotected' || (outcome === 'flat' && !liveAll)) stopping = true;
-          const closed = outcome === 'flat' || outcome === 'flat_unprotected';
-          const postCloseCooldownMs = closed ? drawActionDelayMs(60000) : undefined;
-          write({ event: 'live_attempt_end', outcome, postCloseCooldownMs });
-          console.log(JSON.stringify({ event: 'live_attempt_end', outcome }));
-          if (closed) {
-            tradesClosed++;
-            nextAfterCloseAt = clock().monoMs + postCloseCooldownMs;
-            while (liveAll && !stopping && !fatal) {
-              try {
-                balance = await readSizingBalance(client);
-                write({ event: 'sizing_balance_refreshed', balanceUsdt: balance });
-                break;
-              } catch (error) {
-                write({ event: 'sizing_balance_unavailable', error: error.message });
-                await delay(1500);
-              }
-            }
-          }
-        }).catch(error => {
-          stopping = true;
-          unresolved = true;
-          console.error('Bitunix lifecycle interrupted: ' + error.message);
-        }).finally(() => { activeTrade = null; });
+        startTrade({ signal: { ...signal, eventMs: data.E }, rule, plan, quantity, notionalUsdt: orderValue, minGapBps });
       }
     }
     return true;
+}
+
+function startTrade(input) {
+  const slot = input.scheduled;
+  const strategy = slot ? 'scheduled' : 'gap';
+  activeTrade = tradeOnce({ ...input, client, market,
+    stopping: () => stopping || Boolean(fatal),
+    write: row => {
+      if (row.event === 'limit_entry_outcome' && row.sentAt) {
+        ordersSubmitted++;
+        row.attemptCooldownMs = drawActionDelayMs(20000);
+        nextAttemptAt = row.sentAt.monoMs + row.attemptCooldownMs;
+        reconcilingEntry = row.entryDeadlineReached === true;
+      }
+      if (row.event === 'limit_entry_recovery') reconcilingEntry = false;
+      const event = { ...row, strategy, slotStart: slot?.start };
+      write(event);
+      console.log(JSON.stringify(event));
+    },
+  }).then(async outcome => {
+    unresolved = outcome === 'unresolved';
+    if (unresolved || outcome === 'flat_unprotected' || (outcome === 'flat' && !liveAll)) stopping = true;
+    const closed = outcome === 'flat' || outcome === 'flat_unprotected';
+    const postCloseCooldownMs = closed ? drawActionDelayMs(60000) : undefined;
+    write({ event: 'live_attempt_end', outcome, postCloseCooldownMs, strategy });
+    console.log(JSON.stringify({ event: 'live_attempt_end', outcome, strategy }));
+    if (slot) {
+      const finishedSlot = await schedule.finish(slot.start, outcome);
+      if (finishedSlot) write({ event: 'scheduled_slot', slot: finishedSlot });
+    }
+    if (closed) {
+      tradesClosed++;
+      nextAfterCloseAt = clock().monoMs + postCloseCooldownMs;
+      while (liveAll && !stopping && !fatal) {
+        try {
+          balance = await readSizingBalance(client);
+          write({ event: 'sizing_balance_refreshed', balanceUsdt: balance, strategy });
+          break;
+        } catch (error) {
+          write({ event: 'sizing_balance_unavailable', error: error.message });
+          await delay(1500);
+        }
+      }
+    }
+  }).catch(error => {
+    stopping = true;
+    unresolved = true;
+    console.error('Bitunix lifecycle interrupted: ' + error.message);
+  }).finally(() => { activeTrade = null; });
+}
+
+let reportedSlot;
+let scheduledRetryAt = 0;
+function reportSlot(slot, waitingReason) {
+  const key = JSON.stringify([slot.start, slot.status, slot.intent, waitingReason]);
+  if (key === reportedSlot) return;
+  reportedSlot = key;
+  write({ event: 'scheduled_slot', slot: { ...slot, waitingReason } });
+}
+
+async function checkScheduledEntry() {
+  const { current, changes } = await schedule.refresh();
+  for (const slot of changes) if (slot.status === 'skipped') write({ event: 'scheduled_slot', slot });
+  if (!current) return;
+  const time = clock();
+  if (current.status !== 'waiting' || time.wallMs < current.dueAt) return reportSlot(current);
+  if (time.wallMs >= current.end || stopping || fatal) return;
+  if (activeTrade || rotating || time.monoMs < nextAfterCloseAt || time.monoMs < nextAttemptAt) {
+    return reportSlot(current, 'waiting_for_idle_account');
+  }
+  if (time.wallMs < scheduledRetryAt) return;
+  scheduledPreparing = true;
+  scheduledRetryAt = time.wallMs + 5000;
+  try {
+    if (!(await accountExposure(client)).flat) return reportSlot(current, 'account_not_flat');
+    const eligible = [];
+    for (const symbol of SCHEDULED_ENTRY.symbols) {
+      if (!instruments.has(symbol)) continue;
+      try {
+        const leverages = await readLeverage(client, symbol);
+        if (leverages.every(value => value === SCHEDULED_ENTRY.leverage)) {
+          eligible.push(symbol);
+          readySymbols.delete(symbol);
+          leverageBySymbol.delete(symbol);
+        }
+      } catch { /* Leave this symbol ineligible until it can be checked again. */ }
+    }
+    if (!eligible.length) {
+      scheduledRetryAt = time.wallMs + 30000;
+      return reportSlot(current, 'no_pair_verified_at_20x');
+    }
+    const at = clock();
+    const usable = eligible.filter(symbol => market.snapshot(symbol, 'buy', at.wallMs).lbankUsable);
+    if (!usable.length || !(balance > 0)) return reportSlot(current, 'quote_or_balance_unavailable');
+    const prepared = current.intent ? current : await schedule.prepare(current.start, drawScheduledTrade(usable));
+    if (!prepared) return;
+    const trade = prepared.intent;
+    if (!usable.includes(trade.symbol)) return reportSlot(prepared, 'selected_pair_no_longer_eligible');
+    const rule = instruments.get(trade.symbol);
+    const signal = { symbol: trade.symbol, side: trade.side, at };
+    const snapshot = market.snapshot(trade.symbol, trade.side, at.wallMs);
+    const notionalUsdt = balance * trade.marginShare * SCHEDULED_ENTRY.leverage;
+    const plan = planScheduledEntry({ side: trade.side, snapshot, rule, notionalUsdt, entryKind: trade.entryKind });
+    if (plan.reason) return reportSlot(prepared, plan.reason);
+    if (stopping || fatal || activeTrade) return;
+    const claimed = await schedule.claim(current.start);
+    if (!claimed) return;
+    reportSlot(claimed);
+    write({ event: 'entry_candidate', symbol: trade.symbol, side: trade.side, strategy: 'scheduled',
+      slotStart: claimed.start, at, localSignalAt: at, bitunixBookTimeMs: snapshot.lbank.exchangeMs,
+      bitunixBookAgeMs: snapshot.lbank.ageMs, entryKind: trade.entryKind, marginShare: trade.marginShare, ...plan });
+    startTrade({ signal, rule, plan, notionalUsdt, scheduled: { ...trade, start: claimed.start, end: claimed.end } });
+  } finally { scheduledPreparing = false; }
 }
 
 function binanceBookFrame(payload, at) {
@@ -394,8 +476,14 @@ try {
     const operatorStop = lock ? stopPath(lock.token) : null;
     const timer = setInterval(() => {
       if (fatal || Date.now() >= end || (operatorStop && existsSync(operatorStop))) stopping = true;
+      if (schedule && !stopping && !scheduleWork) {
+        scheduleWork = checkScheduledEntry().catch(error => {
+          stopping = true;
+          write({ event: 'scheduled_entry_error', error: error.message });
+        }).finally(() => { scheduleWork = null; });
+      }
       if (liveAll && !stopping && !rotationWork) {
-        if (!activeTrade && pendingRotation) {
+        if (!activeTrade && !scheduledPreparing && pendingRotation) {
           const selection = pendingRotation;
           pendingRotation = null;
           rotationWork = applyRotation(selection).catch(error => {
@@ -415,7 +503,7 @@ try {
           }).finally(() => { rotationWork = null; });
         }
       }
-      if (stopping && !activeTrade && !rotationWork) { clearInterval(timer); resolve(); }
+      if (stopping && !activeTrade && !rotationWork && !scheduleWork) { clearInterval(timer); resolve(); }
     }, 250);
   });
 } finally {

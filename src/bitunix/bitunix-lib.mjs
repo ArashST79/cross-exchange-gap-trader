@@ -78,7 +78,7 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
     const qs = o.params ? '?' + new URLSearchParams(o.params).toString() : '';
     const fresh = o.beforeSend?.();
     if (fresh === false) return { notSent: true };
-    const data = fresh ? { ...o.data, price: fresh.price,
+    const data = fresh ? { ...o.data, price: o.marketOrder ? undefined : fresh.price,
       amount: fresh.amount ?? o.data.amount, frontAmount: fresh.amount ?? o.data.frontAmount } : o.data;
     if (fresh?.stopLossPrice !== undefined) {
       // Match the web preset: mark-price trigger and no limit execution price.
@@ -155,8 +155,9 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
         get fetchDeadlineMs() { return p.fetchDeadlineMs; } });
     },
     submitIoc: function (p) { return this.submitLimitEntry({ ...p, effectType: 3 }); },
+    submitMarketEntry: function (p) { return this.submitLimitEntry({ ...p, marketOrder: true }); },
     submitLimitEntry: async function (p) {
-      if (p.effectType !== 1 && p.effectType !== 3) throw Error('entry_effect_type_required');
+      if (!p.marketOrder && p.effectType !== 1 && p.effectType !== 3) throw Error('entry_effect_type_required');
       const clientId = p.clientId || ('b' + Date.now());
       let dispatchMs = null;
       let dispatchDeadlineMs;
@@ -165,7 +166,8 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
       let sentAmount = p.amount;
       let res;
       try {
-        res = await this.placeLimit({ symbol: p.symbol, side: p.side, price: p.price, amount: p.amount,
+        const place = p.marketOrder ? this.placeMarket : this.placeLimit;
+        res = await place({ symbol: p.symbol, side: p.side, price: p.price, amount: p.amount,
           effectType: p.effectType, retryRateLimit: false, clientId, reductionOnly: p.reductionOnly,
           onDispatch: () => { dispatchMs = Date.now(); },
           get fetchDeadlineMs() { return dispatchDeadlineMs; },
@@ -194,7 +196,7 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
       const orderId = (typeof rawOrderId === 'string' || Number.isSafeInteger(rawOrderId)) &&
         /^[1-9][0-9]*$/.test(String(rawOrderId)) ? String(rawOrderId) : null;
       const accepted = res.status >= 200 && res.status < 300 && body.code === 0 && !!orderId;
-      const out = { clientId, ackMs, pacingMs, apiMs: res.ms, browserFetchStartedAtMs: res.fetchStartedAtMs,
+      const out = { clientId, ackMs, pacingMs, httpStatus: res.status, apiMs: res.ms, browserFetchStartedAtMs: res.fetchStartedAtMs,
         code: body.code, msg: body.msg, orderId, accepted, retried: res.retried || 0, fills: [], safeToRetry: false };
 
       if (p.ackOnly) return out;
@@ -354,7 +356,10 @@ export async function open({ connectBrowser = () => connect(Number(process.env.B
       return found;
     },
     placeMarket: function (p) {
-      return call('/order/market', { data: { amount: String(p.amount), side: String(p.side), symbol: p.symbol, reductionOnly: !!p.reductionOnly, couponClose: false, orderUnit: 1, usePercentage: false, frontAmount: String(p.amount) } });
+      return call('/order/market', { data: { amount: String(p.amount), side: String(p.side), symbol: p.symbol, reductionOnly: !!p.reductionOnly, couponClose: false, orderUnit: 1, usePercentage: false, frontAmount: String(p.amount) },
+        marketOrder: true, retryRateLimit: p.retryRateLimit,
+        beforeSend: p.beforeSend, onDispatch: p.onDispatch, onPacing: p.onPacing,
+        get fetchDeadlineMs() { return p.fetchDeadlineMs; } });
     },
     cancel: function (orderId, symbol, opts) {
       return call('/order/cancel', { data: { orderId: String(orderId), symbol },

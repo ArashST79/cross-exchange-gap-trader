@@ -25,6 +25,9 @@ export function journalModel(files) {
           Object.assign(session, { symbols: row.symbols, tradingSymbols: row.tradingSymbols,
             movers: row.movers, nextRotationAt: row.nextRotationAt, nextFastRotationAt: row.nextFastRotationAt });
           break;
+        case 'scheduled_slot':
+          if (row.slot && (!session.schedule || row.slot.start >= session.schedule.start)) session.schedule = row.slot;
+          break;
         case 'universe_refresh_failed':
           if (row.nextRotationAt) session.nextRotationAt = row.nextRotationAt;
           if (row.nextFastRotationAt) session.nextFastRotationAt = row.nextFastRotationAt;
@@ -40,6 +43,7 @@ export function journalModel(files) {
         case 'signal_skipped':
         case 'entry_candidate':
           signals.push({ session: id, venue: session.venue, at, symbol: row.symbol, side: row.side,
+            strategy: row.strategy ?? 'gap',
             moveBps: numeric(row.moveBps), gapBps: numeric(row.gapBps), spreadBps: numeric(row.spreadBps),
             reasons: row.reason ? [row.reason] : [], intent: row.event === 'entry_candidate' });
           if (row.signalId) bySignal.set(row.signalId, { ...signals.at(-1), reference: row.referencePrice });
@@ -134,6 +138,8 @@ export function journalModel(files) {
               ? row.signalToSendMs + row.ackMs : null,
             gapAtExecutionBps: numeric(row.executionGapBps) };
           attempts.push(active);
+          active.strategy = row.strategy ?? 'gap';
+          active.entryKind = row.timeInForce;
           break;
         }
         case 'ioc_recovery':

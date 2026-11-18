@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { accountExposure, BITUNIX_STOP_BPS, drawActionDelayMs, drawOrderValue, planLiveEntry, tradeOnce, venueStopPrice } from './live.mjs';
+import { accountExposure, BITUNIX_STOP_BPS, drawActionDelayMs, drawOrderValue, planLiveEntry, planScheduledEntry, tradeOnce, venueStopPrice } from './live.mjs';
 import { bitunixModel } from './dashboard-model.mjs';
 import { moveOverTenMinutes, rankFastMovers, rankMovers } from './market.mjs';
 import { decideExit } from '../strategy.mjs';
@@ -64,6 +64,18 @@ function scenario({ submit, recover, latest = quote, stopAtExit = false, directi
 test('a buy entry caps the price at the fresh midpoint', () => {
   assert.equal(plan.price, 100.50);
   assert.equal(plan.quantity, 0.003);
+});
+
+test('scheduled planning uses only Bitunix book and caps an IOC at 50 bps with full size available', () => {
+  const args = { side: 'buy', snapshot: { ...quote, usable: false, binance: null, directionalGapBps: null },
+    rule, notionalUsdt: 10, entryKind: 'ioc' };
+  const planned = planScheduledEntry(args);
+  assert.equal(planned.price, 100.5);
+  assert.equal(planned.quantity, 0.099);
+  assert.equal(planned.reference, null);
+  args.snapshot.lbank = { ...quote.lbank, levels: { asks: [[100, 0.001]] } };
+  assert.equal(planScheduledEntry(args).reason, 'scheduled_depth_insufficient');
+  assert.equal(planScheduledEntry({ ...args, entryKind: 'market' }).quantity, 0.099);
 });
 
 test('dashboard retention percentage uses the same dispatch reference for the touch and fill', () => {
