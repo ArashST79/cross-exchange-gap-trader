@@ -1,4 +1,5 @@
 import { positionTimelinePanel } from './position-timeline.js';
+import { closeReasonLabel, filterPositions, positionClosed, positionOpened, positionStats, renderPositionStats } from './position-stats.js';
 
 const $ = id => document.getElementById(id);
 const count = new Intl.NumberFormat('en-US');
@@ -31,6 +32,7 @@ let chartRows = [];
 let dots = [];
 let disconnected = false;
 let selectedAttempt = null;
+let distributionSignature;
 const attemptKey = row => JSON.stringify([row.session,row.at,row.symbol]);
 
 function status(latest) {
@@ -166,9 +168,7 @@ function details(row) {
       : 'The entry and exit filled at the same price.';
     assessment.textContent = entry + ' ' + outcome;
   }
-  const exitReason = {
-    stop_loss_100bps: 'Stop loss', opposite_gap: 'Reverse gap', maximum_hold: 'Maximum hold',
-  }[row.closeReason] ?? (row.closeReason ? reason(row.closeReason) : '—');
+  const exitReason = row.closeReason || positionClosed(row) ? closeReasonLabel(row.closeReason) : '—';
   const costs = row.economics ?? {};
   const afterFees = costs.netReturnBps != null ? format(costs.netReturnBps,' bps')
     : costs.estimatedNetReturnBps != null ? format(costs.estimatedNetReturnBps,' bps') + ' estimated' : 'Unknown';
@@ -240,7 +240,7 @@ function details(row) {
 function table(rows) {
   const orders = tab === 'attempts';
   const keys = orders
-    ? ['Time (UTC)','Pair','Side','Order status','Decision gap','Gap captured','Trade return',
+    ? ['Time (UTC)','Pair','Side','Order status','Close reason','Decision gap','Gap captured','Trade return',
       'Signal → dispatch','HTTP round trip','Fill observed']
     : ['Time (UTC)','Pair','Side','Reference move','Gap','Spread','Outcome'];
   const head = document.createElement('tr');
@@ -254,7 +254,8 @@ function table(rows) {
     if (orders) { tr.dataset.index = index; tr.tabIndex = 0; }
     const side = row.side?.toUpperCase() ?? '—';
     const cells = orders
-      ? [date(row.at),row.symbol,side,row.status,format(row.gapBps,' bps'),format(row.captureBps,' bps'),
+      ? [date(row.at),row.symbol,side,row.status,positionClosed(row) ? closeReasonLabel(row.closeReason) : '—',
+        format(row.gapBps,' bps'),format(row.captureBps,' bps'),
         format(row.tradeMoveBps,' bps'),format(row.preSendMs,' ms',2),format(row.httpMs,' ms',0),
         format(row.fillObservedMs,' ms',0)]
       : [date(row.at),row.symbol,side,format(row.moveBps,' bps'),format(row.gapBps,' bps'),
@@ -263,8 +264,8 @@ function table(rows) {
       const td = document.createElement('td');
       if (col === 1) td.className = 'pair';
       if (col === 2) td.className = row.side === 'buy' ? 'buy' : row.side === 'sell' ? 'sell' : '';
-      if (orders && col === 5 && Number.isFinite(row.captureBps)) td.className = row.captureBps >= 0 ? 'positive' : 'negative';
-      if (orders && col === 6 && Number.isFinite(row.tradeMoveBps)) td.className = row.tradeMoveBps >= 0 ? 'positive' : 'negative';
+      if (orders && col === 6 && Number.isFinite(row.captureBps)) td.className = row.captureBps >= 0 ? 'positive' : 'negative';
+      if (orders && col === 7 && Number.isFinite(row.tradeMoveBps)) td.className = row.tradeMoveBps >= 0 ? 'positive' : 'negative';
       td.textContent = value ?? '—';
       tr.append(td);
     });
@@ -315,7 +316,7 @@ function render() {
       (window === 'hour' && row.at >= Date.now()-3600000));
   const signals = snapshot.signals.filter(include);
   const attempts = snapshot.attempts.filter(include);
-  const fills = attempts.filter(row => Number.isFinite(row.fillPrice) || row.status === 'filled' || row.status === 'closed');
+  const fills = attempts.filter(positionOpened);
   set('signals',count.format(signals.length));
   set('signalDetail',count.format(attempts.length) + ' entry intents · ' + count.format(fills.length) + ' filled');
   metric('captured','captureDetail',attempts,'captureBps',' bps',1,samples => samples.length + ' fills in this view · before fees');
@@ -329,7 +330,21 @@ function render() {
   chartRows = attempts.filter(row => Number.isFinite(row.gapBps)).slice(0,24).reverse();
   draw();
   renderReasons(signals);
-  filtered = tab === 'attempts' ? attempts : signals;
+  const stats = positionStats(attempts);
+  const signature = JSON.stringify(stats);
+  if (distributionSignature !== signature) {
+    renderPositionStats($('positionDistributions'), stats);
+    distributionSignature = signature;
+  }
+  const closeFilter = $('filterCloseReason');
+  const selectedReason = closeFilter.value;
+  const closeReasons = stats.closeReasons.map(([reason]) => reason).sort();
+  if ([...closeFilter.options].slice(1).map(option => option.value).join() !== closeReasons.join()) {
+    closeFilter.replaceChildren(new Option('All reasons', 'all'), ...closeReasons.map(reason => new Option(reason, reason)));
+    closeFilter.value = closeReasons.includes(selectedReason) ? selectedReason : 'all';
+  }
+  $('orderFilters').hidden = tab !== 'attempts';
+  filtered = tab === 'attempts' ? filterPositions(attempts, $('filterPosition').value, closeFilter.value) : signals;
   table(filtered);
   if (selectedAttempt) {
     const selected = attempts.find(row => attemptKey(row) === selectedAttempt);
@@ -342,6 +357,8 @@ $('filterTime').addEventListener('change',reset);
 $('filterVenue').addEventListener('change',reset);
 $('filterMode').addEventListener('change',reset);
 $('filterSymbol').addEventListener('change',reset);
+$('filterPosition').addEventListener('change',reset);
+$('filterCloseReason').addEventListener('change',reset);
 for (const button of document.querySelectorAll('[data-tab]')) {
   button.addEventListener('click',() => {
     tab = button.dataset.tab;

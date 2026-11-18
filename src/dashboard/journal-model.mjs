@@ -82,6 +82,8 @@ export function journalModel(files) {
           } else if (row.event === 'order_ack' && row.phase === 'open') {
             attempt.orderId = row.orderId ?? attempt.orderId;
             attempt.httpMs = numeric(row.timing?.submitToAckMs);
+            attempt.signalToAckMs = row.orderId && Number.isFinite(attempt.preSendMs) && Number.isFinite(attempt.httpMs)
+              ? attempt.preSendMs + attempt.httpMs : null;
             if (attempt.status === 'intent') attempt.status = row.status;
           } else if (row.event === 'paper_entry' || (row.event === 'order_fill' && row.phase === 'open')) {
             const qty = (attempt.quantity ?? 0) + row.quantity;
@@ -128,6 +130,8 @@ export function journalModel(files) {
             requested: numeric(quote?.price), touch: numeric(quote?.touch), quantity: numeric(quote?.quantity),
             binanceDecisionPrice: numeric(quote?.reference), preSendMs: numeric(row.signalToSendMs),
             httpMs: numeric(row.ackMs), fillObservedMs: numeric(row.fillObservedMs), orderId: row.orderId,
+            signalToAckMs: row.orderId && Number.isFinite(row.signalToSendMs) && Number.isFinite(row.ackMs)
+              ? row.signalToSendMs + row.ackMs : null,
             gapAtExecutionBps: numeric(row.executionGapBps) };
           attempts.push(active);
           break;

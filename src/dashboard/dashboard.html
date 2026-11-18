@@ -56,10 +56,25 @@
           <button type="button" data-tab="attempts" aria-pressed="false">Orders &amp; fills</button>
         </div>
       </div>
+      <div id="orderFilters" class="order-filters" hidden>
+        <label>Orders <select id="filterPosition">
+          <option value="all">All orders</option>
+          <option value="opened">Opened positions</option>
+          <option value="closed">Closed positions</option>
+        </select></label>
+        <label>Close reason <select id="filterCloseReason"><option value="all">All reasons</option></select></label>
+      </div>
       <div id="detail" class="detail" hidden></div>
       <div class="scroll"><table><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
       <div id="tableEmpty" class="empty" hidden>No journal rows match these filters.</div>
       <footer><span id="rowCount"></span><button type="button" id="more" hidden>Show more</button></footer>
+    </section>
+    <section class="distributions" aria-labelledby="distributionTitle">
+      <div class="distribution-heading">
+        <h2 id="distributionTitle">Trade distributions</h2>
+        <p>Based on the window and pair selected above.</p>
+      </div>
+      <div id="positionDistributions" class="distribution-grid"></div>
     </section>
     <p class="note">Gap captured compares the entry fill with the reference quote at dispatch. It excludes fees. Paper fills are simulated. Execution-time gap requires a verified fill timestamp and a matching reference quote.</p>
   </main>

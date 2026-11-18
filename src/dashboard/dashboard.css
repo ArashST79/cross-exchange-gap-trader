@@ -61,6 +61,19 @@ button:hover, select:hover { border-color: var(--teal); }
 .tabs { display: flex; gap: 4px; flex-shrink: 0; }
 .tabs button { font-size: 12px; border-color: transparent; color: var(--muted); }
 .tabs button[aria-pressed="true"] { background: #204135; color: var(--teal); }
+.order-filters { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 0 17px 12px; color: var(--muted); font-size: 12px; }
+.distributions { margin-top: 22px; }
+.distribution-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 10px; }
+.distribution-heading p, .distribution-card p { color: var(--muted); font-size: 12px; }
+.distribution-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 11px; }
+.distribution-card { padding: 14px; }
+.distribution-card h3 { margin: 0 0 4px; font-size: 14px; }
+.distribution-card ul { display: grid; gap: 9px; margin: 13px 0 0; padding: 0; list-style: none; }
+.distribution-card li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; line-height: 1.25; font-size: 12px; }
+.distribution-card li span:nth-child(2) { color: var(--muted); font-variant-numeric: tabular-nums; }
+.distribution-bar { grid-column: 1 / -1; height: 4px; border-radius: 4px; background: linear-gradient(90deg, var(--teal) var(--share), var(--line) var(--share)); }
+@media (max-width: 1000px) { .distribution-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 500px) { .distribution-grid { grid-template-columns: 1fr; } }
 .scroll { overflow: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; white-space: nowrap; font-size: 12px; font-variant-numeric: tabular-nums; }
 th, td { border-bottom: 1px solid #24332f; padding: 9px 15px; }

@@ -18,6 +18,7 @@ const ASSETS = new Map(await Promise.all([
   ['/style.css', 'dashboard.css', 'text/css'],
   ['/app.js', 'dashboard.js', 'text/javascript'],
   ['/position-timeline.js', 'position-timeline.js', 'text/javascript'],
+  ['/position-stats.js', 'position-stats.js', 'text/javascript'],
 ].map(async ([path, file, type]) => {
   const body = await readFile(new URL(file, assetRoot), 'utf8');
   return [path, { body, type }];
