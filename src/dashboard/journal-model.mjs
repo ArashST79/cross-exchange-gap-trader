@@ -139,17 +139,21 @@ export function journalModel(files) {
             active.status = row.status === 'NOT_SENT' ? 'skipped' : row.filledAmount > 0 ? 'filled' : 'unfilled';
           }
           break;
-        case 'position_confirmed':
+        case 'position_confirmed': {
           if (active?.symbol !== row.symbol) break;
           active.positionId = row.positionId;
           active.quantity = numeric(row.quantity);
           active.fillPrice = numeric(row.entryPrice);
           active.fillPriceVerified = active.fillPrice > 0;
           active.captureBps = numeric(row.entryGapAgainstDispatchReferenceBps);
-          active.capturePct = active.gapBps > 0 && active.captureBps !== null ? 100 * active.captureBps / active.gapBps : null;
+          const dispatchPriceGap = active.binanceDecisionPrice - active.touch;
+          active.capturePct = active.gapBps > 0 && active.captureBps !== null && active.fillPriceVerified &&
+            active.binanceDecisionPrice > 0 && active.touch > 0 && dispatchPriceGap !== 0
+            ? 100 * (active.binanceDecisionPrice - active.fillPrice) / dispatchPriceGap : null;
           active.slippageBps = active.fillPriceVerified && active.touch > 0
             ? (active.side === 'sell' ? -1 : 1) * (active.fillPrice / active.touch - 1) * 10000 : null;
           break;
+        }
         case 'exit_decision':
           if (active?.symbol !== row.symbol) break;
           active.closeReason = row.exitReason;

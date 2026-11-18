@@ -66,6 +66,22 @@ test('a buy entry caps the price at the fresh midpoint', () => {
   assert.equal(plan.quantity, 0.003);
 });
 
+test('dashboard retention percentage uses the same dispatch reference for the touch and fill', () => {
+  for (const [side, touch, fill] of [['buy', 90, 95], ['sell', 110, 105]]) {
+    const sign = side === 'buy' ? 1 : -1;
+    const reference = 100;
+    const retainedBps = sign * (reference / fill - 1) * 10000;
+    const { attempts: [attempt] } = bitunixModel([['sample', { rows: [
+      { event: 'limit_entry_outcome', symbol, side, sentQuote: {
+        reference, touch, gapBps: sign * (reference / touch - 1) * 10000,
+      } },
+      { event: 'position_confirmed', symbol, entryPrice: fill, entryGapAgainstDispatchReferenceBps: retainedBps },
+    ] }]]);
+    assert.equal(attempt.captureBps, retainedBps);
+    assert.equal(attempt.capturePct, 50);
+  }
+});
+
 test('scheduled action jitter includes both bounds of the 700–1300ms GTC window', () => {
   assert.equal(drawActionDelayMs(1000, () => 0), 700);
   assert.equal(drawActionDelayMs(1000, () => 0.5), 1000);
