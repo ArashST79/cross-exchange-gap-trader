@@ -2,6 +2,8 @@
 
 This describes the current multi-symbol LBank implementation in `src/run-lbank-cycle.mjs`. It is separate from the older guarded BTC micro-test and the Bitunix strategy. All examples use UTC; local receipt timestamps and exchange timestamps are distinct clock domains.
 
+See [findings and research backlog](findings-and-research.md) for the measured cadence sample, the reasoning behind these choices, and questions that remain unverified.
+
 ## Signal and fixed baseline
 
 1. Every newly timestamped, validated LBank book message starts a cycle for that symbol, even when its best bid/ask prices are unchanged.

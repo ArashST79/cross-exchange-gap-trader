@@ -46,6 +46,7 @@ The launcher stores generated files under `journals/lbank-cycle/` by default, le
 | Guide | Contents |
 |---|---|
 | [Current LBank cycle strategy](docs/lbank-cycle.md) | Setup, fixed baseline, pricing formulas, cycle timing, cancel ACK retries, exits, rotation, recordings, tests and limitations |
+| [Findings and research backlog](docs/findings-and-research.md) | Measured book cadence and pauses, interpretation limits, strategy rationale, unresolved matching-clock hypothesis and prioritized experiments |
 | [LBank adapter](docs/lbank.md) | Public paper simulator and older guarded live micro-test |
 | [Bitunix strategy](docs/strategy.md) | Existing Bitunix gap execution, scheduled entries and accounting |
 | [Setup](docs/setup.md) | Node, browser transport and optional OpenClaw/DeepSeek setup |
