@@ -10,7 +10,7 @@ The ~500 ms rhythm is an observed public book publication cadence, **not a verif
 
 - Node.js 22.18+ with built-in WebSocket support; no runtime npm dependencies.
 - For public monitoring/paper mode: network access to the configured exchanges.
-- For LBank live mode: your own signed-in LBank browser session, loopback Chrome debugging connection, and locally configured browser signing material. Credentials, signing keys, browser profiles, private approvals and account balances are excluded. A sanitized historical research dataset is available below.
+- For LBank live mode: your own signed-in LBank browser session, loopback Chrome debugging connection, and locally configured browser signing material. Account credentials, browser profiles, private approvals and account balances are excluded. The owner-requested [legacy web signing reference](docs/legacy-web-signing.md) is published separately; current compatibility is unverified. A sanitized historical research dataset is available below.
 
 ## Start with offline checks
 
@@ -54,6 +54,7 @@ This is a historical snapshot, not a live feed or complete exchange history. Fil
 | Guide | Contents |
 |---|---|
 | [Current LBank cycle strategy](docs/lbank-cycle.md) | Setup, fixed baseline, pricing formulas, cycle timing, cancel ACK retries, exits, rotation, recordings, tests and limitations |
+| [Legacy web signing configuration](docs/legacy-web-signing.md) | Previous adapter value for migration, provenance limits and verification steps |
 | [Findings and research backlog](docs/findings-and-research.md) | Measured book cadence and pauses, interpretation limits, strategy rationale, unresolved matching-clock hypothesis and prioritized experiments |
 | [LBank adapter](docs/lbank.md) | Public paper simulator and older guarded live micro-test |
 | [Bitunix strategy](docs/strategy.md) | Existing Bitunix gap execution, scheduled entries and accounting |
