@@ -20,3 +20,12 @@ scheduled-entry-state.json
 *.status.json
 *.status.json.pause
 *authorization.local.json
+
+# Local LBank cycle-run state and captured market/account data
+price-windows/
+telemetry/
+random-trade-schedule.json
+live-multi-result-*.json
+universe-validation.json
+lbank-live.pause*
+live-rotation.request

@@ -1,5 +1,9 @@
+import {runCycleEntries} from './live/cycle-retries.mjs';
+import {LbankCycleClock,awaitEntryCycle} from './live/cycle-entry.mjs';
+import { jumpGapEntry } from './live/jump-gap-entry.mjs';
 import { randomInt, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { MultiWindowSignals } from './live/multi-window-signals.mjs';
 
 // Frozen strategy thresholds. Live authorization may not weaken these.
 export const SIGNAL_MOVE_BPS = 150;
@@ -50,8 +54,7 @@ const positive = n => Number.isFinite(n) && n > 0;
 const duration = (from, to) => to && from && to.monoMs - from.monoMs;
 
 export class Market {
-  constructor({ historyLimit = 8192 } = {}) {
-    this.historyLimit = historyLimit;
+  constructor() {
     this.rows = new Map();
   }
 
@@ -67,7 +70,7 @@ export class Market {
          (venue === 'lbank' && quote.exchangeMs < previous.exchangeMs))) return;
     series.push(quote);
     // Retain recent receipts for retrospective fill joins. A missing sample stays missing.
-    if (series.length >= this.historyLimit) series.splice(0, Math.floor(this.historyLimit / 2));
+    if (series.length >= 8192) series.splice(0, 4096);
   }
 
   invalidate(symbol, venue, at = clock()) {
@@ -215,7 +218,7 @@ export function decideExit({ side, entryPrice, quantity, entryFees, feeRate, exi
   // The stop is the safety net and applies from the first fill, inside the 10 s
   // window too. It is a software close, never a resting stop order at the venue.
   if (pnl && pnl.netBps <= -stopBps) {
-    return { reason: 'stop_loss_' + stopBps + 'bps', ...pnl, gapBps: gap };
+    return { reason: 'stop_loss_'+stopBps+'bps', ...pnl, gapBps: gap };
   }
   // Half the stop distance is a watch level only: it is recorded so a deteriorating
   // trade is visible, but it never closes the position.
@@ -257,11 +260,11 @@ export function depthBase(quote, side, limitPrice) {
   return base;
 }
 
-function limits(rules, side, quote, quoteNotional, guardBps, maxBaseQuantity) {
+function limits(rules, side, quote, quoteNotional, guardBps, maxBaseQuantity, referencePrice = false) {
   if (![rules.priceTick, rules.volumeTick, rules.minVolume, rules.contractMultiplier].every(positive)) throw Error('invalid_instrument_rules');
   // Round inward so neither side crosses its approved slippage cap.
   const sign = side === 'buy' ? 1 : -1;
-  const cap = quote * (1 + sign * guardBps / 10000);
+  const cap = quote * (1 + sign * (referencePrice ? -1 : 1) * guardBps / 10000);
   const units = cap / rules.priceTick;
   const price = Number(((side === 'buy' ? Math.floor(units) : Math.ceil(units)) * rules.priceTick).toPrecision(15));
   let quantity = Number((Math.floor(quoteNotional / (price * rules.contractMultiplier * rules.volumeTick)) * rules.volumeTick).toPrecision(15));
@@ -272,7 +275,7 @@ function limits(rules, side, quote, quoteNotional, guardBps, maxBaseQuantity) {
   }
   if (!positive(price) || !positive(quantity) || quantity < rules.minVolume ||
       quantity * price * rules.contractMultiplier > quoteNotional ||
-      sign * (price - cap) > 0 || sign * (price - quote) < 0) throw Error('size_or_price_outside_rules');
+      sign * (price - cap) > 0 || (!referencePrice && sign * (price - quote) < 0)) throw Error('size_or_price_outside_rules');
   return { price, quantity };
 }
 
@@ -295,7 +298,7 @@ export class Strategy {
     this.journal = journal;
     this.now = now;
     this.risk = risk;
-    this.signals = new Signals({ moveThresholdBps });
+    this.signals = risk?.entryPricing === 'binance_jump' ? new MultiWindowSignals() : new Signals({ moveThresholdBps });
     this.lastClose = -Infinity;
     this.lastBySymbol = new Map();
     this.busy = false;
@@ -319,6 +322,7 @@ export class Strategy {
     //   open           - a position is held, quantity tracked from fills
     //   closing        - a close was sent but is not confirmed yet
     this.entryPricing = risk?.entryPricing ?? 'fixed';
+    this.cycleClock = new LbankCycleClock();
     // 'standard' | 'late' | 'random'. Tests default to standard so they are
     // deterministic; the live runner sets 'random' for the 50/50 split.
     this.exitGapMode = risk?.exitGapMode ?? 'standard';
@@ -417,13 +421,17 @@ export class Strategy {
       // The deadline is absolute in intent, but it still waits for a price: the
       // bot never sends an exit it cannot price.
       if (elapsed >= plan.maxHoldMs) {
-        await this.journal({ event: 'exit_decision', signalId: signal.id, symbol, reason: 'maximum_hold',
+        await this.journal({ event: 'exit_decision', signalId: signal.id, symbol, reason: plan.timerOnly ? 'timed_exit_10_30s' : 'maximum_hold',
           elapsedMs: elapsed, deadlineAt: plan.deadlineAt,
           binanceBookAvailable: Boolean(bb?.usable), at: now });
-        return { reason: 'maximum_hold', gapBps: null, netBps: null, fees: 0 };
+        return { reason: plan.timerOnly ? 'timed_exit_10_30s' : 'maximum_hold', gapBps: null, netBps: null, fees: 0 };
+      }
+      if (plan.timerOnly) {
+        await this.sleep(100);
+        continue;
       }
       const exitPrice = this.blendedExitPrice(snapshot, exitSide, plan.quantity) ?? lb.executablePrice;
-      const binanceBookUsable = Boolean(bb?.usable && positive(bb?.bid) && positive(bb?.ask));
+      const binanceBookUsable = Boolean(plan.gapMode !== 'none' && bb?.usable && positive(bb?.bid) && positive(bb?.ask));
       const decision = decideExit({ side, entryPrice: plan.entryPrice, quantity: plan.quantity,
         entryFees: plan.entryFees, feeRate: plan.feeRate, exitPrice,
         gapGateMs: plan.gapMode === 'late' ? EXIT_LATE_GAP_GATE_MS : EXIT_MIN_HOLD_MS,
@@ -450,8 +458,8 @@ export class Strategy {
           elapsedMs: elapsed, entryPrice: plan.entryPrice, quantity: plan.quantity,
           exitPrice, lbankBid: lb.bid, lbankAsk: lb.ask,
           lbankAgeMs: Number.isFinite(lb.ageMs) ? Math.round(lb.ageMs) : null,
-          binanceBid: bb.bid, binanceAsk: bb.ask,
-          binanceAgeMs: Number.isFinite(bb.ageMs) ? Math.round(bb.ageMs) : null,
+          binanceBid: bb?.bid, binanceAsk: bb?.ask,
+          binanceAgeMs: Number.isFinite(bb?.ageMs) ? Math.round(bb.ageMs) : null,
           gapBps: decision.gapBps === null || decision.gapBps === undefined ? null : +decision.gapBps.toFixed(2),
           requiredGapBps: decision.requiredGapBps ?? null,
           netBps: decision.netBps === null || decision.netBps === undefined ? null : +decision.netBps.toFixed(2),
@@ -548,7 +556,7 @@ export class Strategy {
   // A deliberately random position on a major pair: direction is a coin flip,
   // the entry ignores the momentum gates, and it is held 10-30 minutes before the
   // deadline closes it. One position at a time and the stop still apply.
-  async randomEntry({ symbol, holdMsMin = 600000, holdMsMax = 1800000 }) {
+  async randomEntry({ symbol, orderKind = 'market', holdMsMin = 600000, holdMsMax = 1200000 }) {
     if (this.busy || this.halted || this.entriesBlocked) return { skipped: 'busy_or_blocked' };
     if (this.exposureState !== 'ready') return { skipped: 'exposure_not_ready' };
     this.busy = true;
@@ -569,18 +577,21 @@ export class Strategy {
       const quantity = Number((Math.floor(notional / (price * rules.contractMultiplier * volumeTick)) * volumeTick).toPrecision(15));
       if (!positive(quantity)) return { skipped: 'size_invalid' };
       if (positive(rules.maxVolume) && quantity > rules.maxVolume) return { skipped: 'above_max_volume' };
-      const signal = { id: randomUUID(), symbol, side, at: this.now(), moveBps: 0, random: true };
-      await this.journal({ event: 'random_entry_planned', signalId: signal.id, symbol, side,
-        marginUsdt: margin, notionalUsdt: +notional.toFixed(2), quantity, leverage, at: this.now() });
-      this.exposureState = 'entry_pending';
       const tick = rules.priceTick;
       const sign = side === 'buy' ? 1 : -1;
       const cap = price * (1 + sign * 50 / 10000);
       const limit = Number(((sign === 1 ? Math.floor(cap / tick) : Math.ceil(cap / tick)) * tick).toPrecision(15));
+      if (orderKind === 'ioc' && !(depthBase(quote, side, limit) >= quantity * rules.contractMultiplier)) {
+        return { skipped: 'ioc_insufficient_executable_depth' };
+      }
+      const signal = { id: randomUUID(), symbol, side, at: this.now(), moveBps: 0, random: true };
+      await this.journal({ event: 'random_entry_planned', signalId: signal.id, symbol, side, orderKind,
+        marginUsdt: margin, notionalUsdt: +notional.toFixed(2), quantity, leverage, at: this.now() });
+      this.exposureState = 'entry_pending';
       entryState = { signal, side, quantity, rules, entry: null, orderId: null,
         exitSide: side === 'buy' ? 'sell' : 'buy' };
       const entry = await this.order(signal, 'open', { price: limit, quantity, side, reduceOnly: false,
-        contractMultiplier: rules.contractMultiplier, guardBps: 50, random: true });
+        contractMultiplier: rules.contractMultiplier, guardBps: 50, random: true, orderKind });
       const filledQty = entry.fills.reduce((sum, f) => sum + f.quantity, 0);
       if (!(filledQty > 0)) {
         this.markExposureReady('random_entry_unfilled');
@@ -598,10 +609,13 @@ export class Strategy {
         entryFees: +entryFees.toFixed(8), feeRate: entryState.exitPlan.feeRate, stopBps: EXIT_STOP_BPS,
         minHoldMs: EXIT_MIN_HOLD_MS, gapMode: 'none', random: true, at: this.now() });
       const outcome = await this.exitWithPolicy(entryState, rules);
+      if (outcome.closed !== true) throw Error('residual_or_unknown_exposure');
       this.lastClose = this.now().wallMs;
       this.lastBySymbol.set(symbol, this.lastClose);
-      this.markExposureReady(outcome.closed ? 'random_closed_flat' : 'random_close_unverified');
-      return { closed: outcome.closed === true, holdMs };
+      await this.journal({ event: 'flat_verified', signalId: signal.id, symbol, random: true,
+        exitReason: outcome.reason, attempts: outcome.attempts, at: this.now() });
+      this.markExposureReady('random_closed_flat');
+      return { closed: true, holdMs };
     } catch (error) {
       const raw = String(error?.message ?? error);
       await this.journal({ event: 'random_entry_failed', symbol, reason: raw.slice(0, 200), at: this.now() });
@@ -621,6 +635,11 @@ export class Strategy {
   }
 
   // Deadline draw, skewed to the long end of the configured window.
+  drawPositionPolicy() {
+    const timerOnly = this.entryPricing === 'binance_jump' && randomInt(2) === 0;
+    return { timerOnly, maxHoldMs: timerOnly ? randomInt(10000, 30001) : this.drawHoldMs() };
+  }
+
   drawHoldMs() {
     const min = this.risk.maxHoldMinMs ?? 300000;
     const max = this.risk.maxHoldMaxMs ?? 1200000;
@@ -637,6 +656,7 @@ export class Strategy {
 
   async trade(symbol, trade) {
     this.market.push(symbol, 'binance', trade);
+    if(this.risk?.signalMode==='lbank_cycle')return;
     const signal = this.signals.observe(symbol, trade);
     if (signal) await this.onSignal(signal);
   }
@@ -647,16 +667,17 @@ export class Strategy {
     // that runs between intent and dispatch still enforces the authorized
     // slippage cap, so a deeper limit is abandoned there. Enable only after that
     // guard is reconciled and the suite proves it.
+    const binanceJump = this.entryPricing === 'binance_jump';
     const proportional = this.entryPricing === 'jump_proportional';
-    const limitThroughBps = proportional ? entryLimitThroughBps(signal.moveBps) : this.risk.slippageBps;
+    const limitThroughBps = binanceJump ? Math.abs(signal.moveBps) / 2 : proportional ? entryLimitThroughBps(signal.moveBps) : this.risk.slippageBps;
     const maxSpreadBps = proportional ? entryMaxSpreadBps(signal.moveBps) : MAX_LBANK_SPREAD_BPS;
-    const eligible = acceptable(quote, MIN_EXECUTABLE_GAP_BPS, maxSpreadBps);
+    const eligible = binanceJump ? jumpGapEntry(signal, quote).ok : acceptable(quote, MIN_EXECUTABLE_GAP_BPS, maxSpreadBps);
     if (!eligible || !this.broker || this.busy || this.halted || this.entriesBlocked ||
         this.canEnter(signal) !== true ||
         signal.at.wallMs - this.lastAttemptAt < this.minAttemptGapMs ||
         signal.at.wallMs - this.lastClose < this.globalCooldownMs ||
         signal.at.wallMs - (this.lastBySymbol.get(signal.symbol) ?? -Infinity) < this.pairCooldownMs) {
-      await this.journal({ event: 'signal', signal, quote, eligible, mode: this.broker ? 'staged' : 'shadow',
+      await this.journal({ event: 'signal', signal, quote, eligible, entryPolicy: binanceJump ? 'jump_gap_lbank' : this.entryPricing, entryGapBps: binanceJump ? jumpGapEntry(signal,quote).gapBps : null, mode: this.broker ? 'staged' : 'shadow',
         disposition: !eligible ? 'quote_gate' : !this.broker ? 'shadow' : 'busy_halted_or_cooldown' });
       return;
     }
@@ -664,7 +685,7 @@ export class Strategy {
     this.lastAttemptAt = signal.at.wallMs;
     let entryState = null;
     try {
-      await this.journal({ event: 'signal', signal, quote, eligible, mode: 'broker' });
+      await this.journal({ event: 'signal', signal, quote, eligible, entryPolicy: binanceJump ? 'jump_gap_lbank' : this.entryPricing, entryGapBps: binanceJump ? jumpGapEntry(signal,quote).gapBps : null, mode: 'broker' });
       // A real adapter must supply verified isolated-account state and current instrument rules.
       // Each pre-submission query is timed separately so preparation cost is
       // attributable rather than guessed at.
@@ -700,7 +721,7 @@ export class Strategy {
       const current = this.market.snapshot(signal.symbol, signal.side, before.wallMs);
       // Keep at least 5 bps of edge beyond the price offset we are willing to pay.
       const minGapBps = Math.max(MIN_EXECUTABLE_GAP_BPS, limitThroughBps + 5);
-      if (!acceptable(current, minGapBps, maxSpreadBps) || duration(signal.at, before) > 500) {
+      if ((binanceJump ? !jumpGapEntry(signal, current).ok : !acceptable(current, minGapBps, maxSpreadBps)) || duration(signal.at, before) > 500) {
         await this.journal({ event: 'skipped_before_submit', signalId: signal.id, at: before, quote: current,
           reason: !acceptable(current, minGapBps, maxSpreadBps) ? 'pre_dispatch_gate' : 'signal_stale',
           gate: { minGapBps, maxSpreadBps, limitThroughBps,
@@ -744,12 +765,15 @@ export class Strategy {
         notionalUsdt: sizeNotional, marginUsdt: selectedMargin, sizingLeverage,
         moveBps: signal.moveBps, limitThroughBps, maxSpreadBps,
         at: before });
+      const gapPlan = binanceJump ? jumpGapEntry(signal,current,rules) : null;
+      if(gapPlan && !gapPlan.ok){await this.journal({event:'skipped_before_submit',signalId:signal.id,symbol:signal.symbol,reason:gapPlan.reason,at:this.now()});return;}
       const entryLimits = limits(rules, signal.side, current.lbank.executablePrice,
-        sizeNotional, limitThroughBps, this.risk.maxBaseQuantity);
+        sizeNotional, binanceJump ? gapPlan.offsetBps : limitThroughBps, this.risk.maxBaseQuantity);
+      if(binanceJump)entryLimits.price=gapPlan.price;
       // Depth is recorded but never blocks an entry: a thin book simply means a
       // partial or unfilled order, which the reconciler already handles.
       {
-        const cap = current.lbank.executablePrice * (1 + (signal.side === 'buy' ? 1 : -1) * limitThroughBps / 10000);
+        const cap = entryLimits.price;
         const availableBase = depthBase(current, signal.side, cap);
         const requiredBase = entryLimits.quantity * rules.contractMultiplier;
         if (availableBase === null || availableBase + 1e-12 < requiredBase) {
@@ -761,6 +785,7 @@ export class Strategy {
       // outcome is unknown, the catch still checks the account and closes
       // any position up to the requested quantity.
       entryState = { signal, side: signal.side, quantity: entryLimits.quantity, rules,
+        holdPolicy: this.drawPositionPolicy(),
         entry: null, orderId: null, exitSide: signal.side === 'buy' ? 'sell' : 'buy' };
       const entryNotional = entryLimits.quantity * entryLimits.price * rules.contractMultiplier;
       // Clamp to the venue's max order volume rather than skipping the trade.
@@ -797,8 +822,10 @@ export class Strategy {
       this.exposureReason = 'entry_reserved';
       await this.journal({ event: 'exposure_state', signalId: signal.id, state: 'entry_pending',
         source: 'local_reservation', at: this.now() });
-      const entry = await this.order(signal, 'open', { ...entryLimits, side: signal.side, reduceOnly: false,
-        contractMultiplier: rules.contractMultiplier, guardBps: limitThroughBps });
+      const submitEntry = binanceJump && this.risk.cycleRetries===true ? (sig,phase,order)=>runCycleEntries(this,sig,order) : this.order.bind(this);
+      const entry = await submitEntry(signal, 'open', { ...entryLimits, side: signal.side, reduceOnly: false,
+        contractMultiplier: rules.contractMultiplier, guardBps: limitThroughBps,
+        ...(binanceJump ? { jumpGapRules: rules, notionalCap: sizeNotional } : {}) });
       let filled = entry.fills.reduce((sum, fill) => sum + fill.quantity, 0);
       if (filled > 0) {
         entryState.quantity = filled; entryState.entry = entry; entryState.orderId = entry.orderId;
@@ -849,18 +876,19 @@ export class Strategy {
       // The holding clock starts at the first confirmed fill and is never restarted
       // by recovery, reconnection or additional partial fills.
       const clockStart = entry.observed.wallMs;
-      const maxHoldMs = this.drawHoldMs();
+      const holdPolicy = entryState.holdPolicy ??= this.drawPositionPolicy();
+      const maxHoldMs = holdPolicy.maxHoldMs;
       const deadlineAt = clockStart + maxHoldMs;
       entryState.exitPlan = { clockStart, deadlineAt, maxHoldMs, entryPrice, entryFees, feeRate,
-        quantity: entryQty, side: signal.side };
-      const gapMode = this.exitGapMode === 'random'
+        quantity: entryQty, side: signal.side, timerOnly: holdPolicy.timerOnly };
+      const gapMode = holdPolicy.timerOnly ? 'none' : this.exitGapMode === 'random'
         ? (Math.random() < EXIT_LATE_GAP_SHARE ? 'late' : 'standard') : this.exitGapMode;
       entryState.exitPlan.gapMode = gapMode;
       await this.journal({ event: 'exit_plan', signalId: signal.id, symbol: signal.symbol,
         entryFillAt: clockStart, maxHoldMs, deadlineAt, quantity: entryQty, entryPrice,
-        entryFees: +entryFees.toFixed(8), feeRate, stopBps: EXIT_STOP_BPS,
-        minHoldMs: EXIT_MIN_HOLD_MS, gapEarlyBps: EXIT_GAP_EARLY_BPS, gapLateBps: EXIT_GAP_LATE_BPS,
-        gapMode, gapGateMs: gapMode === 'late' ? EXIT_LATE_GAP_GATE_MS : EXIT_MIN_HOLD_MS,
+        entryFees: +entryFees.toFixed(8), feeRate, stopBps: holdPolicy.timerOnly ? null : EXIT_STOP_BPS,
+        minHoldMs: holdPolicy.timerOnly ? null : EXIT_MIN_HOLD_MS, gapEarlyBps: holdPolicy.timerOnly ? null : EXIT_GAP_EARLY_BPS, gapLateBps: holdPolicy.timerOnly ? null : EXIT_GAP_LATE_BPS,
+        timerOnly: holdPolicy.timerOnly, gapMode, gapGateMs: holdPolicy.timerOnly ? null : gapMode === 'late' ? EXIT_LATE_GAP_GATE_MS : EXIT_MIN_HOLD_MS,
         at: this.now() });
       // Policy + one close attempt per qualifying condition. If the close does not
       // fill, exitWithPolicy returns to waiting instead of resending immediately.
@@ -876,6 +904,10 @@ export class Strategy {
         exitSlippageBps: slippageBps, attempts: outcome.attempts, at: this.now() });
       this.markExposureReady('flat_verified');
     } catch (error) {
+      if(error?.entryNotSent===true){
+        await this.journal({event:'skipped_before_submit',signalId:signal.id,symbol:signal.symbol,reason:error.message,at:this.now()});
+        this.markExposureReady('jump_gap_skipped');return;
+      }
       this.halted = true;
       this.entriesBlocked = true;
       this.blockReason = 'managing_exposure';
@@ -1045,21 +1077,22 @@ export class Strategy {
         : positive(account.positionOpenPrice) ? 'venue_position_open_price' : 'unavailable_stop_disabled';
       const entryFees = fills.reduce((sum, fill) =>
         sum + (Number.isFinite(fill.fee) && fill.fee > 0 ? fill.fee : 0), 0);
-      const maxHoldMs = this.drawHoldMs();
+      const holdPolicy = entryState.holdPolicy ??= this.drawPositionPolicy();
+      const maxHoldMs = holdPolicy.maxHoldMs;
       const feeRate = Number.isFinite(this.risk.feeRate) ? this.risk.feeRate : 0.0006;
       if (positive(qty)) {
       const clockStart = entryState.entry?.observed?.wallMs ?? this.now().wallMs;
-      const gapMode = this.exitGapMode === 'random'
+      const gapMode = holdPolicy.timerOnly ? 'none' : this.exitGapMode === 'random'
         ? (Math.random() < EXIT_LATE_GAP_SHARE ? 'late' : 'standard') : this.exitGapMode;
       entryState.exitPlan = { clockStart, deadlineAt: clockStart + maxHoldMs, maxHoldMs,
-        entryPrice, entryFees, feeRate, quantity: qty, side, gapMode };
+        entryPrice, entryFees, feeRate, quantity: qty, side, gapMode, timerOnly: holdPolicy.timerOnly };
       await this.journal({ event: 'exit_plan', signalId: signal.id, symbol: signal.symbol,
         entryFillAt: clockStart,
         clockStartSource: entryState.entry?.observed ? 'entry_observation' : 'recovery_confirmation',
         maxHoldMs, deadlineAt: entryState.exitPlan.deadlineAt, quantity: qty, entryPrice,
-        entryFees: +entryFees.toFixed(8), feeRate, stopBps: EXIT_STOP_BPS, minHoldMs: EXIT_MIN_HOLD_MS,
+        entryFees: +entryFees.toFixed(8), feeRate, stopBps: holdPolicy.timerOnly ? null : EXIT_STOP_BPS, minHoldMs: EXIT_MIN_HOLD_MS,
         gapEarlyBps: EXIT_GAP_EARLY_BPS, gapLateBps: EXIT_GAP_LATE_BPS,
-        gapMode, gapGateMs: gapMode === 'late' ? EXIT_LATE_GAP_GATE_MS : EXIT_MIN_HOLD_MS,
+        timerOnly: holdPolicy.timerOnly, gapMode, gapGateMs: holdPolicy.timerOnly ? null : gapMode === 'late' ? EXIT_LATE_GAP_GATE_MS : EXIT_MIN_HOLD_MS,
         priceSource, at: this.now() });
       }
     }
@@ -1156,10 +1189,12 @@ export class Strategy {
     this.currentOrderId = null;
     const clientOrderId = randomUUID();
     await this.journal({ event: 'order_intent', phase, signalId: signal.id, clientOrderId,
-      symbol: signal.symbol, timeInForce: this.broker?.timeInForce ?? 'IOC', ...order });
-    const dispatch = this.now();
-    const quote = this.market.snapshot(signal.symbol, order.side, dispatch.wallMs);
-    const quoteUsable = phase === 'open' ? quote.usable : quote.lbankUsable;
+      symbol: signal.symbol, timeInForce: order.orderKind ?? this.broker?.timeInForce ?? 'IOC', ...order });
+    let dispatch = this.now();
+    let quote = this.market.snapshot(signal.symbol, order.side, dispatch.wallMs);
+    const signalEntry = phase === 'open' && order.random !== true;
+    const binanceJumpEntry = signalEntry && this.entryPricing === 'binance_jump';
+    const quoteUsable = signalEntry ? quote.usable : quote.lbankUsable;
     const proportional = this.entryPricing === 'jump_proportional';
     const dispatchLimitBps = proportional && phase === 'open'
       ? entryLimitThroughBps(signal.moveBps) : this.risk.slippageBps;
@@ -1168,7 +1203,7 @@ export class Strategy {
     const dispatchMinGapBps = proportional && phase === 'open'
       ? Math.max(MIN_EXECUTABLE_GAP_BPS, dispatchLimitBps + 5)
       : MIN_EXECUTABLE_GAP_BPS + this.risk.slippageBps;
-    if (!quoteUsable || (phase === 'open' && (!acceptable(quote, dispatchMinGapBps, dispatchSpreadBps) ||
+    if ((!binanceJumpEntry && !quoteUsable) || (signalEntry && ((!binanceJumpEntry && !acceptable(quote, dispatchMinGapBps, dispatchSpreadBps)) ||
         duration(signal.at, dispatch) > 500))) {
       await this.journal({ event: 'order_abandoned', clientOrderId, phase, signalId: signal.id,
         reason: 'quote_changed_before_dispatch',
@@ -1177,6 +1212,12 @@ export class Strategy {
           minGapBps: dispatchMinGapBps, maxSpreadBps: dispatchSpreadBps,
           signalAgeMs: duration(signal.at, dispatch) } });
       throw Error('quote_changed_before_dispatch');
+    }
+    if (order.orderKind === 'ioc' &&
+        !(depthBase(quote, order.side, order.price) >= order.quantity * order.contractMultiplier)) {
+      await this.journal({ event: 'order_abandoned', clientOrderId, phase, signalId: signal.id,
+        reason: 'ioc_insufficient_executable_depth' });
+      throw Error('ioc_insufficient_executable_depth');
     }
     if (this.risk.requireDepth === true && positive(order.contractMultiplier)) {
       // Depth at dispatch is recorded, never a veto: a thin book can only cost
@@ -1189,7 +1230,7 @@ export class Strategy {
       }
     }
     const sign = order.side === 'buy' ? 1 : -1;
-    const best = quote.lbank.executablePrice;
+    const best = quote.lbank?.executablePrice;
     const guardBps = Number.isFinite(order.guardBps) && order.guardBps >= 0
       ? order.guardBps : this.risk.slippageBps;
     // A close must not be abandoned because the book moved between decision and
@@ -1203,23 +1244,49 @@ export class Strategy {
     const outside = loosePhase
       ? sign * (order.price - cap) > 0
       : (sign * (order.price - cap) > 0 || sign * (order.price - best) < 0);
-    if (outside) {
+    if (!binanceJumpEntry && outside) {
       await this.journal({ event: 'order_abandoned', clientOrderId, phase, signalId: signal.id,
         reason: 'price_changed_before_dispatch' });
       throw Error('price_changed_before_dispatch');
     }
     const minEdgeBps = phase === 'open' && this.entryPricing === 'jump_proportional'
       ? entryMinEdgeBps(signal.moveBps) : MIN_EXECUTABLE_GAP_BPS;
-    if (phase === 'open' && order.random !== true &&
+    if (phase === 'open' && order.random !== true && !binanceJumpEntry &&
         sign * 10000 * (quote.binance.lastTrade / order.price - 1) < minEdgeBps) {
       await this.journal({ event: 'order_abandoned', clientOrderId, phase, signalId: signal.id,
         reason: 'limit_gap_below_minimum', minEdgeBps,
         edgeBps: +((sign * 10000 * (quote.binance.lastTrade / order.price - 1))).toFixed(2) });
       throw Error('limit_gap_below_minimum');
     }
+    let entryRevalidation=null;
+    let cycleTiming=null;
+    try {
+    if(binanceJumpEntry){
+      if(this.risk.cycleEntry===true)cycleTiming=await awaitEntryCycle({cycleClock:this.cycleClock,signal,market:this.market,now:this.now,sleep:this.sleep,rules:order.jumpGapRules});
+      // Reprice one final time using the freshest cached books after the wait.
+      dispatch=this.now();quote=this.market.snapshot(signal.symbol,order.side,dispatch.wallMs);
+      if(order.retryGuard&&order.retryGuard()!==true){const e=new Error('retry_background_fill_or_unknown');e.entryNotSent=true;throw e;}
+      const plan=jumpGapEntry(signal,quote,order.jumpGapRules);
+      const refuse=reason=>{const error=new Error(reason);error.entryNotSent=true;throw error;};
+      if(duration(signal.at,dispatch)>500)refuse('jump_gap_signal_stale');
+      if(!plan.ok)refuse(plan.reason);
+      const rules=order.jumpGapRules;
+      const cap=Math.min(order.notionalCap,rules.riskLimit>0?rules.riskLimit:Infinity);
+      const quantity=Number((Math.floor(Math.min(order.quantity,cap/(plan.price*order.contractMultiplier))/rules.volumeTick)*rules.volumeTick).toPrecision(15));
+      if(!(quantity>=rules.minVolume)||quantity*plan.price*order.contractMultiplier>cap||
+        (rules.minNotional>0&&quantity*plan.price*order.contractMultiplier<rules.minNotional))refuse('jump_gap_size_outside_rules');
+      entryRevalidation={...plan,originalPrice:order.price,originalQuantity:order.quantity};
+      order={...order,price:plan.price,quantity};
+    }
+    } catch(error){
+      if(error?.entryNotSent===true)await this.journal({event:'order_abandoned',clientOrderId,phase,signalId:signal.id,symbol:signal.symbol,reason:error.message,cycleTiming:error.cycleTiming??cycleTiming});
+      throw error;
+    }
+    if(cycleTiming)this.cycleClock.track(signal.symbol,signal.id,cycleTiming,dispatch.wallMs);
+    const {jumpGapRules,notionalCap,retryGuard,...submittedOrder}=order;
     let ack, ackAt;
     try {
-      ack = await this.broker.submitIoc({ clientOrderId, symbol: signal.symbol, ...order });
+      ack = await this.broker.submitIoc({ clientOrderId, symbol: signal.symbol, ...submittedOrder });
       ackAt = this.now();
     } catch (error) {
       if (error?.definitive === true) {
@@ -1244,16 +1311,32 @@ export class Strategy {
     const wire = Object.fromEntries(wireKeys.map(key => [
       key, Number.isFinite(ack?.wire?.[key]) && ack.wire[key] >= 0 ? ack.wire[key] : null,
     ]));
+    if(binanceJumpEntry&&this.risk.cycleEntry===true)this.cycleClock.transportSample(ack?.wire?.sendToHeadersMs??ack?.wire?.fetchToHeadersMs);
     const orderId = typeof ack?.orderId === 'string' && /^[\w-]{1,120}$/.test(ack.orderId) ? ack.orderId : null;
     this.currentOrderId = orderId;
     await this.journal({ event: 'order_dispatch', phase, signalId: signal.id,
-      clientOrderId, dispatch, quote, timing });
+      clientOrderId, dispatch, quote, timing, submittedPrice:order.price,submittedQuantity:order.quantity,entryRevalidation,cycleTiming,attemptNumber:order.attemptNumber??1 });
     await this.journal({ event: 'order_ack', phase, signalId: signal.id, clientOrderId,
       orderId, ackAt, status: ack?.accepted === true ? 'accepted' : ackAt ? 'unconfirmed' : 'unknown',
       quote: ackAt ? this.market.snapshot(signal.symbol, order.side, ackAt.wallMs) : null, timing, wire,
-      timeInForce: this.broker?.timeInForce ?? 'IOC' });
+      timeInForce: ack?.timeInForce ?? order.orderKind ?? this.broker?.timeInForce ?? 'IOC' });
     const reconciliation = await this.broker.reconcile({ clientOrderId, orderId, symbol: signal.symbol,
-      side: order.side, quantity: order.quantity, reduceOnly: order.reduceOnly === true, phase });
+      side: order.side, quantity: order.quantity, reduceOnly: order.reduceOnly === true, phase,
+      orderKind: order.orderKind,
+      ...(binanceJumpEntry&&this.risk.cycleRetries===true&&cycleTiming ? {cycleCancel:{ackOnly:this.risk.retryOnCancelAck===true,due:()=>order.retryGuard?.()===false||this.cycleClock.pairs.get(signal.symbol)?.exchangeMs>cycleTiming.anchorExchangeMs||this.now().wallMs>=cycleTiming.predictedUpdateAt+50}} : {}) });
+    const context={signal,phase,order,clientOrderId,orderId,dispatch,ackAt,cycleTiming};
+    if(reconciliation?.cancelAccepted===true&&reconciliation.audit&&this.risk.retryOnCancelAck===true){
+      const audit=reconciliation.audit.then(result=>this.completeOrderReconciliation(result,context));
+      audit.catch(()=>{});
+      // The controller attaches handlers immediately and owns this audit until settled.
+      await this.journal({event:'entry_cancel_ack_pending',signalId:signal.id,clientOrderId,orderId,symbol:signal.symbol,attemptNumber:order.attemptNumber??1,phase,at:this.now()});
+      return {fills:[],dispatch,observed:this.now(),ackAt,orderId,cycleTiming,noExposure:false,cancelAckOnly:true,audit};
+    }
+    return this.completeOrderReconciliation(reconciliation,context);
+  }
+
+  async completeOrderReconciliation(reconciliation,{signal,phase,order,clientOrderId,orderId,dispatch,ackAt,cycleTiming}) {
+    const sign=order.side==='buy'?1:-1;
     if (reconciliation?.clientOrderId !== clientOrderId || reconciliation.terminal !== true ||
         reconciliation.remainingOpen !== false || !Array.isArray(reconciliation.fills)) throw Error('order_outcome_unknown');
     const fills = reconciliation.fills;
@@ -1301,7 +1384,7 @@ export class Strategy {
       aggregate: reconciliation.aggregate === true });
     // noExposure means the adapter already proved a flat account with no open
     // order while resolving this submission, so no further read is needed.
-    return { fills, dispatch, observed, ackAt, orderId, noExposure: reconciliation.noExposure === true };
+    return { fills, dispatch, observed, ackAt, orderId, entryClientOrderId:clientOrderId,attemptNumber:order.attemptNumber??1, cycleTiming, noExposure: reconciliation.noExposure === true };
   }
 }
 

@@ -1,5 +1,7 @@
 # Binance–LBank adapter
 
+For the current multi-symbol cycle deployment, see [LBank cycle strategy](lbank-cycle.md). The commands and paper configuration below describe the older research/micro-test path.
+
 The bundled adapter uses the saved 35-pair universe as input and validates current Binance and LBank contracts at startup. It preserves exact symbols and checks contract multipliers before converting sizes. The public monitor and paper simulator work without an account.
 
 ```sh

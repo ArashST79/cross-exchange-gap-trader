@@ -22,7 +22,7 @@ export async function createLbankTransport() {
       // mutation and no order endpoint. Returns null if the panel is absent.
       const raw = await lib.pageRun(`return (() => {
         const lines = (document.body.innerText || '').split(String.fromCharCode(10)).map(s => s.trim());
-        const i = lines.indexOf('موجودی مارجین');
+        const i = lines.findIndex(line => line === 'موجودی مارجین' || line === 'Margin Balance');
         if (i < 0) return null;
         const next = lines[i + 1] || '';
         const m = next.match(/([0-9,]+(?:[.][0-9]+)?)/);

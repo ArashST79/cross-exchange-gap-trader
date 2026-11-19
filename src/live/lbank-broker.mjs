@@ -23,6 +23,10 @@ const TRADES = (page, size) => '/cfd/query/v1.0/Trade?pageNo=' + page + '&pageSi
 const TRADE_PAGE_SIZE = 100;
 const TRADE_MAX_PAGES = 10;
 const SEND = '/cfd/cff/v1/SendOrderInsert';
+const SCHEDULED_ORDER_TYPES = new Map([
+  ['market', { OrderPriceType: '4', OrderType: '1', timeInForce: 'market_fak' }],
+  ['ioc', { OrderPriceType: '0', OrderType: '1', timeInForce: 'IOC' }],
+]);
 const ACTION = '/cfd/action/v1.0/SendOrderAction';
 
 function positionRows(row) {
@@ -113,13 +117,14 @@ export class LbankFuturesBroker {
     now = clock, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
     pollMs = 250, reconcileTimeoutMs = 5000, cancelTimeoutMs = 3000,
     entryFillGraceMs = 0, flatConfirmMs = 400, closeFillGraceMs = 350, capabilities = null,
-    ruleTtlMs = 300000 } = {}) {
+    ruleTtlMs = 300000, venueSymbols = new Map() } = {}) {
     if (!transport || typeof transport.request !== 'function') throw new Error('transport_required');
     if (!journal || typeof journal !== 'function') throw new Error('journal_required');
     this.transport = transport;
     this.journal = journal;
     this.authorization = authorization;
     this.volumeMultiple = volumeMultiple;
+    this.venueSymbols = venueSymbols;
     this.now = now;
     this.sleep = sleep;
     this.pollMs = pollMs;
@@ -155,10 +160,10 @@ export class LbankFuturesBroker {
     return this.authorization;
   }
 
-  async rules(symbol) {
+  async rules(symbol, { refresh = false } = {}) {
     const cached = this.rulesCache.get(symbol);
-    if (cached && this.now().wallMs - cached.at < this.ruleTtlMs) return cached.rules;
-    const response = await this.transport.request({ path: RULES(symbol), method: 'GET' });
+    if (!refresh && cached && this.now().wallMs - cached.at < this.ruleTtlMs) return cached.rules;
+    const response = await this.transport.request({ path: RULES(this.venueSymbols.get(symbol) ?? symbol), method: 'GET' });
     const data = response?.code === 200 ? response.data : null;
     if (!data || typeof data !== 'object') throw new Error('rules_unavailable');
     const priceTick = num(data.priceTick);
@@ -204,7 +209,7 @@ export class LbankFuturesBroker {
       if (!rows) return { fills: [...byTradeId.values()], complete: false, reason: 'trade_history_unavailable' };
       for (const row of rows) {
         if (String(row?.OrderSysID ?? '') !== orderId) continue;
-        if (symbol && String(row?.InstrumentID ?? '').toUpperCase() !== String(symbol).toUpperCase()) continue;
+        if (symbol && String(row?.InstrumentID ?? '').toUpperCase() !== String(this.venueSymbols.get(symbol) ?? symbol).toUpperCase()) continue;
         const tradeId = String(row?.TradeID ?? row?.BusinessNo ?? '');
         if (tradeId.length === 0 || byTradeId.has(tradeId)) continue;
         const quantity = num(row?.Volume);
@@ -249,7 +254,7 @@ export class LbankFuturesBroker {
       return quantity !== null && Math.abs(quantity) > EPS;
     });
     // Read leverage/margin fields from any row for the instrument, including a flat row.
-    const row = positions.find(item => String(item?.InstrumentID ?? item?.InstrumentId ?? '').toUpperCase() === symbol.toUpperCase()) ?? null;
+    const row = positions.find(item => String(item?.InstrumentID ?? item?.InstrumentId ?? '').toUpperCase() === (this.venueSymbols.get(symbol) ?? symbol).toUpperCase()) ?? null;
     const quantity = row ? positionRows(row) ?? 0 : 0;
     const side = row ? rowSide(row) : null;
     const openOrderCount = orders.filter(order => order.remaining === null || order.remaining > EPS).length;
@@ -292,11 +297,17 @@ export class LbankFuturesBroker {
   async submitIoc(request) {
     const auth = this.#approved();
     if (auth.grants.submitOrders !== true) throw new GateError('authorization_submit_not_granted');
-    const { clientOrderId, symbol, side, price, quantity, reduceOnly = false } = request;
+    const { clientOrderId, symbol, side, price, quantity, reduceOnly = false, orderKind } = request;
     if (typeof clientOrderId !== 'string' || !/^[\w-]{1,120}$/.test(clientOrderId)) throw new GateError('client_order_id_invalid');
     if (side !== 'buy' && side !== 'sell') throw new GateError('order_side_invalid');
     if (typeof reduceOnly !== 'boolean') throw new GateError('reduce_only_flag_invalid');
     this.#assertOrderWithinLimits({ symbol, side, price, quantity, reduceOnly });
+    const scheduled = SCHEDULED_ORDER_TYPES.get(orderKind);
+    if (orderKind !== undefined && (!scheduled || request.random !== true || reduceOnly)) {
+      throw new GateError('scheduled_order_kind_invalid');
+    }
+    if (scheduled && auth.grants.cancelOrders !== true) throw new GateError('authorization_cancel_not_granted');
+    const timeInForce = scheduled?.timeInForce ?? this.timeInForce;
 
     // Supervised multi-symbol mode removed the entry TIF gate. The adapter
     // still reports emulated_by_cancel and cancels any resting remainder.
@@ -305,20 +316,20 @@ export class LbankFuturesBroker {
     }
 
     const body = {
-      InstrumentID: symbol,
+      InstrumentID: this.venueSymbols.get(symbol) ?? symbol,
       ExchangeID: 'Exchange',
       Direction: side === 'buy' ? '0' : '1',
       OffsetFlag: reduceOnly ? '1' : '0',
-      OrderPriceType: '0',
-      OrderType: '0',
-      Price: price,
+      OrderPriceType: scheduled?.OrderPriceType ?? '0',
+      OrderType: scheduled?.OrderType ?? '0',
+      ...(orderKind === 'market' ? {} : { Price: price }),
       Volume: quantity,
       orderProportion: '0.0000',
     };
     await this.journal({ event: 'order_send_attempt', clientOrderId, phase: request.phase ?? null,
       symbol, side, reduceOnly, price, quantity, body, orderType: body.OrderType,
       orderPriceType: body.OrderPriceType, offsetFlag: body.OffsetFlag, direction: body.Direction,
-      timeInForce: this.timeInForce });
+      timeInForce });
     const started = this.now();
     let response;
     try {
@@ -338,7 +349,7 @@ export class LbankFuturesBroker {
       code: response?.code ?? null, httpStatus: response?.status ?? null, orderId, timing,
       durationMs: returned.monoMs - started.monoMs });
     if (!accepted) return { accepted: false, orderId, timing, wire: timing.wire,
-      timeInForce: this.timeInForce, reason: 'venue_rejected' };
+      timeInForce, reason: 'venue_rejected' };
     if (!orderId) {
       const data = response?.data;
       const keys = data && typeof data === 'object' && !Array.isArray(data)
@@ -354,7 +365,7 @@ export class LbankFuturesBroker {
     }
     this.seen.set(orderId, { orderId, volume: quantity, remaining: null, filled: null,
       fillPrice: null, observedAt: returned.wallMs });
-    return { accepted: true, orderId, timing, wire: timing.wire, timeInForce: this.timeInForce };
+    return { accepted: true, orderId, timing, wire: timing.wire, timeInForce };
   }
 
   async cancelOrder(orderId, { clientOrderId = null, reason = 'ioc_remainder' } = {}) {
@@ -381,8 +392,8 @@ export class LbankFuturesBroker {
     return { state: accepted ? 'accepted' : 'rejected', orderId, code: response?.code ?? null };
   }
 
-  async cancelAndReconcile(orderId, { clientOrderId = null, requestedQuantity = null, symbol = null, phase = null } = {}) {
-    const first = await this.cancelOrder(orderId, { clientOrderId, reason: 'ioc_remainder' });
+  async cancelAndReconcile(orderId, { clientOrderId = null, requestedQuantity = null, symbol = null, phase = null, reason = 'ioc_remainder', cancelReply = null } = {}) {
+    const first = cancelReply ?? await this.cancelOrder(orderId, { clientOrderId, reason });
     if (first.state === 'unknown') return { state: 'unknown', orderId, reason: 'cancel_transport_unknown' };
     const deadline = this.now().monoMs + this.cancelTimeoutMs;
     let last = null, readFailures = 0;
@@ -426,7 +437,7 @@ export class LbankFuturesBroker {
   }
 
   async reconcile(request) {
-    const { clientOrderId, symbol, side, quantity, reduceOnly = false, phase = null } = request;
+    const { clientOrderId, symbol, side, quantity, reduceOnly = false, phase = null, orderKind } = request;
     const { orderId } = request;
     if (!orderId) {
       // LBank supplies no client-order ID. Matching an unknown order by attributes
@@ -436,7 +447,29 @@ export class LbankFuturesBroker {
       return { clientOrderId, terminal: false, remainingOpen: null, fills: [],
         state: 'unknown', reason: 'order_id_missing_no_client_id' };
     }
+    if(phase==='open'&&request.cycleCancel){
+      // Once this public cycle ends, cancel immediately without the old grace
+      // period or an initial status query. ACK may arrive after the cycle.
+      while(!request.cycleCancel.due())await this.sleep(5);
+      const options={clientOrderId,requestedQuantity:quantity,symbol,phase,reason:'cycle_ended'};
+      if(request.cycleCancel.ackOnly){
+        const cancelReply=await this.cancelOrder(orderId,{clientOrderId,reason:'cycle_ended'});
+        if(cancelReply.state==='accepted'){
+          const audit=this.cancelAndReconcile(orderId,{...options,cancelReply}).then(result=>({clientOrderId,terminal:result.state==='canceled'||result.state==='filled',remainingOpen:result.state==='canceled'||result.state==='filled'?false:null,fills:result.fills??[],terminalReason:result.state,fillPriceSource:result.fillPriceSource??null,aggregate:result.aggregate===true,noExposure:result.noExposure===true}));
+          return {clientOrderId,terminal:false,cancelAccepted:true,remainingOpen:null,fills:[],audit};
+        }
+        const result=await this.cancelAndReconcile(orderId,{...options,cancelReply});
+        return {clientOrderId,terminal:result.state==='canceled'||result.state==='filled',remainingOpen:result.state==='canceled'||result.state==='filled'?false:null,fills:result.fills??[],terminalReason:result.state,noExposure:result.noExposure===true};
+      }
+      const result=await this.cancelAndReconcile(orderId,options);
+      const terminal=result.state==='canceled'||result.state==='filled';
+      return {clientOrderId,terminal,remainingOpen:terminal?false:null,fills:result.fills??[],terminalReason:result.state,fillPriceSource:result.fillPriceSource??null,aggregate:result.aggregate===true,noExposure:result.noExposure===true};
+    }
+    const graceMs = phase === 'open'
+      ? (orderKind === undefined ? this.entryFillGraceMs : 0)
+      : (typeof phase === 'string' && phase.startsWith('close') ? this.closeFillGraceMs : 0);
     const deadline = this.now().monoMs + this.reconcileTimeoutMs;
+    let graceUntil = null;
     let readFailures = 0;
     while (true) {
       let orders = null;
@@ -468,11 +501,13 @@ export class LbankFuturesBroker {
       }
       // Give a marketable entry a short fill window before canceling. The old
       // immediate cancel could kill an order before LBank matched it.
-      const graceMs = phase === 'open' ? this.entryFillGraceMs
-        : (typeof phase === 'string' && phase.startsWith('close') ? this.closeFillGraceMs : 0);
       if (graceMs > 0 && !this.entryGraceApplied.has(orderId)) {
         this.entryGraceApplied.add(orderId);
-        await this.sleep(graceMs);
+        graceUntil = this.now().monoMs + graceMs;
+      }
+      const remainingGrace = graceUntil === null ? 0 : graceUntil - this.now().monoMs;
+      if (remainingGrace > 0) {
+        await this.sleep(Math.min(this.pollMs, remainingGrace));
         continue;
       }
       // A resting remainder is canceled exactly once. This is required both for
@@ -716,7 +751,7 @@ export class LbankFuturesBroker {
     }
     await this.journal({ event: 'leverage_change_request', symbol, leverage, at: this.now() });
     const response = await this.transport.request({ path: '/cfd/position/v1/setMultiLeverage', method: 'POST',
-      body: { instrumentID: symbol, longLeverage: leverage, shortLeverage: leverage } });
+      body: { instrumentID: this.venueSymbols.get(symbol) ?? symbol, longLeverage: leverage, shortLeverage: leverage } });
     const accepted = response?.code === 200;
     await this.journal({ event: 'leverage_change_result', symbol, leverage, accepted,
       code: response?.code ?? null, at: this.now() });

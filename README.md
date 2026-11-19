@@ -1,24 +1,55 @@
 # Cross-Exchange Gap Trader
 
-A Node.js framework for detecting fast moves on a reference exchange and testing whether a second exchange still offers an executable price gap. The shared code covers signal detection, quote validation, paper execution, order reconciliation, and a dashboard that reads journals from any venue.
+Node.js strategy runners and a local execution dashboard for Binance → LBank and Binance → Bitunix. This branch includes the current LBank cycle strategy, grouped order attempts, millisecond price recordings, and the existing Bitunix tools.
 
-The repository ships working public-feed configurations for Binance → Bitunix and Binance → LBank. Bitunix includes an authenticated GTC runner with timed cancellation. LBank includes its paper simulator, browser transport, broker, and guarded live runner. A custom venue can plug into the same public-feed runner and dashboard. Live execution on a new venue requires a broker adapter that understands its order and recovery semantics.
+**Current LBank behavior:** measure Binance against the price known at the start of an LBank book cycle; evaluate at the predicted next public update minus 200 ms; require an 80 bps directional move and an executable gap of at least 30 bps. After an unfilled attempt, retry eligibility stays anchored to the **first cycle’s Binance baseline**. Limit prices are recalculated from the **latest LBank bid/ask**, with a concession capped at half the measured move and at least 30 bps of gap retained.
 
-Start with [OpenClaw and DeepSeek Flash setup](docs/setup.md). The deterministic runner can also run on its own. OpenClaw can help operate or inspect the project. Model inference stays outside order dispatch.
+The ~500 ms rhythm is an observed public book publication cadence, **not a verified matching-engine schedule**. A cancel acknowledgement is not final cancellation, and the live retry policy intentionally permits the next attempt after an accepted cancel ACK while final reconciliation continues. Late fills can overlap. See [the full policy and limitations](docs/lbank-cycle.md).
 
-```sh
+## Requirements
+
+- Node.js 22.18+ with built-in WebSocket support; no runtime npm dependencies.
+- For public monitoring/paper mode: network access to the configured exchanges.
+- For LBank live mode: your own signed-in LBank browser session, loopback Chrome debugging connection, and locally configured browser signing material. No credentials, signing keys, browser profiles, approvals, trading journals, account balances, or captured order data are included.
+
+## Start with offline checks
+
+~~~sh
 npm test
 npm run monitor -- 60
 npm run paper:lbank -- 60
 npm run dashboard
-```
+~~~
 
-| Guide | What it covers |
+Dashboard: [http://127.0.0.1:18793/](http://127.0.0.1:18793/). In **Orders & fills**, one row represents a signal; its shared details show all attempts, their price recordings, dispatch/cancel timing and final outcomes. The newer Bitunix archived position timelines and statistics remain available.
+
+## Current LBank cycle runner
+
+Read [LBank cycle setup and exact rules](docs/lbank-cycle.md) before enabling live orders. The older guarded micro-test remains separate under `npm run lbank:check` / `npm run lbank:probe`.
+
+Copy `.env.example` to a private `.env`, provide signing material from your authorized deployment, and set `LBANK_ENABLE_LIVE=1` only when ready to enable real order submission and leverage setup. Loading the example unchanged does not enable live execution.
+
+~~~sh
+node --env-file=.env scripts/run-lbank-cycle.mjs
+~~~
+
+In another terminal, point the dashboard at the same runtime directory:
+
+~~~sh
+node --env-file=.env src/dashboard/dashboard.mjs
+~~~
+
+The launcher stores generated files under `journals/lbank-cycle/` by default, leaving source files separate. `LBANK_RUNTIME_DIR` overrides that location; set `DASHBOARD_JOURNAL_DIR` to the same directory. Do not launch two execution processes against the same account. The lock is per runtime directory, not a cross-machine account lock.
+
+## Documentation
+
+| Guide | Contents |
 |---|---|
-| [Setup](docs/setup.md) | OpenClaw, DeepSeek Flash, Node.js, monitoring, the browser session, live startup and stop |
-| [Strategy](docs/strategy.md) | Shared approach, then the exact Bitunix signal, sizing, entry, exit, and accounting rules |
-| [LBank](docs/lbank.md) | Saved universe, paper simulation, and the bundled guarded execution adapter |
-| [Add an exchange and reuse the dashboard](docs/adapters.md) | Feed and broker contracts, local journal format, and a working adapter example |
-| [Latency and measurement](docs/latency.md) | What was measured, warm browser transport, feed freshness, failed fills, and how to reproduce the measurements |
+| [Current LBank cycle strategy](docs/lbank-cycle.md) | Setup, fixed baseline, pricing formulas, cycle timing, cancel ACK retries, exits, rotation, recordings, tests and limitations |
+| [LBank adapter](docs/lbank.md) | Public paper simulator and older guarded live micro-test |
+| [Bitunix strategy](docs/strategy.md) | Existing Bitunix gap execution, scheduled entries and accounting |
+| [Setup](docs/setup.md) | Node, browser transport and optional OpenClaw/DeepSeek setup |
+| [Adapters](docs/adapters.md) | Feed/broker contracts and extending the framework |
+| [Latency](docs/latency.md) | Timing definitions, transport and reproducible measurements |
 
-Monitoring and paper commands use public market data. A favorable reference price measures a relative entry price. A single-venue position remains exposed to price movement until it closes, and the strategy has no demonstrated positive expected return.
+The deterministic execution path does not call an LLM. OpenClaw and DeepSeek are optional operational tools, not dependencies of the strategy. A visible cross-exchange gap is not proof of available liquidity or profitability.

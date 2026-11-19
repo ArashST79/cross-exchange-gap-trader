@@ -28,6 +28,13 @@
         <label id="strategyFilter" hidden>Strategy <select id="filterStrategy">
           <option value="all">All strategies</option><option value="gap">Gap</option><option value="scheduled">Scheduled</option>
         </select></label>
+        <label>Trigger <select id="filterTrigger">
+          <option value="all">All triggers</option>
+          <option value="cycle">≥80 bps / LBank cycle</option>
+          <option value="100">80 bps / 100 ms</option>
+          <option value="200">120 bps / 200 ms</option>
+          <option value="300">160 bps / 300 ms</option>
+        </select></label>
       </div>
     </div>
 
@@ -36,6 +43,11 @@
       <p id="scheduleStatus"></p>
       <p id="scheduleDetail"></p>
     </section>
+    <section class="panel scheduled-panel" id="scheduledPanel" hidden aria-label="Scheduled trades">
+      <div><h2>Scheduled BTC, ETH &amp; SOL</h2><p id="scheduledWindow"></p></div>
+      <div><span id="scheduledTime"></span><span id="scheduledStatus" class="badge"></span></div>
+    </section>
+
     <section class="metrics" aria-label="Performance summary">
       <article class="metric"><span>Signals</span><strong id="signals">—</strong><small id="signalDetail">Recorded by the runner</small></article>
       <article class="metric"><span>Median gap captured</span><strong id="captured">—</strong><small id="captureDetail">Against the Binance price at decision</small></article>
@@ -56,6 +68,25 @@
       </article>
     </section>
 
+    <section class="panels outcome-panels" aria-label="Trade distributions">
+      <article class="panel">
+        <div class="panel-head"><div><h2>Binance jump triggers</h2><p>Signals by the rule that fired first. Overlapping windows count once.</p></div></div>
+        <div id="triggerDistribution" class="reasons"></div>
+      </article>
+      <article class="panel">
+        <div class="panel-head"><div><h2>Jump order outcomes</h2><p>Entry attempts grouped by trigger and outcome.</p></div></div>
+        <div id="triggerOutcomes" class="reasons"></div>
+      </article>
+      <article class="panel">
+        <div class="panel-head"><div><h2>Close reasons</h2><p>Share of confirmed closed positions.</p></div></div>
+        <div id="closeReasons" class="reasons"></div>
+      </article>
+      <article class="panel">
+        <div class="panel-head"><div><h2>Order outcomes</h2><p>Share of entry attempts in this view.</p></div></div>
+        <div id="orderOutcomes" class="reasons"></div>
+      </article>
+    </section>
+
     <section class="panel journal">
       <div class="panel-head tab-head">
         <div><h2>Activity journal</h2><p id="journalHint">Newest first · UTC</p></div>
@@ -64,18 +95,21 @@
           <button type="button" data-tab="attempts" aria-pressed="false">Orders &amp; fills</button>
         </div>
       </div>
-      <div id="orderFilters" class="order-filters" hidden>
-        <label>Orders <select id="filterPosition">
-          <option value="all">All orders</option>
-          <option value="opened">Opened positions</option>
-          <option value="closed">Closed positions</option>
+      <div class="order-filter" id="orderFilter" hidden>
+        <label>Orders <select id="filterOrders">
+          <option value="all">All attempts</option>
+          <option value="opened">Positions opened</option>
+          <option value="closed">Positions closed</option>
         </select></label>
         <label>Close reason <select id="filterCloseReason"><option value="all">All reasons</option></select></label>
+        <label>Entry source <select id="filterEntrySource">
+          <option value="all">All sources</option>
+          <option value="gap">Gap signal</option>
+          <option value="binance_jump">Binance jump</option>
+          <option value="scheduled">Scheduled</option>
+        </select></label>
       </div>
-      <div id="detail" class="detail" hidden>
-        <div id="detailSummary"></div>
-        <div id="detailTimeline"></div>
-      </div>
+      <div id="detail" class="detail" hidden></div>
       <div class="scroll"><table><thead id="tableHead"></thead><tbody id="tableBody"></tbody></table></div>
       <div id="tableEmpty" class="empty" hidden>No journal rows match these filters.</div>
       <footer><span id="rowCount"></span><button type="button" id="more" hidden>Show more</button></footer>

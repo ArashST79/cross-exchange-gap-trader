@@ -1,5 +1,80 @@
+function detailTimeline(row){const section=document.createElement('section');section.append(positionTimeline(row.timeline));if(row.venue?.toLowerCase()==='bitunix'&&row.flatConfirmed&&row.fillPriceVerified&&row.positionId)section.append(positionTimelinePanel(row));return section;}
 import { positionTimelinePanel } from './position-timeline.js';
 import { closeReasonLabel, filterPositions, positionClosed, positionOpened, positionStats, renderPositionStats } from './position-stats.js';
+function groupEntryAttempts(rows) {
+ const groups=new Map();
+ for(const row of rows){const key=JSON.stringify([row.session,row.signalId??row.entryClientOrderId??row.at,row.symbol]);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(row);}
+ return [...groups.values()].map(attempts=>{
+  attempts.sort((a,b)=>(a.attemptNumber??1)-(b.attemptNumber??1)||a.at-b.at);
+  const chosen=attempts.findLast(r=>closedPosition(r))??attempts.findLast(r=>r.opened)??attempts.at(-1);
+  const seen=new Set(),timeline=[];
+  for(const attempt of attempts)for(const event of attempt.timeline??[]){const key=event.at+'/'+event.label;if(seen.has(key))continue;seen.add(key);timeline.push({...event,label:'Try '+(attempt.attemptNumber??1)+' · '+event.label});}
+  return {...chosen,at:Math.min(...attempts.map(r=>r.at)),grouped:true,attempts,attemptCount:attempts.length,opened:attempts.some(r=>r.opened),timeline:timeline.sort((a,b)=>a.at-b.at)};
+ }).sort((a,b)=>b.at-a.at);
+}
+function appendAttemptPrices(panel,attempt) {
+ const key=attempt.entryClientOrderId??attempt.priceWindowId??attempt.signalId;
+ if([...panel.querySelectorAll('[data-attempt-prices]')].some(el=>el.dataset.attemptPrices===String(key)))return;
+ const section=document.createElement('section');section.dataset.attemptPrices=String(key);section.className='attempt-prices';
+ const heading=document.createElement('h4');heading.textContent='Try '+(attempt.attemptNumber??1)+' · '+attempt.status+' · Price recording';section.append(heading);
+ const content=document.createElement('p');content.textContent='Loading recorded prices…';section.append(content);panel.append(section);
+ loadAttemptPrices(section,attempt,content);
+}
+
+function eventTone(label='') {
+  if(/detected|signal triggered/i.test(label))return ['signal','◆ SIGNAL'];
+  if(/dispatched|submission recorded/i.test(label))return ['dispatch','➜ SENT'];
+  if(/acknowledged/i.test(label))return ['ack','✓ ACK'];
+  if(/fill|managing the open/i.test(label))return ['fill','● FILL'];
+  if(/cancel/i.test(label))return ['cancel','× CANCEL'];
+  if(/stop|closed|flat|exit/i.test(label))return ['exit','■ EXIT'];
+  return ['quote','· UPDATE'];
+}
+function priceTable(data,order) {
+  const records=[...data.rows].sort((a,b)=>a.receiptMs-b.receiptMs);
+  const samples=distributedPrices(data).map(x=>({...x,marker:null}));
+  const markers=[{at:data.anchor,label:order.attemptNumber>1?'Retry entry decision.':'Bot detected the signal.',marker:'signal'}];
+  if(order.triggerMode==='lbank_cycle'&&Number.isFinite(order.measurementStartAt)&&order.measurementStartAt>=data.start)markers.push({at:order.measurementStartAt,label:'LBank cycle starts · Binance baseline '+order.baselinePrice,marker:'baseline'});
+  for(const event of order.timeline??[]){if(event.at<data.start||event.at>data.end||event.precision==='venue second')continue;
+    if(/^(Entry order dispatched|Order submission recorded|LBank acknowledged the entry|Bot confirmed the entry fill)/.test(event.label))markers.push({at:event.at,label:event.label,marker:eventTone(event.label)[0]});}
+  let index=0,binance=null,lbank=null;
+  for(const marker of markers.sort((a,b)=>a.at-b.at)){while(index<records.length&&records[index].receiptMs<=marker.at){const r=records[index++];if(r.venue==='binance')binance=r;if(r.venue==='lbank')lbank=r;}samples.push({...marker,binance,lbank});}
+  samples.sort((a,b)=>a.at-b.at);
+  const table=document.createElement('table');table.dataset.priceSamples='true';table.className='price-tape';const head=table.createTHead().insertRow();
+  for(const label of ['UTC · received','Δ signal','Binance trade','Move','LBank bid / ask','Quote age · B / L','Gap vs trade','Observation']){const th=document.createElement('th');th.textContent=label;head.append(th);}
+  const body=table.createTBody();let previousB=null,previousL=null;
+  const direction=(value,previous)=>previous==null||value==null?['','']:value>previous?['price-up','↑']:value<previous?['price-down','↓']:['price-flat','→'];
+  for(const sample of samples){const tr=body.insertRow();if(sample.marker)tr.className='tape-event tape-'+sample.marker;
+    const b=sample.binance,l=sample.lbank;const [bc,ba]=direction(b?.price,previousB);const [lc,la]=direction(l?(l.bid+l.ask)/2:null,previousL);
+    tr.insertCell().textContent=new Date(sample.at).toISOString().slice(11,23);
+    const offset=sample.at-data.anchor;tr.insertCell().textContent=(offset>=0?'+':'')+Math.round(offset)+' ms';
+    const bp=tr.insertCell();bp.className=bc;bp.textContent=b?ba+' '+b.price:'—';
+    const move=tr.insertCell();move.className=bc;move.textContent=b&&previousB?((b.price/previousB-1)*10000).toFixed(2)+' bps':'—';
+    const lp=tr.insertCell();lp.className=lc;lp.textContent=l?la+' '+l.bid+' / '+l.ask:'—';
+    const ages=tr.insertCell();ages.textContent=(b?Math.round(sample.at-b.receiptMs):'—')+' / '+(l?Math.round(sample.at-l.receiptMs):'—')+' ms';if((b&&sample.at-b.receiptMs>100)||(l&&sample.at-l.receiptMs>500))ages.className='quote-aged';
+    const gap=b&&l?(order.side==='sell'?l.bid/b.price-1:b.price/l.ask-1)*10000:null;tr.insertCell().textContent=gap==null?'—':gap.toFixed(2)+' bps';
+    const observation=tr.insertCell();if(sample.marker){const badge=document.createElement('strong');badge.className='event-badge '+sample.marker;badge.textContent=sample.marker==='baseline'?'◆ BASELINE':sample.marker==='signal'?(order.attemptNumber>1?'◆ RETRY':'◆ SIGNAL'):eventTone(sample.label)[1];observation.append(badge);const text=document.createElement('span');text.textContent=sample.label;observation.append(text);}else observation.textContent=sample.label.replace('Binance sample','Binance observation').replace('LBank book change','◆ LBank book update');
+    if(b)previousB=b.price;if(l)previousL=(l.bid+l.ask)/2;
+  }
+  return table;
+}
+
+function distributedPrices(data) {
+  const rows=[...data.rows].filter(r=>Number.isFinite(r.receiptMs)).sort((a,b)=>a.receiptMs-b.receiptMs);
+  const trades=rows.filter(r=>r.venue==='binance'&&Number.isFinite(r.price));
+  const chosen=new Map();const add=(r,label)=>{if(!r)return;const labels=chosen.get(r)??[];if(!labels.includes(label))labels.push(label);chosen.set(r,labels);};
+  if(trades.length){
+    let index=0;
+    const pointCount=Math.max(2,Math.round((data.end-data.start)*30/2000));
+    for(let i=0;i<pointCount;i++){const target=data.start+(data.end-data.start)*i/(pointCount-1);while(index+1<trades.length&&Math.abs(trades[index+1].receiptMs-target)<=Math.abs(trades[index].receiptMs-target))index++;add(trades[index],'Binance sample');}
+    add(trades.reduce((a,b)=>a.price<=b.price?a:b),'Binance low');add(trades.reduce((a,b)=>a.price>=b.price?a:b),'Binance high');
+    add(trades.reduce((a,b)=>Math.abs(a.receiptMs-data.anchor)<=Math.abs(b.receiptMs-data.anchor)?a:b),'Near signal');
+  }
+  for(const r of rows)if(r.venue==='lbank')add(r,'LBank book change');
+  const result=[];let binance=null,lbank=null;
+  for(const r of rows){if(r.venue==='binance'&&Number.isFinite(r.price))binance=r;if(r.venue==='lbank')lbank=r;if(chosen.has(r))result.push({at:r.receiptMs,binance,lbank,label:chosen.get(r).join(' · ')});}
+  return result;
+}
 
 const $ = id => document.getElementById(id);
 const count = new Intl.NumberFormat('en-US');
@@ -8,6 +83,12 @@ const time = new Intl.DateTimeFormat('en-GB', {
 });
 const format = (value, suffix = '', digits = 1) => Number.isFinite(value) ? value.toFixed(digits) + suffix : '—';
 const date = value => Number.isFinite(value) ? time.format(value) : '—';
+const utcClock = value => new Date(value).toISOString().slice(11,19);
+const entrySource = row => (row.source === 'scheduled'||row.strategy === 'scheduled')
+  ? 'Scheduled' + (row.orderKind ? ' · ' + ({ market: 'Market', ioc: 'IOC limit', gtc: 'GTC limit' }[row.orderKind] ?? row.orderKind) : '')
+  : row.source === 'binance_jump' ? 'Binance jump' : 'Gap signal';
+const triggerLabel = row => row.triggerMode==='lbank_cycle' ? '≥80 bps / LBank cycle' : row.triggerWindowMs != null
+  ? row.triggerThresholdBps + ' bps / ' + row.triggerWindowMs + ' ms' : '—';
 const values = (rows, key) => rows.map(row => row[key]).filter(Number.isFinite).sort((a,b) => a-b);
 const quantile = (sorted, fraction) => {
   if (!sorted.length) return null;
@@ -21,6 +102,9 @@ const labels = {
   attempt_gap: 'Minimum time between attempts', global_cooldown: 'Global cooldown',
   pair_cooldown: 'Pair cooldown', size_below_min: 'Below venue minimum size',
   busy: 'Order or position in progress', max_trades: 'Trade limit reached',
+  stop_loss_100bps: 'Stop loss', opposite_gap: 'Reverse gap', maximum_hold: 'Maximum hold',
+  timed_exit_10_30s: 'Timed exit · 10–30 seconds',
+  recovery_reason_unavailable: 'Recovery close · reason unavailable', reason_unavailable: 'Reason unavailable',
 };
 const reason = key => labels[key] ?? String(key).replaceAll('_', ' ');
 const set = (id,text) => { $(id).textContent = text; };
@@ -61,6 +145,17 @@ function status(latest) {
       (latest.sizing ? ' · ' + Math.round(latest.sizing.marginMinShare * 100) + '–' +
         Math.round(latest.sizing.marginMaxShare * 100) + '% margin' : '') +
       (latest.sides?.includes('sell') ? ' · Long and short' : '') : 'Strategy settings unavailable');
+}
+
+function renderLbankSchedule(schedule, showLbank) {
+  $('scheduledPanel').hidden = !schedule || !showLbank;
+  if (!schedule || !showLbank) return;
+  const now = Date.now();
+  set('scheduledWindow', utcClock(schedule.windowStart).slice(0,5) + '–' +
+    utcClock(schedule.windowEnd).slice(0,5) + ' UTC · One attempt per window');
+  set('scheduledTime', 'Selected time ' + utcClock(schedule.at) + ' UTC');
+  set('scheduledStatus', schedule.attempted ? 'Slot used' : now >= schedule.windowEnd
+    ? 'Window ended' : now >= schedule.at ? 'Due · awaiting eligibility' : 'Scheduled');
 }
 
 function metric(id, detailId, rows, field, unit, digits, label) {
@@ -150,7 +245,84 @@ function draw() {
   if (rows.length > 1) { ctx.textAlign = 'right'; ctx.fillText(date(rows.at(-1).at),width-pad.right,height-7); }
 }
 
+const closedPosition = row => row.status === 'closed' || row.status === 'simulated close';
+
+function distribution(id, rows, group) {
+  const tallies = new Map();
+  for (const row of rows) {
+    const name = group(row);
+    tallies.set(name, (tallies.get(name) ?? 0) + 1);
+  }
+  const items = [...tallies].sort((a,b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const nodes = items.map(([name, total]) => {
+    const item = document.createElement('div');
+    item.className = 'reason';
+    const label = document.createElement('span');
+    label.textContent = name;
+    const share = document.createElement('b');
+    const percentage = 100 * total / rows.length;
+    share.textContent = count.format(total) + ' · ' + format(percentage, '%', 1);
+    const bar = document.createElement('div');
+    bar.className = 'track';
+    bar.setAttribute('aria-hidden', 'true');
+    const fill = document.createElement('span');
+    fill.style.width = percentage + '%';
+    bar.append(fill);
+    item.append(label, share, bar);
+    return item;
+  });
+  if (!nodes.length) {
+    const empty = document.createElement('p');
+    empty.className = 'muted';
+    empty.textContent = id === 'closeReasons' ? 'No confirmed closes in this view.'
+      : id === 'triggerDistribution' ? 'No Binance jump signals in this view.' : 'No entry attempts in this view.';
+    nodes.push(empty);
+  }
+  $(id).replaceChildren(...nodes);
+}
+
+function positionTimeline(events) {
+  const section = document.createElement('section');
+  section.className = 'timeline';
+  const heading = document.createElement('h4');
+  heading.textContent = 'Position timeline';
+  section.append(heading);
+  if (!events?.length) {
+    const empty = document.createElement('p');
+    empty.textContent = 'No timestamped events were recorded for this attempt.';
+    section.append(empty);
+    return section;
+  }
+  const table = document.createElement('table');
+  const head = table.createTHead().insertRow();
+  for (const label of ['Time (UTC)', 'What happened']) {
+    const cell = document.createElement('th');
+    cell.scope = 'col';
+    cell.textContent = label;
+    head.append(cell);
+  }
+  const body = table.createTBody();
+  for (const event of [...events].sort((a,b) => a.at - b.at)) {
+    const tr = body.insertRow();
+    const [tone,badgeText]=eventTone(event.label);tr.className='event-'+tone;
+    const clock = new Date(event.at).toISOString();
+    const secondsOnly = event.precision === 'venue second';
+    tr.insertCell().textContent = (event.precision === 'estimated' ? '≈' : '') +
+      clock.slice(11, secondsOnly ? 19 : 23);
+    const description=tr.insertCell();const badge=document.createElement('strong');badge.className='event-badge '+tone;badge.textContent=badgeText;description.append(badge,document.createTextNode(event.label + (secondsOnly ? ' Timestamp recorded to the second.' : '')));
+  }
+  section.append(table);
+  return section;
+}
+
 function details(row) {
+  const panel=$('detail');
+  const sameOrder=!panel.hidden && selectedAttempt===attemptKey(row);
+  const fingerprint=JSON.stringify([row,(snapshot?.attempts??[]).filter(x=>x.signalId===row.signalId&&x.session===row.session).map(x=>[x.entryClientOrderId,x.status,x.attemptNumber])]);
+  if(sameOrder && panel.dataset.fingerprint===fingerprint)return;
+  panel.dataset.fingerprint=fingerprint;
+  const priorPrices=sameOrder?panel.querySelector('[data-price-panel]'):null;
+  const pageX=window.scrollX,pageY=window.scrollY;
   $('detail').hidden = false;
   selectedAttempt = attemptKey(row);
   const signature = JSON.stringify(row);
@@ -160,8 +332,8 @@ function details(row) {
   const venue = row.venue ?? 'Execution venue';
   const header = document.createElement('h3');
   header.textContent = row.symbol + ' · ' + (row.side === 'sell' ? 'Short' : row.side === 'buy' ? 'Long' : 'Side unknown') +
-    ' · ' + date(row.at) + ' UTC';
-  const assessment = document.createElement('p');
+    ' · ' + date(row.at) + ' UTC · '+(row.attemptCount??1)+' attempt'+((row.attemptCount??1)===1?'':'s');
+  const assessment = document.createElement('div');
   if (!Number.isFinite(row.tradeMoveBps)) {
     assessment.textContent = 'Trade return requires verified entry and exit fills.';
   } else {
@@ -172,6 +344,15 @@ function details(row) {
       : 'The entry and exit filled at the same price.';
     assessment.textContent = entry + ' ' + outcome;
   }
+  const siblings=row.attempts??[row];
+  const attemptTable=document.createElement('table');attemptTable.className='attempt-overview';
+  const attemptHead=attemptTable.createTHead().insertRow();
+  for(const label of ['Attempt','Time UTC','Status','Submitted limit','Signal → sent','Order ACK','Cancel audit']){const th=document.createElement('th');th.textContent=label;attemptHead.append(th);}
+  const attemptBody=attemptTable.createTBody();
+  for(const attempt of siblings){const tr=attemptBody.insertRow();for(const value of ['Try '+(attempt.attemptNumber??1),new Date(attempt.at).toISOString().slice(11,23),attempt.status,attempt.requested??'—',format(attempt.preSendMs,' ms',1),format(attempt.httpMs,' ms',1),attempt.cancelAckPending?'ACK accepted · final check pending':attempt.flatConfirmed?'Flat confirmed':'—'])tr.insertCell().textContent=value;}
+  const attemptScroll=document.createElement('div');attemptScroll.className='attempt-overview-scroll';attemptScroll.append(attemptTable);assessment.append(attemptScroll);
+  const overview=document.createElement('div');overview.className='detail-summary';
+  for(const [label,value] of [['Trigger',triggerLabel(row)],['Signal → sent',format(row.preSendMs,' ms',2)],['Order round trip',format(row.httpMs,' ms',2)],['Exit',row.closeReason?reason(row.closeReason):row.status]]){const item=document.createElement('div');const key=document.createElement('span');key.textContent=label;const val=document.createElement('strong');val.textContent=value;item.append(key,val);overview.append(item);}assessment.append(overview);
   const exitReason = row.closeReason || positionClosed(row) ? closeReasonLabel(row.closeReason) : '—';
   const costs = row.economics ?? {};
   const afterFees = costs.netReturnBps != null ? format(costs.netReturnBps,' bps')
@@ -192,6 +373,8 @@ function details(row) {
     ]],
     ['Trade outcome', [
       ['Exit reason',exitReason],
+      ['Exit policy',row.exitPolicy ?? '—'],
+      ['Selected hold',format(row.plannedHoldMs / 1000,' seconds',1)],
       [venue + ' exit fill',formatPrice(row.closePrice)],
       ['Gain at exit midpoint',format(costs.grossAtExitMidBps,' bps')],
       ['Estimated exit spread and depth cost',format(costs.exitSpreadCostBps,' bps')],
@@ -204,7 +387,32 @@ function details(row) {
       ['Reported close commission',format(costs.closeCommissionUsdt ?? row.closeFee,' USDT',4)],
     ]],
     ['Execution evidence', [
+      ['Entry source',entrySource(row)],
+      ['Trigger rule',triggerLabel(row)],
+      ['Entry attempt',(row.attemptNumber??1)+' / '+(row.maxAttempts??1)],
+      ['Cancellation audit',row.cancelAckPending?'Cancel ACK accepted; final result pending':'—'],
+      ['Retry stop reason',row.retryStopReason?reason(row.retryStopReason):'—'],
+      ['Current retry rule',row.maxAttempts>1?'Fixed first-cycle Binance baseline · move ≥80 bps · gap ≥30 bps':'—'],
+      ['Cycle wait',format(row.cycleTiming?.waitMs,' ms',1)],
+      ['Estimated book period',format(row.cycleTiming?.periodMs,' ms',1)],
+      ['Send lead before predicted update',format(row.cycleTiming?.leadMs,' ms',1)],
+      ['Dispatch target error',format(row.cycleTiming?.targetErrorMs,' ms',1)],
+      ['Binance/gap checks during wait',row.cycleTiming?.checks??'—'],
+      ['Sent before next public update arrived',format(row.cycleObservation?.dispatchBeforeActualUpdateMs,' ms',1)],
+      ['Next-update prediction error',format(row.cycleObservation?.predictionErrorMs,' ms',1)],
+      ['Observed Binance move',format(row.moveBps,' bps',2)],
+      ['Observed move duration',format(row.observedDurationMs,' ms',1)],
+      ['Cycle baseline Binance price',row.triggerMode==='lbank_cycle'?row.baselinePrice:'—'],
+      ['Cycle measurement starts UTC',row.measurementStartAt?new Date(row.measurementStartAt).toISOString().slice(11,23):'—'],
+      ['Cycle decision UTC',row.measurementEndAt?new Date(row.measurementEndAt).toISOString().slice(11,23):'—'],
+      ['Binance signal price',Number.isFinite(row.signalPrice) ? String(row.signalPrice) : '—'],
+      ['Limit-price anchor',row.entryRevalidation ? 'LBank current bid/ask' : row.source==='binance_jump' ? 'Binance original signal' : '—'],
+      ['Entry price concession',row.entryRevalidation ? format(row.entryRevalidation.offsetBps,' bps',2) : row.source==='binance_jump' ? format(Math.abs(row.moveBps)/2,' bps',2) : '—'],
+      ['Executable gap at final check',format(row.entryRevalidation?.gapBps,' bps',2)],
+      ['Gap retained at submitted limit',format(row.entryRevalidation?.retainedGapBps,' bps',2)],
+      ['Submitted limit',formatPrice(row.requested)],
       ['Order state',row.status],
+      ['Decision / venue response', row.reasons?.map(reason).join(', ') || '—'],
       ['Gap at execution', row.gapAtExecutionBps == null ? 'Unknown' : format(row.gapAtExecutionBps,' bps')],
       ['Reference event → execution',range(latency.binanceEventToExecutionWindowMs)],
       ['Reference trade → execution',range(latency.binanceTradeToExecutionWindowMs)],
@@ -236,21 +444,50 @@ function details(row) {
     }
     grid.append(section);
   }
-  const timeline = row.venue?.toLowerCase() === 'bitunix' && row.flatConfirmed && row.fillPriceVerified && row.positionId
-    ? positionTimelinePanel(row) : null;
-  $('detailSummary').replaceChildren(header, assessment, grid);
-  const timelineHost = $('detailTimeline');
-  if (timelineHost.firstElementChild !== timeline) {
-    timelineHost.replaceChildren(...(timeline ? [timeline] : []));
+  const prices=priorPrices??document.createElement('section');
+  prices.dataset.pricePanel='true';
+  const content=document.createElement('p');
+  if(!priorPrices){
+  const title=document.createElement('h4');title.textContent='Prices · all entry attempts';prices.append(title);
+
   }
+  if(priorPrices){
+    for(const attempt of row.attempts??[row])appendAttemptPrices(prices,attempt);
+    panel.children[0].replaceWith(header);panel.children[1].replaceWith(assessment);
+    panel.children[3].replaceWith(grid);panel.lastElementChild.replaceWith(detailTimeline(row));
+    window.scrollTo(pageX,pageY);
+    return;
+  }
+  $('detail').replaceChildren(header,assessment,prices,grid,detailTimeline(row));
+  for(const attempt of row.attempts??[row])appendAttemptPrices(prices,attempt);
+
+}
+
+function loadAttemptPrices(prices,row,content) {
+  if(!row.signalId)content.textContent='Price recording unavailable for this older order.';
+  else fetch('/api/price-window/'+encodeURIComponent(row.priceWindowId??row.signalId)).then(async response=>{
+    if(!response.ok){content.textContent='No price recording available. New orders record this window automatically.';return;}
+    const data=await response.json();
+    prices.querySelector('h4').textContent='Try '+(row.attemptNumber??1)+' · Prices · '+(row.attemptNumber>1?'retry':'signal')+' −'+((data.anchor-data.start)/1000)+' seconds to +'+((data.end-data.anchor)/1000)+' seconds';
+    const note=document.createElement('p');
+    note.textContent='Binance observations spaced across the full recorded window, plus price extremes and every recorded LBank book change. Prices are the latest received at that row; age shows how old each quote is. Missing prices stay blank. Arrows show price direction, not profit. Move is versus the preceding displayed Binance price. Gap vs trade is indicative; entry gates use executable books.';
+    const legend=document.createElement('div');legend.className='tape-legend';
+    for(const [label,kind] of [['↑ Price up','price-up'],['↓ Price down','price-down'],['◆ Signal','signal'],['➜ Sent','dispatch'],['✓ Acknowledged','ack']]){const item=document.createElement('span');item.className=kind;item.textContent=label;legend.append(item);}
+    const table=priceTable(data,row);
+    const scroll=document.createElement('div');scroll.className='price-scroll';scroll.style.cssText='max-height:480px;overflow:auto';scroll.append(table);
+    const full=document.createElement('details');const summary=document.createElement('summary');summary.textContent='Show all '+data.rows.length+' recorded prices';full.append(summary);
+    const rawTable=document.createElement('table');const rawHead=document.createElement('tr');for(const label of ['Received UTC','Exchange UTC','Source','Trade / bid','Ask']){const th=document.createElement('th');th.textContent=label;rawHead.append(th);}rawTable.append(rawHead);
+    for(const record of [...data.rows].sort((a,b)=>a.receiptMs-b.receiptMs)){const tr=document.createElement('tr');for(const value of [new Date(record.receiptMs).toISOString().slice(11,23),record.exchangeMs?new Date(record.exchangeMs).toISOString().slice(11,23):'—',record.venue,record.price??record.bid??'—',record.ask??'—']){const td=document.createElement('td');td.textContent=value;tr.append(td);}rawTable.append(tr);}
+    const rawScroll=document.createElement('div');rawScroll.style.cssText='max-height:480px;overflow:auto';rawScroll.append(rawTable);full.append(rawScroll);content.replaceWith(legend,note,scroll,full);
+  }).catch(()=>{content.textContent='Price recording could not be loaded.';});
 }
 
 function table(rows) {
   const orders = tab === 'attempts';
   const keys = orders
-    ? ['Time (UTC)','Pair','Side','Order status','Close reason','Decision gap','Gap captured','Trade return',
-      'Signal → dispatch','HTTP round trip','Fill observed','Strategy']
-    : ['Time (UTC)','Pair','Side','Reference move','Gap','Spread','Outcome'];
+    ? ['Time (UTC)','Pair','Side','Order status','Decision gap','Gap captured','Trade return',
+      'Signal → dispatch','HTTP round trip','Fill observed','Close reason','Entry source','Trigger','Attempts']
+    : ['Time (UTC)','Pair','Side','Reference move','Gap','Spread','Outcome','Trigger'];
   const head = document.createElement('tr');
   for (const key of keys) {
     const cell = document.createElement('th'); cell.scope = 'col';
@@ -262,12 +499,14 @@ function table(rows) {
     if (orders) { tr.dataset.index = index; tr.tabIndex = 0; }
     const side = row.side?.toUpperCase() ?? '—';
     const cells = orders
-      ? [date(row.at),row.symbol,side,row.status,positionClosed(row) ? closeReasonLabel(row.closeReason) : '—',
+      ? [date(row.at),row.symbol,side,row.status,
         format(row.gapBps,' bps'),format(row.captureBps,' bps'),
         format(row.tradeMoveBps,' bps'),format(row.preSendMs,' ms',2),format(row.httpMs,' ms',0),
-        format(row.fillObservedMs,' ms',0),row.strategy === 'scheduled' ? 'Scheduled' : 'Gap']
+        format(row.fillObservedMs,' ms',0),closedPosition(row) ? reason(row.closeReason ?? 'reason_unavailable') : '—',
+        entrySource(row),triggerLabel(row),(row.attemptCount??1)+' attempt'+((row.attemptCount??1)===1?'':'s')]
       : [date(row.at),row.symbol,side,format(row.moveBps,' bps'),format(row.gapBps,' bps'),
-        format(row.spreadBps,' bps'),row.intent ? 'Entry intent' : row.reasons.map(reason).join(', ') || 'Skipped'];
+        format(row.spreadBps,' bps'),row.intent ? 'Entry candidate' : row.reasons.map(reason).join(', ') || 'Skipped',
+        triggerLabel(row)];
     cells.forEach((value,col) => {
       const td = document.createElement('td');
       if (col === 1) td.className = 'pair';
@@ -314,6 +553,7 @@ function render() {
   const sessionIds = new Set(sessions.map(session => session.id));
   const latest = sessions[0];
   status(latest);
+  renderLbankSchedule(snapshot.schedule, sessions.some(session => session.venue === 'LBank' && session.mode === 'live'));
   const pairs = [...new Set([...sessions.flatMap(s => s.symbols),
     ...snapshot.signals.filter(row => sessionIds.has(row.session)).map(row => row.symbol)])].filter(Boolean).sort();
   const select = $('filterSymbol');
@@ -337,8 +577,10 @@ function render() {
   $('strategyFilter').hidden = !hasScheduled;
   if (!hasScheduled) strategy.value = 'all';
   renderSchedule(latest?.schedule);
+  const trigger = $('filterTrigger').value;
   const include = row => sessionIds.has(row.session) && (select.value === 'all' || row.symbol === select.value) &&
     (strategy.value === 'all' || (row.strategy ?? 'gap') === strategy.value) &&
+    (trigger === 'all' || (trigger==='cycle'?row.triggerMode==='lbank_cycle':row.triggerMode!=='lbank_cycle'&&String(row.triggerWindowMs)===trigger)) &&
     (window === 'all' || (window === 'current' && row.session === latest?.id) ||
       (window === 'hour' && row.at >= Date.now()-3600000));
   const signals = snapshot.signals.filter(include);
@@ -370,11 +612,25 @@ function render() {
     closeFilter.replaceChildren(new Option('All reasons', 'all'), ...closeReasons.map(reason => new Option(reason, reason)));
     closeFilter.value = closeReasons.includes(selectedReason) ? selectedReason : 'all';
   }
-  $('orderFilters').hidden = tab !== 'attempts';
-  filtered = tab === 'attempts' ? filterPositions(attempts, $('filterPosition').value, closeFilter.value) : signals;
+  const jumpSignals = signals.filter(row => row.source === 'binance_jump');
+  distribution('triggerDistribution',jumpSignals,triggerLabel);
+  distribution('triggerOutcomes',attempts.filter(row => row.source === 'binance_jump'),
+    row => triggerLabel(row) + ' · ' + (row.opened && !closedPosition(row) ? 'Position opened' : reason(row.status)));
+  if (jumpSignals.length) set('strategy','Binance jump · 80 bps / 100 ms · 120 bps / 200 ms · 160 bps / 300 ms' + (jumpSignals.some(r=>r.entryPolicy==='jump_gap_lbank') ? ' · Gap ≥30 bps · LBank-priced limits' : ''));
+  if(latest?.signalMode==='lbank_cycle')set('strategy','Binance move ≥80 bps per LBank cycle · decide 200 ms before next update · Gap ≥30 bps');
+  distribution('closeReasons', attempts.filter(closedPosition), row => reason(row.closeReason ?? 'reason_unavailable'));
+  distribution('orderOutcomes', attempts, row => row.opened && !closedPosition(row) ? 'Position opened' : reason(row.status));
+  $('orderFilter').hidden = tab !== 'attempts';
+  const orderFilter = $('filterOrders').value;
+  const sourceFilter = $('filterEntrySource').value;
+  const groupedAttempts=groupEntryAttempts(attempts);
+  filtered = tab === 'attempts'
+    ? filterPositions(groupedAttempts,'all',closeFilter.value).filter(row => (sourceFilter === 'all' || (row.source??row.strategy??'gap') === sourceFilter) &&
+      (orderFilter === 'all' || (orderFilter === 'opened' ? row.opened : closedPosition(row))))
+    : signals;
   table(filtered);
   if (selectedAttempt) {
-    const selected = attempts.find(row => attemptKey(row) === selectedAttempt);
+    const selected = groupedAttempts.find(row => attemptKey(row) === selectedAttempt);
     if (selected) details(selected);
   }
 }
@@ -385,8 +641,10 @@ $('filterVenue').addEventListener('change',reset);
 $('filterMode').addEventListener('change',reset);
 $('filterSymbol').addEventListener('change',reset);
 $('filterStrategy').addEventListener('change',reset);
-$('filterPosition').addEventListener('change',reset);
 $('filterCloseReason').addEventListener('change',reset);
+$('filterTrigger').addEventListener('change',reset);
+$('filterOrders').addEventListener('change',reset);
+$('filterEntrySource').addEventListener('change',reset);
 for (const button of document.querySelectorAll('[data-tab]')) {
   button.addEventListener('click',() => {
     tab = button.dataset.tab;
@@ -406,7 +664,7 @@ $('tableBody').addEventListener('keydown',event => {
 $('chart').addEventListener('click',event => {
   const near = dots.map(dot => [Math.hypot(dot.x-event.offsetX,dot.y-event.offsetY),dot.row])
     .reduce((best,next) => next[0] < best[0] ? next : best,[Infinity,null]);
-  if (near[0] <= 15) { details(near[1]); $('detail').scrollIntoView({ block:'nearest' }); }
+  if (near[0] <= 15) { details(groupEntryAttempts(snapshot.attempts).find(r=>r.session===near[1].session&&r.signalId===near[1].signalId)??near[1]); $('detail').scrollIntoView({ block:'nearest' }); }
 });
 new ResizeObserver(draw).observe($('chart'));
 const poll = async () => {
