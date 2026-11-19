@@ -10,7 +10,7 @@ The ~500 ms rhythm is an observed public book publication cadence, **not a verif
 
 - Node.js 22.18+ with built-in WebSocket support; no runtime npm dependencies.
 - For public monitoring/paper mode: network access to the configured exchanges.
-- For LBank live mode: your own signed-in LBank browser session, loopback Chrome debugging connection, and locally configured browser signing material. No credentials, signing keys, browser profiles, approvals, trading journals, account balances, or captured order data are included.
+- For LBank live mode: your own signed-in LBank browser session, loopback Chrome debugging connection, and locally configured browser signing material. Credentials, signing keys, browser profiles, private approvals and account balances are excluded. A sanitized historical research dataset is available below.
 
 ## Start with offline checks
 
@@ -40,6 +40,14 @@ node --env-file=.env src/dashboard/dashboard.mjs
 ~~~
 
 The launcher stores generated files under `journals/lbank-cycle/` by default, leaving source files separate. `LBANK_RUNTIME_DIR` overrides that location; set `DASHBOARD_JOURNAL_DIR` to the same directory. Do not launch two execution processes against the same account. The lock is per runtime directory, not a cross-machine account lock.
+
+## Saved research data
+
+Download the [sanitized trading-data snapshot (ZIP, 7.31 MB)](data/trading-data-2026-11-19.zip), captured **2026-11-19 at 05:21 UTC**. It contains **341 data files totaling 60.35 MB uncompressed**, plus an internal README and checksum manifest: 28 trading/diagnostic journals, 191 price windows, reference data, 114 earlier Binance CSV extracts, focused price excerpts and the LBank cadence probe. The expanded dataset includes earlier extracts in addition to the roughly 46 MB main runtime dataset.
+
+The archive preserves signals, order events, quote paths, timings, sizes and recorded outcomes. Account balance/identity and authorization fields are redacted; venue order/client/fill IDs are pseudonymized consistently. Raw private originals are not included. See the [data guide](data/README.md) and [per-file SHA-256 manifest](data/trading-data-2026-11-19-manifest.json).
+
+This is a historical snapshot, not a live feed or complete exchange history. Files span different strategy revisions, overlapping extracts can duplicate trades, historical Binance API timestamps are not live bot receipt timestamps, and price windows may omit identical LBank books. Use the included guide before drawing latency, cadence or profitability conclusions.
 
 ## Documentation
 

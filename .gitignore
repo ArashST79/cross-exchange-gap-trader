@@ -29,3 +29,6 @@ live-multi-result-*.json
 universe-validation.json
 lbank-live.pause*
 live-rotation.request
+
+# Explicitly reviewed, sanitized research snapshots only
+!data/trading-data-2026-11-19.zip
