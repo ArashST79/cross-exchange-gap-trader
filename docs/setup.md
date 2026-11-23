@@ -1,5 +1,15 @@
 # Setup and operation
 
+## One-command LBank setup
+
+Install Google Chrome. Extract the project ZIP, then double-click `START-WINDOWS.bat` on Windows. If Node.js is missing or too old, the Windows launcher downloads a project-local Node.js 24 from nodejs.org, verifies the published SHA-256 checksum, and uses it without an administrator install. Alternatively, with Node.js 22.18 or newer installed, run `npm start` from the project directory on Windows, macOS or Linux.
+
+The launcher prepares `.env`, starts Chrome with a dedicated persistent profile and a loopback debugging port, waits for you to sign into LBank, starts the dashboard, and opens it with launch controls enabled. You must press **Start** yourself to launch trading. Setup never submits orders or restarts a runner.
+
+Repeat the same command on later visits. Keep Chrome open; your login is stored in the dedicated profile. If you already configured a reachable debugging browser at `CDP_PORT`, the launcher uses it. Existing configuration is preserved except that setup sets `DASHBOARD_ALLOW_LBANK_START=1`, `LBANK_ENABLE_LIVE=0`, and `CDP_HOST=127.0.0.1`.
+
+If Chrome is not found, install it or set `CHROME_PATH` in `.env`. For a locked dedicated profile or a missing debugging port, close that profile's Chrome window and retry. If a non-Chrome service occupies `CDP_PORT`, choose a free port in `.env`. Set `DASHBOARD_PORT` for a fixed dashboard port; otherwise setup finds a free port from 8793 through 8803. Errors from the background dashboard are logged in `runtime/dashboard.log`.
+
 ## OpenClaw with DeepSeek Flash
 
 1. Install the official OpenClaw distribution for your operating system. Follow its Windows or platform-specific instructions, then check `openclaw --version`.

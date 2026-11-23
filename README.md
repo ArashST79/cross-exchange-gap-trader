@@ -8,7 +8,21 @@ The live gap runners evaluate the first qualifying Binance move and send a price
 
 Use Node.js 22.18 or later. The project has no runtime npm dependencies.
 
-First, copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell, or `cp .env.example .env` on macOS/Linux). Set `CDP_PORT` in `.env` to your Chrome debugging port.
+**Easy start on Windows:** install Google Chrome, extract the downloaded ZIP, then double-click **`START-WINDOWS.bat`**. The launcher uses an installed Node.js or downloads a project-local Node.js 24 from nodejs.org and verifies its published SHA-256 checksum. No administrator access or manual Node installation is needed. First-time setup requires an internet connection.
+
+With Node.js 22.18 or newer installed, you can also run this from a terminal on Windows, macOS or Linux:
+
+~~~sh
+npm start
+~~~
+
+The launcher creates or fills in `.env`, opens a dedicated Chrome profile with a local debugging port, waits for you to log into LBank, then opens the dashboard with the **Start** button enabled. **Only your manual Start click launches the live bot.** No orders are placed by setup. Existing `.env` values such as the browser port are preserved; setup enables dashboard controls, disables automatic live execution, and binds browser discovery to loopback.
+
+Run the same launcher next time. The dedicated Chrome profile remembers your login until LBank expires it. The launcher reuses a reachable debugging browser and its own running dashboard; it does not stop or restart a running bot. Keep the dedicated Chrome window open while using the bot. Chrome and the dashboard remain running after the setup window closes.
+
+Defaults: Chrome debugging port **18800**, dashboard **8793**. If another dashboard occupies 8793, setup chooses a free port through 8803 and opens the correct URL. Optional `.env` settings: `CHROME_PATH`, `CHROME_PROFILE_DIR`, `CDP_PORT`, and `DASHBOARD_PORT`. An explicitly configured occupied port produces an error instead of stopping another process. Dashboard logs are in `runtime/dashboard.log`. No npm install is needed.
+
+For manual setup, copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell, or `cp .env.example .env` on macOS/Linux). Set `CDP_PORT` in `.env` to your Chrome debugging port.
 
 ~~~sh
 npm test
