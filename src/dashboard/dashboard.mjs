@@ -7,7 +7,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { journalModel } from './journal-model.mjs';
 import { createPositionTimelines, positionTimelinePath } from '../bitunix/position-timeline.mjs';
 import { majorEntryCycleFile, readMajorEntryCycle, validMajorSettings } from '../live/major-entry-cycle.mjs';
-import { entryOverrideFile, entryScheduleStatus, makeEntryOverride, readEntryOverride } from '../live/entry-hours.mjs';
+import { entryOverrideFile, entryScheduleFile, entryScheduleStatus, makeEntryOverride, readEntryOverride, readEntrySchedule } from '../live/entry-hours.mjs';
+import { defaultDailySchedule, validateDailySchedule } from '../live/daily-entry-schedule.mjs';
 import { saveSchedule } from '../live/random-schedule.mjs';
 import { jumpThresholdFile, readJumpThreshold, validJumpThreshold } from '../live/confirmed-jump-signals.mjs';
 
@@ -23,6 +24,8 @@ const localOrigin = 'http://' + localHost;
 const runtimeDirectory = resolve(process.env.LBANK_RUNTIME_DIR ?? 'journals/lbank-cycle');
 const overridePath = join(runtimeDirectory, entryOverrideFile);
 let entryOverride = await readEntryOverride(overridePath);
+const dailySchedulePath = join(runtimeDirectory, entryScheduleFile);
+let dailyEntrySchedule = await readEntrySchedule(dailySchedulePath);
 let savingEntryOverride = false;
 const runnerConfigured = process.env.DASHBOARD_ALLOW_LBANK_START === '1' &&
   Boolean(process.env.LBANK_WEB_SIGNING_KEY_B64);
@@ -31,7 +34,7 @@ let runnerStatus = runnerConfigured ? 'Ready to start' : 'Live launch is disable
 let drainAction = null;
 let runnerReady = false;
 
-function sendRunnerControl(child, action, threshold, leverage) {
+function sendRunnerControl(child, action, threshold, leverage, schedule) {
   return new Promise(resolve => {
     const id = randomUUID();
     function finish(error) {
@@ -47,7 +50,7 @@ function sendRunnerControl(child, action, threshold, leverage) {
     const timeout = setTimeout(() => finish('Runner did not confirm the change. Check the current value.'), 3000);
     child.on('message', onMessage);
     child.once('exit', onExit);
-    child.send({ type: 'lbank-controls', id, action, threshold, leverage }, error => {
+    child.send({ type: 'lbank-controls', id, action, threshold, leverage, schedule }, error => {
       if (error) finish('Could not reach the runner');
     });
   });
@@ -95,6 +98,7 @@ const ASSETS = new Map(await Promise.all([
   ['/', 'dashboard.html', 'text/html'],
   ['/style.css', 'dashboard.css', 'text/css'],
   ['/app.js', 'dashboard.js', 'text/javascript'],
+  ['/daily-entry-schedule.js', '../live/daily-entry-schedule.mjs', 'text/javascript'],
   ['/position-timeline.js', 'position-timeline.js', 'text/javascript'],
   ['/position-stats.js', 'position-stats.js', 'text/javascript'],
 ].map(async ([path, file, type]) => {
@@ -241,18 +245,52 @@ createServer(async (req, res) => {
       'Content-Type': 'application/json', 'Cache-Control': 'no-store',
     }).end(JSON.stringify(body));
     if (req.headers.host !== localHost) return reply(403, { status: 'Open ' + localOrigin });
-    if (req.method === 'GET') return reply(200, { canStart: runnerConfigured && !runner,
+    if (req.method === 'GET') {
+      // Reconcile a runner save even if its acknowledgement arrived after the request timed out.
+      try { dailyEntrySchedule = await readEntrySchedule(dailySchedulePath); }
+      catch { return reply(500, { status: 'Could not read the saved daily schedule.' }); }
+      return reply(200, { canStart: runnerConfigured && !runner,
       canStop: Boolean(runnerReady && runner?.connected && !drainAction), status: runnerStatus,
-      canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride),
+      canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
+      dailyEntrySchedule: dailyEntrySchedule ?? defaultDailySchedule(),
+      customEntrySchedule: Boolean(dailyEntrySchedule),
       canChangeControls: Boolean(runnerReady && runner?.connected && !drainAction),
       gapThreshold: await readJumpThreshold(join(runtimeDirectory, jumpThresholdFile)).catch(() => null),
       majorSettings: await readMajorEntryCycle(join(runtimeDirectory, majorEntryCycleFile)).catch(() => null) });
+    }
     if (req.method !== 'POST') return reply(405, { status: 'Method not allowed' });
     const action = req.headers['x-lbank-action'];
     if (req.headers.origin !== localOrigin) {
       return reply(403, { status: 'Start from the local dashboard' });
     }
     if (!runnerConfigured) return reply(409, { status: runnerStatus });
+    if (savingEntryOverride && ['start-live', 'restart-live'].includes(action)) return reply(409, { status: 'Wait for the schedule change to finish.' });
+    if (action === 'set-entry-schedule') {
+      if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending' });
+      if (runner && (!runnerReady || !runner.connected || drainAction)) return reply(409, { status: 'Wait until the runner is ready or stopped before saving hours.' });
+      savingEntryOverride = true;
+      try {
+        let body = '';
+        for await (const chunk of req) {
+          body += chunk.toString();
+          if (body.length > 16384) return reply(413, { status: 'Schedule is too large.' });
+        }
+        let schedule;
+        try { schedule = { ...validateDailySchedule(JSON.parse(body)), revision: randomUUID() }; }
+        catch (error) { return reply(400, { status: error instanceof SyntaxError ? 'Invalid schedule JSON.' : error.message }); }
+        if (runner) {
+          const error = await sendRunnerControl(runner, action, null, null, schedule);
+          if (error) return reply(409, { status: error });
+        } else {
+          await mkdir(runtimeDirectory, { recursive: true });
+          await saveSchedule(dailySchedulePath, schedule);
+        }
+        dailyEntrySchedule = schedule;
+        entryOverride = null;
+        return reply(200, { status: 'Daily schedule saved. Following schedule.', dailyEntrySchedule: schedule });
+      } catch { return reply(500, { status: 'Could not save the daily schedule.' }); }
+      finally { savingEntryOverride = false; }
+    }
     if (['set-gap', 'defer-major', 'set-major'].includes(action)) {
       if (!runnerReady || !runner?.connected || drainAction) return reply(409, { status: runnerStatus });
       const threshold = Number(req.headers[action === 'set-major' ? 'x-lbank-major-count' : 'x-lbank-gap-bps']);
@@ -269,12 +307,12 @@ createServer(async (req, res) => {
       if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending' });
       savingEntryOverride = true;
       try {
-        const override = action === 'hours-scheduled' ? null : makeEntryOverride(action === 'hours-active');
+        const override = action === 'hours-scheduled' ? null : makeEntryOverride(action === 'hours-active', Date.now(), dailyEntrySchedule);
         await mkdir(runtimeDirectory, { recursive: true });
         await saveSchedule(overridePath, override);
         entryOverride = override;
         if (runner?.connected) runner.send({ type: 'entry-override', override }, () => {});
-        return reply(200, { entrySchedule: entryScheduleStatus(Date.now(), entryOverride) });
+        return reply(200, { entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule) });
       } catch (error) {
         console.error('Dashboard schedule change:', error.code ?? error.name);
         return reply(500, { status: 'Could not save the schedule change' });

@@ -19,6 +19,26 @@ Setup automatically handles Node.js, `.env`, Chrome's listening port, and the da
 
 ## Setup details and other platforms
 
+### Choose daily trading hours
+
+Open **Daily trading schedule** in the LBank dashboard. Choose the timezone, add ranges with **From**, **To**, and **Mode**, then click **Save schedule & follow**.
+
+| Mode | New-entry pattern, starting at the range's beginning |
+| --- | --- |
+| Active | 2 hours active, then 1 hour inactive, repeating |
+| Semi-active | 1 hour active, then 2 hours inactive, repeating |
+| Inactive | No new entries throughout the range |
+
+For example, **09:00–18:00 Semi-active** allows new entries only at **09:00–10:00, 12:00–13:00, and 15:00–16:00**: hours 1, 4 and 7 of that range. The green preview shows the exact entry windows before you save.
+
+Ranges may start at any minute and cross midnight. Equal start and end means a full 24 hours. Ranges cannot overlap; uncovered times are inactive. Each range restarts its own cycle, following the selected local clock, including daylight-saving changes. Existing Toronto hours remain unchanged until you save.
+
+You can save while the bot is stopped or ready. Saving persists the schedule, clears temporary Active/Idle overrides, and applies it to a ready runner after acknowledgement. It does **not** start trading. Both gap and major entries follow the schedule; existing orders and open positions continue to be managed during inactive hours. **Active now**, **Idle now**, and **Follow schedule** still provide temporary overrides. If a schedule has no upcoming change, a manual override expires after 24 hours.
+
+Saved hours live in `journals/lbank-cycle/entry-hours-schedule.json` (or your configured runtime directory) and survive restarts. To load this feature into an already-running older version, first use the dashboard's **Stop** control and wait for it to finish, then relaunch the updated dashboard. Do not launch a second bot for the same account.
+
+### Runtime and manual setup
+
 The project uses Node.js 22.18 or later and has no runtime npm dependencies.
 
 **Easy start on Windows:** install Google Chrome, extract the downloaded ZIP, then double-click **`START-WINDOWS.bat`**. The launcher uses an installed Node.js or downloads a project-local Node.js 24 from nodejs.org and verifies its published SHA-256 checksum. No administrator access or manual Node installation is needed. First-time setup requires an internet connection.

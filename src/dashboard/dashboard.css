@@ -47,6 +47,16 @@ h2 { font-size: 16px; letter-spacing: -.015em; }
 .badge { display: inline-flex; gap: 8px; align-items: center; padding: 7px 10px; border-radius: 20px; color: var(--amber); background: #34291b; font-size: 12px; white-space: nowrap; }
 .badge.good { background: #173a2f; color: var(--teal); }
 .entry-hours { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.daily-hours { padding: 16px; margin: 16px 0; }
+.daily-hours summary { cursor: pointer; font-weight: 600; }
+.daily-hours p, .daily-hours form > label, .daily-hours-preview { display: block; margin: 12px 0; line-height: 1.6; }
+.daily-hours-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 12px 0; }
+.daily-hours input { font: inherit; color: var(--ink); border: 1px solid var(--line); border-radius: 7px; background: #172320; padding: 7px; }
+.daily-hours-preview { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 3px; }
+.daily-hours-preview span { height: 32px; border-radius: 3px; text-align: center; font-size: 11px; line-height: 32px; color: #fff; }
+#dailyHoursMessage { color: var(--amber); }
+body[data-trading-venue="Bitbase"] #dailyHoursPanel { display: none; }
+@media (max-width: 650px) { .daily-hours-preview { grid-template-columns: repeat(12, minmax(0, 1fr)); } }
 #lbankGap { width: 6rem; font: inherit; }
 .badge i, .legend i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
 .muted, .toolbar, .panel-head p, .note, footer, .legend { color: var(--muted); font-size: 12px; }

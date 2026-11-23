@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { confirmedJumpPolicy, jumpThresholdFile, readJumpThreshold, validJumpThreshold } from './live/confirmed-jump-signals.mjs';
-import { entriesActive, entryOverrideFile, entryScheduleStatus, readEntryOverride } from './live/entry-hours.mjs';
+import { entriesActive, entryOverrideFile, entryScheduleFile, entryScheduleStatus, readEntryOverride, readEntrySchedule } from './live/entry-hours.mjs';
+import { validateDailySchedule } from './live/daily-entry-schedule.mjs';
 // Supervised multi-symbol live run. The execution gate is intentionally removed
 // at the owner's explicit instruction. Trading is continuous: after each verified
 // flat the runner keeps watching, with a 60 s gap between completed trades. Not for
@@ -25,6 +26,7 @@ import { LbankFuturesBroker } from './live/lbank-broker.mjs';
 
 let operatorDrain = false;
 let entryOverride = null;
+let dailyEntrySchedule = null;
 let receivedEntryOverride = false;
 let changingControls = false;
 process.on('message', message => {
@@ -135,7 +137,7 @@ function updateMajorCycle(update) {
   return work;
 }
 
-async function changeControls({ id, action, threshold, leverage }) {
+async function changeControls({ id, action, threshold, leverage, schedule }) {
   const reply = status => process.connected && process.send({ type: 'lbank-controls-result', id, status }, () => {});
   if (!strategyRef || operatorDrain || changingControls || (action !== 'set-gap' && checkingSchedule)) {
     reply('The runner is busy with another change or a major entry. Try again shortly.');
@@ -148,6 +150,11 @@ async function changeControls({ id, action, threshold, leverage }) {
       strategyRef.signals.setThreshold(threshold);
     } else if (action === 'defer-major') {
       await updateMajorCycle(deferMajorEntry);
+    } else if (action === 'set-entry-schedule') {
+      const next = validateDailySchedule(schedule);
+      await saveSchedule(entryScheduleFile, next);
+      dailyEntrySchedule = next;
+      entryOverride = null;
     } else if (action === 'set-major' && validMajorSettings(threshold, leverage)) {
       await updateMajorCycle(state => setMajorSettings(state, threshold, leverage));
     } else {
@@ -345,9 +352,10 @@ try {
   //   2. if that band would start above 500, draw uniformly from 100-500 instead.
   const marginPlan = () => entryMarginPlan(balance);
   const persistedEntryOverride = await readEntryOverride(entryOverrideFile);
+  dailyEntrySchedule = await readEntrySchedule(entryScheduleFile);
   const jumpThreshold = await readJumpThreshold(jumpThresholdFile);
   if (!receivedEntryOverride) entryOverride = persistedEntryOverride;
-  const allowNewEntries = (at = Date.now()) => entriesActive(at, entryOverride);
+  const allowNewEntries = (at = Date.now()) => entriesActive(at, entryOverride, dailyEntrySchedule);
   strategyRef = null;
   const strategy = new Strategy({ market, broker, journal: tap, now: clock,
     moveThresholdBps, globalCooldownMs: 60000, pairCooldownMs: 60000, minAttemptGapMs: 20000,
@@ -798,7 +806,7 @@ try {
     console.error('hb binanceFrames=' + b + ' binanceBookFrames=' + bb + ' lbankFrames=' + l +
       ' elapsedMs=' + (Date.now() - started));
     void durable.append({ event: 'feed_health', signalStats: strategy.signals.stats,
-      entrySchedule: entryScheduleStatus(Date.now(), entryOverride),
+      entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
       heapUsedBytes: process.memoryUsage().heapUsed,
       capture: { pairs: capturePairCount, ...capture.totals },
       symbols: Object.fromEntries(symbols.map(symbol => [symbol, feedDiagnostics(symbol)])) }, { sync: false })

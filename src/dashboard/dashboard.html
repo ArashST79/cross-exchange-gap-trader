@@ -58,6 +58,22 @@
       </div>
     </div>
 
+    <details class="panel daily-hours" id="dailyHoursPanel">
+      <summary>Daily trading schedule <span id="dailyHoursSaved" class="muted"></span></summary>
+      <p class="muted">Active: 2 hours on, 1 off. Semi-active: 1 hour on, 2 off. Inactive: no new entries. Each cycle starts at its range's start.</p>
+      <form id="dailyHoursForm">
+        <label>Timezone <select id="dailyHoursZone"><option value="UTC">UTC</option><option value="America/Toronto">America/Toronto</option></select></label>
+        <div id="dailyHoursRanges"></div>
+        <button type="button" id="addDailyRange">Add time range</button>
+        <p class="muted">Ranges can cross midnight. Matching start and end means 24 hours. Unassigned times are inactive. Open positions continue to be managed.</p>
+        <div id="dailyHoursPreview" class="daily-hours-preview" aria-label="24-hour new-entry preview"></div>
+        <p id="dailyHoursIntervals" class="muted"></p>
+        <p id="dailyHoursMessage" role="status"></p>
+        <div class="entry-hours"><button type="submit" id="saveDailyHours" disabled>Save schedule &amp; follow</button><button type="button" id="resetDailyHours">Discard edits</button></div>
+        <p class="muted">Saving replaces the daily schedule and clears manual Active/Idle overrides. It does not start the bot. Hours follow the selected local clock, including daylight-saving changes.</p>
+      </form>
+    </details>
+
     <section class="panel schedule" id="schedulePanel" aria-labelledby="scheduleHeading" hidden>
       <h2 id="scheduleHeading">Scheduled trades</h2>
       <p id="scheduleStatus"></p>

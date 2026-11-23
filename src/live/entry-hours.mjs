@@ -1,33 +1,68 @@
 import { readFile } from 'node:fs/promises';
+import { dailyMinuteStates, defaultDailySchedule, validateDailySchedule } from './daily-entry-schedule.mjs';
 
 export const entryTimeZone = 'America/Toronto';
 export const entryOverrideFile = 'entry-hours-override.json';
+export const entryScheduleFile = 'entry-hours-schedule.json';
 const hourMs = 60 * 60_000;
-const hourInToronto = new Intl.DateTimeFormat('en-CA', {
-  timeZone: entryTimeZone, hour: '2-digit', hourCycle: 'h23',
-});
-const activeHours = new Set([0, 1, 3, 4, 12, 13, 15, 16, 18, 20, 22]);
+const minuteMs = 60_000;
+const legacySchedule = defaultDailySchedule();
+const compiled = new WeakMap();
+function plan(schedule) {
+  schedule ??= legacySchedule;
+  if (!compiled.has(schedule)) compiled.set(schedule, {
+    minutes: dailyMinuteStates(schedule),
+    formatter: new Intl.DateTimeFormat('en-GB', { timeZone: schedule.timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }),
+    cachedMinute: null,
+  });
+  return compiled.get(schedule);
+}
+function scheduledState(at, schedule) {
+  const p = plan(schedule), minute = Math.floor(at / minuteMs);
+  if (p.cachedMinute !== minute) {
+    const [hour, min] = p.formatter.format(at).split(':').map(Number);
+    p.current = p.minutes[hour * 60 + min];
+    p.cachedMinute = minute;
+  }
+  return p.current;
+}
+const overrideApplies = (at, override, schedule) => Boolean(override && at < override.until &&
+  override.scheduleRevision === schedule?.revision);
 
-const scheduledActive = at => activeHours.has(Number(hourInToronto.format(at)));
-
-export function entriesActive(at = Date.now(), override = null) {
-  return override && at < override.until ? override.active : scheduledActive(at);
+export function entriesActive(at = Date.now(), override = null, schedule = null) {
+  return overrideApplies(at, override, schedule) ? override.active : scheduledState(at, schedule).active;
 }
 
-export function entryScheduleStatus(at = Date.now(), override = null) {
-  const overridden = Boolean(override && at < override.until);
-  const active = entriesActive(at, override);
-  let nextAt = Math.floor(at / hourMs) * hourMs + hourMs;
-  if (overridden) nextAt = override.until;
-  else while (scheduledActive(nextAt) === active) nextAt += hourMs;
-  return { active, nextAt, timeZone: entryTimeZone, overridden };
+export function entryScheduleStatus(at = Date.now(), override = null, schedule = null) {
+  const overridden = overrideApplies(at, override, schedule);
+  const active = entriesActive(at, override, schedule);
+  const p = plan(schedule), minute = Math.floor(at / minuteMs);
+  let nextAt = overridden ? override.until : null;
+  if (!overridden) {
+    if (p.statusMinute !== minute) {
+      p.nextAt = null;
+      // Bounded search also covers DST days and schedules with no active minutes.
+      for (let candidate = (minute + 1) * minuteMs; candidate <= at + 49 * hourMs; candidate += minuteMs) {
+        if (scheduledState(candidate, schedule).active !== active) { p.nextAt = candidate; break; }
+      }
+      p.statusMinute = minute;
+    }
+    nextAt = p.nextAt;
+  }
+  return { active, nextAt, timeZone: schedule?.timeZone ?? entryTimeZone, overridden };
 }
 
-export function makeEntryOverride(active, at = Date.now()) {
-  const schedule = entryScheduleStatus(at);
-  if (active === schedule.active) return null;
-  const matchingBlock = entryScheduleStatus(schedule.nextAt);
-  return { active, until: matchingBlock.nextAt };
+export function makeEntryOverride(active, at = Date.now(), dailySchedule = null) {
+  const status = entryScheduleStatus(at, null, dailySchedule);
+  if (active === status.active) return null;
+  const matchingBlock = status.nextAt === null ? null : entryScheduleStatus(status.nextAt, null, dailySchedule);
+  return { active, until: matchingBlock?.nextAt ?? at + 24 * hourMs,
+    ...(dailySchedule?.revision ? { scheduleRevision: dailySchedule.revision } : {}) };
+}
+
+export async function readEntrySchedule(path) {
+  try { return validateDailySchedule(JSON.parse(await readFile(path, 'utf8'))); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 
 export async function readEntryOverride(path) {

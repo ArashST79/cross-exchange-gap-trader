@@ -1,5 +1,6 @@
 function detailTimeline(row){const section=document.createElement('section');section.append(positionTimeline(row.timeline));if(row.venue?.toLowerCase()==='bitunix'&&row.flatConfirmed&&row.fillPriceVerified&&row.positionId)section.append(positionTimelinePanel(row));return section;}
 import { positionTimelinePanel } from './position-timeline.js';
+import { validateDailySchedule, dailyMinuteStates } from './daily-entry-schedule.js';
 import { closeReasonLabel, filterPositions, positionClosed, positionOpened, positionStats, renderPositionStats } from './position-stats.js';
 function groupEntryAttempts(rows) {
  const groups=new Map();
@@ -769,9 +770,6 @@ let lbankStartConfirmed = false;
 let lbankStartPending = false;
 let lbankStartError = '';
 let lbankRestartConfirmed = false;
-const torontoSwitchTime = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'America/Toronto', weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
-});
 const hoursActive = document.querySelector('#hoursActive');
 const hoursIdle = document.querySelector('#hoursIdle');
 const hoursScheduled = document.querySelector('#hoursScheduled');
@@ -779,12 +777,14 @@ const hoursScheduled = document.querySelector('#hoursScheduled');
 function renderEntryHours(schedule, canSetHours = false) {
   const mode = document.querySelector('#entryHoursMode');
   const next = document.querySelector('#entryHoursNext');
-  const known = typeof schedule?.active === 'boolean' && Number.isFinite(schedule.nextAt);
+  const known = typeof schedule?.active === 'boolean';
   mode.classList.toggle('good', known && schedule.active);
   mode.textContent = !known ? 'Trading hours unavailable' :
     (schedule.overridden ? 'Manual' : 'Schedule') + (schedule.active ? ' active' : ' idle');
-  next.textContent = known ? (schedule.active ? 'Idle' : 'Active') + ' at ' +
-    torontoSwitchTime.format(schedule.nextAt) + ' · Toronto' : '';
+  next.textContent = !known ? '' : schedule.nextAt === null ? 'No scheduled change · ' + schedule.timeZone :
+    (schedule.active ? 'Idle' : 'Active') + ' at ' + new Intl.DateTimeFormat('en-CA', {
+      timeZone: schedule.timeZone, weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+    }).format(schedule.nextAt) + ' · ' + schedule.timeZone;
   hoursActive.disabled = !known || !canSetHours || lbankStartPending || schedule.active;
   hoursIdle.disabled = !known || !canSetHours || lbankStartPending || !schedule.active;
   hoursScheduled.hidden = !canSetHours || !schedule?.overridden;
@@ -816,6 +816,7 @@ async function refreshLbankRunner() {
         (state.majorSettings.majorLeverage ?? 20) + '× currently applied');
     }
     renderEntryHours(state.entrySchedule, state.canSetHours);
+    refreshDailyHours(state);
     startLbankButton.disabled = lbankStartPending || !state.canStart;
     stopLbankButton.disabled = lbankStartPending || !state.canStop;
     restartLbankButton.disabled = lbankStartPending || !state.canStop;
@@ -895,6 +896,137 @@ restartLbankButton.addEventListener('click', () => {
 cancelLbankStart.addEventListener('click', () => {
   resetLbankConfirmation();
   void refreshLbankRunner();
+});
+
+let savedDailyHours = null;
+let dailyHoursDirty = false;
+let dailyHoursSaving = false;
+let dailyHoursAllowed = false;
+const minuteLabel = minute => String(Math.floor(minute / 60)).padStart(2, '0') + ':' + String(minute % 60).padStart(2, '0');
+
+function readDailyHoursForm() {
+  return validateDailySchedule({ version: 1, timeZone: $('dailyHoursZone').value,
+    ranges: [...$('dailyHoursRanges').children].map(row => ({
+      start: row.querySelector('[data-start]').value,
+      end: row.querySelector('[data-end]').value,
+      mode: row.querySelector('select').value,
+    })),
+  });
+}
+
+function previewDailyHours() {
+  $('dailyHoursPreview').replaceChildren();
+  $('dailyHoursIntervals').textContent = '';
+  try {
+    const schedule = readDailyHoursForm(), minutes = dailyMinuteStates(schedule);
+    for (let hour = 0; hour < 24; hour++) {
+      const cell = document.createElement('span');
+      cell.textContent = String(hour).padStart(2, '0');
+      const colors = Array.from({ length: 60 }, (_, min) => {
+        const color = minutes[hour * 60 + min].active ? '#237d5c' : '#293632';
+        return `${color} ${min / 60 * 100}% ${(min + 1) / 60 * 100}%`;
+      });
+      cell.style.background = `linear-gradient(to right, ${colors.join(',')})`;
+      cell.title = minuteLabel(hour * 60) + ' · ' + minutes.slice(hour * 60, hour * 60 + 60).filter(x => x.active).length + ' minutes allowing new entries';
+      $('dailyHoursPreview').append(cell);
+    }
+    const intervals = [];
+    for (let minute = 0; minute < 1440;) {
+      if (!minutes[minute].active) { minute++; continue; }
+      const start = minute;
+      while (minute < 1440 && minutes[minute].active) minute++;
+      intervals.push(minuteLabel(start) + '–' + minuteLabel(minute));
+    }
+    $('dailyHoursIntervals').textContent = 'Green = new entries allowed. ' + schedule.timeZone + ': ' + (intervals.join(', ') || 'Inactive all day.');
+    $('saveDailyHours').disabled = !dailyHoursAllowed || dailyHoursSaving || lbankStartPending;
+    if (dailyHoursDirty) $('dailyHoursMessage').textContent = 'Unsaved changes — preview only.';
+  } catch (error) {
+    $('dailyHoursMessage').textContent = error.message;
+    $('saveDailyHours').disabled = true;
+  }
+}
+
+function appendDailyRange(range) {
+  const row = document.createElement('div');
+  row.className = 'daily-hours-row';
+  for (const [key, title] of [['start', 'From'], ['end', 'To']]) {
+    const label = document.createElement('label');
+    label.textContent = title + ' ';
+    const input = document.createElement('input');
+    input.type = 'time'; input.step = '60'; input.required = true;
+    input.dataset[key] = ''; input.value = range[key];
+    label.append(input); row.append(label);
+  }
+  const label = document.createElement('label'); label.textContent = 'Mode ';
+  const select = document.createElement('select');
+  for (const [value, title] of [['active', 'Active · 2h on / 1h off'], ['semi-active', 'Semi-active · 1h on / 2h off'], ['inactive', 'Inactive']]) select.append(new Option(title, value));
+  select.value = range.mode; label.append(select); row.append(label);
+  const remove = document.createElement('button'); remove.type = 'button'; remove.textContent = 'Remove';
+  remove.addEventListener('click', () => { row.remove(); dailyHoursDirty = true; previewDailyHours(); });
+  row.append(remove); $('dailyHoursRanges').append(row);
+}
+
+function fillDailyHours(schedule) {
+  if (![...$('dailyHoursZone').options].some(option => option.value === schedule.timeZone))
+    $('dailyHoursZone').append(new Option(schedule.timeZone, schedule.timeZone));
+  $('dailyHoursZone').value = schedule.timeZone;
+  $('dailyHoursRanges').replaceChildren();
+  schedule.ranges.forEach(appendDailyRange);
+  previewDailyHours();
+}
+
+function refreshDailyHours(state) {
+  if (isBitbase || !state.dailyEntrySchedule) return;
+  dailyHoursAllowed = Boolean(state.canSetHours);
+  const changed = JSON.stringify(savedDailyHours) !== JSON.stringify(state.dailyEntrySchedule);
+  savedDailyHours = state.dailyEntrySchedule;
+  $('dailyHoursSaved').textContent = '· ' + savedDailyHours.timeZone + (state.customEntrySchedule ? ' · custom schedule' : ' · existing schedule');
+  if (changed && !dailyHoursDirty && !dailyHoursSaving) fillDailyHours(savedDailyHours);
+  else if (!dailyHoursSaving) {
+    const message = $('dailyHoursMessage').textContent;
+    previewDailyHours();
+    $('dailyHoursMessage').textContent = message;
+  }
+}
+
+const localScheduleZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+if (![...$('dailyHoursZone').options].some(option => option.value === localScheduleZone)) $('dailyHoursZone').append(new Option(localScheduleZone, localScheduleZone));
+$('dailyHoursForm').addEventListener('input', () => { dailyHoursDirty = true; previewDailyHours(); });
+$('dailyHoursForm').addEventListener('change', () => { dailyHoursDirty = true; previewDailyHours(); });
+$('addDailyRange').addEventListener('click', () => {
+  const previous = $('dailyHoursRanges').lastElementChild?.querySelector('[data-end]').value || '00:00';
+  const [hour, min] = previous.split(':').map(Number);
+  appendDailyRange({ start: previous, end: minuteLabel((hour * 60 + min + 180) % 1440), mode: 'semi-active' });
+  dailyHoursDirty = true; previewDailyHours();
+});
+$('resetDailyHours').addEventListener('click', () => {
+  if (!savedDailyHours) return;
+  dailyHoursDirty = false; $('dailyHoursMessage').textContent = ''; fillDailyHours(savedDailyHours);
+});
+$('dailyHoursForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (dailyHoursSaving || !dailyHoursAllowed || lbankStartPending) return;
+  let schedule;
+  try { schedule = readDailyHoursForm(); } catch (error) { $('dailyHoursMessage').textContent = error.message; return; }
+  dailyHoursSaving = true;
+  for (const control of $('dailyHoursForm').querySelectorAll('input, select, button')) control.disabled = true;
+  $('dailyHoursMessage').textContent = 'Saving schedule…';
+  try {
+    const response = await fetch(runnerEndpoint, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-LBank-Action': 'set-entry-schedule' }, body: JSON.stringify(schedule) });
+    const result = await response.json();
+    if (!response.ok) throw Error(result.status || 'Schedule was not saved.');
+    savedDailyHours = result.dailyEntrySchedule;
+    dailyHoursDirty = false;
+    $('dailyHoursMessage').textContent = result.status;
+  } catch (error) { $('dailyHoursMessage').textContent = error.message; }
+  finally {
+    dailyHoursSaving = false;
+    for (const control of $('dailyHoursForm').querySelectorAll('input, select, button')) control.disabled = false;
+    // Preserve save errors until the user edits again.
+    const message = $('dailyHoursMessage').textContent;
+    await refreshLbankRunner();
+    $('dailyHoursMessage').textContent = message;
+  }
 });
 
 void refreshLbankRunner();
