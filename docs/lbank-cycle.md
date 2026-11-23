@@ -43,7 +43,7 @@ The runner targets cancellation of any unfilled remainder 1,000 ms after local d
 
 ## Runtime and startup
 
-Use Node 22.18+. No npm dependencies are required. Supply `CDP_HOST`, `CDP_PORT`, `LBANK_WEB_SIGNING_KEY_B64` and a signed-in LBank futures browser tab locally. Browser signing material is not an ordinary exchange developer API secret; this repository does not contain it. Keep the debugging endpoint bound to loopback and keep the browser profile private.
+Use Node 22.18+. No npm dependencies are required. Supply `CDP_HOST`, `CDP_PORT`, `LBANK_WEB_SIGNING_KEY_B64` and a signed-in LBank futures browser tab locally. The shared browser signing value is included in `.env.example`; it is separate from an exchange developer API secret and does not replace your signed-in browser session. Keep the debugging endpoint bound to loopback and keep the browser profile private.
 
 `node --env-file=.env scripts/run-lbank-cycle.mjs` requires `LBANK_ENABLE_LIVE=1`, creates the runtime directory and imports the cycle runner. Startup verifies no positions/open orders, refreshes balance, validates the supported universe, and warms instrument rules before receiving signals. It grants submission/cancellation/leverage actions for that run; the older authorization-file micro-test is a different entry point. Never use the example file as a claim that the strategy is safe or profitable.
 

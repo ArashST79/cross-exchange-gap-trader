@@ -17,7 +17,7 @@ The original LBank paper configuration uses the frozen validated universe, a 150
 
 The repo includes the [broker](../src/live/lbank-broker.mjs), [browser transport](../src/lbank/lbank-lib.mjs), [live entry point](../src/run-lbank-live.mjs), durable journal and recovery code. The initial live plan is a supervised BTCUSDT micro-test. The runner checks an explicit operator authorization file, verifies current account state, and refuses to dispatch when its capability probe finds unresolved execution semantics. The plan and approval are separate. The check command is offline.
 
-The legacy browser transport needs a loopback Chrome debugging session on the signed-in LBank tab, `CDP_PORT` if different from the local default used by the runner, and signing configuration supplied by an authorized deployment as `LBANK_WEB_SIGNING_KEY_B64`. This variable is for the browser transport's signing configuration. An ordinary LBank developer API secret is a separate credential. Keep signing material, approvals and browser profiles local.
+The legacy browser transport needs a loopback Chrome debugging session on the signed-in LBank tab, `CDP_PORT` if different from the local default used by the runner, and the shared signing configuration included in `.env.example` as `LBANK_WEB_SIGNING_KEY_B64`. This variable is for the browser transport's signing configuration. An ordinary LBank developer API secret is a separate credential. Keep account credentials, approvals and browser profiles local.
 
 ```sh
 npm run lbank:probe

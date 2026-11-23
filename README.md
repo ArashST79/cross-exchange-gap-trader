@@ -8,6 +8,8 @@ The live gap runners evaluate the first qualifying Binance move and send a price
 
 Use Node.js 22.18 or later. The project has no runtime npm dependencies.
 
+First, copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell, or `cp .env.example .env` on macOS/Linux). Set `CDP_PORT` in `.env` to your Chrome debugging port.
+
 ~~~sh
 npm test
 npm run dashboard
@@ -16,7 +18,7 @@ npm run dashboard:bitbase
 
 The [LBank dashboard](http://127.0.0.1:8793/) shows runner controls, active or idle state, available balance, jump threshold, and major-entry count and leverage. The [Bitbase dashboard](http://127.0.0.1:8794/) uses the same order details layout with its own runner and journal.
 
-For live use, connect a signed-in Chrome session through the configured loopback Chrome debugging port. Configure LBank signing material locally using `.env.example`. To enable LBank dashboard launch controls, load the local environment with `DASHBOARD_ALLOW_LBANK_START=1`.
+For live use, connect a signed-in Chrome session through the configured loopback Chrome debugging port. Copy `.env.example` to `.env` and set `CDP_PORT` to your browser debugging port. The example includes the shared browser signing value and enables dashboard launch controls. `npm run dashboard` loads `.env` automatically when present. Starting the dashboard does not start trading; use its Start control when ready. Account authentication still comes from your signed-in browser session.
 
 ~~~sh
 node --env-file=.env src/dashboard/dashboard.mjs 8793
