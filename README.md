@@ -4,9 +4,22 @@ Node.js strategy runners and local dashboards for Binance → LBank and Binance 
 
 The live gap runners evaluate the first qualifying Binance move and send a price-capped IOC order when the execution venue still offers sufficient edge. See the [current strategy and risk rules](docs/live-strategy.md) for entry sizing, exit policies, BTC/ETH/SOL scheduling and the order timeline.
 
-## Setup
+## Quick start on Windows
 
-Use Node.js 22.18 or later. The project has no runtime npm dependencies.
+Install Google Chrome first, then:
+
+1. Download this project from GitHub (**Code → Download ZIP**) and extract it, or pull the latest changes in your existing checkout.
+2. Open the project folder and double-click **`START-WINDOWS.bat`**.
+3. Log into LBank in the Chrome window opened by setup. Setup waits for your login.
+4. The dashboard opens with its **Start** button enabled. **Press Start yourself when you want the live bot to trade.**
+
+Setup automatically handles Node.js, `.env`, Chrome's listening port, and the dashboard connection. **Setup never starts trading automatically.** First-time setup requires an internet connection; no manual Node installation or npm install is needed.
+
+**Next time:** double-click **`START-WINDOWS.bat`** again. It reuses your saved browser login until LBank expires it. Keep that Chrome window open while using the bot.
+
+## Setup details and other platforms
+
+The project uses Node.js 22.18 or later and has no runtime npm dependencies.
 
 **Easy start on Windows:** install Google Chrome, extract the downloaded ZIP, then double-click **`START-WINDOWS.bat`**. The launcher uses an installed Node.js or downloads a project-local Node.js 24 from nodejs.org and verifies its published SHA-256 checksum. No administrator access or manual Node installation is needed. First-time setup requires an internet connection.
 
