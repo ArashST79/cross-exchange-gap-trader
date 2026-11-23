@@ -1,5 +1,5 @@
 // Durable append-only client-order journal.
-// Each line is fsynced before the caller proceeds to the next order action.
+// Order actions are fsynced. Diagnostic callers may opt out of per-line sync.
 import { open, readFile, truncate } from 'node:fs/promises';
 
 export const STATES = Object.freeze({
@@ -41,13 +41,13 @@ export class DurableJournal {
     return this;
   }
 
-  append(row) {
+  append(row, { sync = true } = {}) {
     if (!this.handle) return Promise.reject(new Error('journal_not_open'));
     const write = async () => {
       if (this.closed) throw new Error('journal_closed');
       const record = { seq: ++this.seq, at: Date.now(), ...row };
       await this.handle.write(JSON.stringify(record) + '\n');
-      await this.handle.sync();
+      if (sync) await this.handle.sync();
       return record;
     };
     // Serialize appends so sequence order matches disk order.

@@ -23,8 +23,11 @@ scheduled-entry-state.json
 
 # Local LBank cycle-run state and captured market/account data
 price-windows/
+market-capture/
 telemetry/
 random-trade-schedule.json
+major-entry-cycle.json
+entry-hours-override.json
 live-multi-result-*.json
 universe-validation.json
 lbank-live.pause*

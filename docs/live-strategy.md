@@ -1,0 +1,29 @@
+# Current Binance gap strategy
+
+Binance USD-M futures supplies the reference price. LBank and Bitbase independently evaluate their supported overlapping futures pairs and trade the execution venue in the direction of the Binance move. Each bot uses its signed-in Chrome session and keeps its own state and order journal.
+
+## Entry
+
+- The first qualifying Binance move triggers evaluation immediately. Both venues default to 100 basis points within 300 ms. LBank exposes the jump threshold in its dashboard.
+- A buy compares the execution venue's ask with Binance's bid. A sell compares the execution venue's bid with Binance's ask. The executable gap must be at least 30 bps. The limit starts 40% of the way from the execution quote to the Binance quote and is constrained by the retained gap and venue tick size. For LBank at 1.00 and Binance at 1.10, the unconstrained buy limit is 1.04.
+- Regular gap entries use IOC limit orders. The bot reconciles the exact order, including partial fills. LBank can send a fallback cancel if an IOC unexpectedly rests. Bitbase uses private order updates and exact-order REST reconciliation.
+- Both venues size against available margin, with a randomized 60–90% target subject to the strategy cap and venue contract rules. LBank normally sizes regular entries at 20× subject to venue limits. Bitbase reads the contract's configured leverage.
+
+## Position management
+
+| Policy | LBank | Bitbase |
+| --- | --- | --- |
+| Fast exit | Reverse gap of 15 bps after 10 seconds, or a 60-second hold limit | Same policy for live entries |
+| Standard exit | Randomly selected for regular entries. After 10 seconds, requires a 60 bps reverse gap for the first ten minutes and 15 bps thereafter. The hold limit varies from 5 to 20 minutes. | Fast exit only |
+| Stop | Reduce-only market exit. The loss threshold uses the mean high-to-low range of ten completed Binance one-minute candles, rounded up to a 10 bps step and clamped to 100–400 bps. The fallback is 100 bps. | 100 bps stop under the fast policy. The runner uses the venue's market close and verifies the position. |
+| Idle periods | Toronto-time schedule with a dashboard override until the next scheduled state change. Existing orders and positions continue to be managed. | Dashboard-managed live control |
+
+LBank applies randomized cooldowns after attempts and verified closes. Its position reconciliation can identify a verified manual close and record it in the dashboard.
+
+## BTC, ETH and SOL entries
+
+Accepted regular gap orders advance the major-entry counter. Reaching the target queues a major entry after a random delay of two to four minutes, subject to the runner's entry guards. LBank defaults to 10 regular orders. Its dashboard lets you change that target and the major-entry leverage, which defaults to 20×. Bitbase uses a target of 20. The scheduled Bitbase entry uses a price-capped resting limit with explicit cancellation and reconciliation.
+
+## Order timeline
+
+The dashboard shows order outcomes and skip reasons when recorded, plus dispatch, acknowledgement, fill price and fill time when available from the venue. The captured-gap estimate uses the average verified fill price and the Binance price observed at order acknowledgement. Acknowledgement timing and exchange-reported fill timing are recorded separately. The journal and captured price windows provide the underlying evidence.

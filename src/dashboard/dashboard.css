@@ -11,8 +11,27 @@
   background: var(--page);
   color: var(--ink);
 }
+:root:has(body[data-trading-venue="Bitbase"]) {
+  --page: #0b1020;
+  --panel: #131d35;
+  --ink: #edf2ff;
+  --muted: #a7b5d4;
+  --teal: #a1b9ff;
+  --line: #2a3a61;
+  --chart-grid: #31456a;
+}
 * { box-sizing: border-box; }
 body { margin: 0; background: radial-gradient(ellipse at 14% 0, #16302a 0, transparent 43%) var(--page); }
+body[data-trading-venue="Bitbase"] { background: radial-gradient(ellipse at 14% 0, #223661 0, transparent 43%) var(--page); }
+body[data-trading-venue="Bitbase"] .mark { color: #162451; }
+body[data-trading-venue="Bitbase"] .badge.good { background: #243963; }
+body[data-trading-venue="Bitbase"] :is(button, select) { background-color: #1a2848; }
+body[data-trading-venue="Bitbase"] :is(.tabs button[aria-pressed="true"], .position-timeline-controls button[aria-pressed="true"]) { background: #2b4274; }
+body[data-trading-venue="Bitbase"] :is(.track, .detail) { background: #1b2b4d; }
+body[data-trading-venue="Bitbase"] .track span { background: #819eea; }
+body[data-trading-venue="Bitbase"] :is(th, td) { border-bottom-color: var(--line); }
+body[data-trading-venue="Bitbase"] th { background: #192747; }
+body[data-trading-venue="Bitbase"] tbody tr:hover { background: #203256; }
 .shell { max-width: 1460px; margin: auto; padding: 34px clamp(16px, 4vw, 58px) 28px; }
 .top, .identity, .toolbar, .filters, .context, .status, .panel-head, .legend, footer { display: flex; align-items: center; }
 .top, .toolbar, .panel-head, footer { justify-content: space-between; }
@@ -27,6 +46,8 @@ h2 { font-size: 16px; letter-spacing: -.015em; }
 .status { gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
 .badge { display: inline-flex; gap: 8px; align-items: center; padding: 7px 10px; border-radius: 20px; color: var(--amber); background: #34291b; font-size: 12px; white-space: nowrap; }
 .badge.good { background: #173a2f; color: var(--teal); }
+.entry-hours { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#lbankGap { width: 6rem; font: inherit; }
 .badge i, .legend i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
 .muted, .toolbar, .panel-head p, .note, footer, .legend { color: var(--muted); font-size: 12px; }
 .toolbar { gap: 14px; flex-wrap: wrap; margin-bottom: 15px; }

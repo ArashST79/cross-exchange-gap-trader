@@ -283,7 +283,7 @@ test('Bitunix stops at 150 bps after fees on both sides', () => {
   const common = { entryPrice: 100, quantity: 1, entryFees: 0.06, feeRate: 0.0006,
     elapsedMs: 1000, maxHoldMs: 300000, stopBps: BITUNIX_STOP_BPS };
   for (const [side, before, after] of [['buy', 98.65, 98.60], ['sell', 101.35, 101.40]]) {
-    assert.equal(decideExit({ ...common, side, exitPrice: before }).reason, 'watch_50bps');
+    assert.equal(decideExit({ ...common, side, exitPrice: before }).reason, 'watch_75bps');
     assert.equal(decideExit({ ...common, side, exitPrice: after }).reason, 'stop_loss_150bps');
   }
 });

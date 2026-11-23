@@ -26,7 +26,10 @@ export function timelineEvent(attempt, row) {
         add(trade.exchangeMs, 'Binance trade at ' + trade.lastTrade + '.');
       }
       const gap = Number.isFinite(quote?.directionalGapBps) ? ' Gap ' + quote.directionalGapBps.toFixed(2) + ' bps.' : '';
-      const rule = signal?.triggerMode==='lbank_cycle' ? ' Trigger ≥80 bps from previous LBank update to decision; measured '+signal.windowMs.toFixed(1)+' ms, move '+Math.abs(signal.moveBps).toFixed(2)+' bps.' : signal?.windowMs != null
+      const rule = signal?.triggerMode === 'confirmed_binance_jump'
+        ? ' Binance move ' + Math.abs(signal.moveBps).toFixed(2) + ' bps held for ' +
+          signal.confirmationCount + ' trades across ' + signal.confirmationSpanMs + ' ms.'
+        : signal?.triggerMode==='lbank_cycle' ? ' Trigger ≥80 bps from previous LBank update to decision; measured '+signal.windowMs.toFixed(1)+' ms, move '+Math.abs(signal.moveBps).toFixed(2)+' bps.' : signal?.windowMs != null
         ? ' Trigger ' + signal.thresholdBps + ' bps / ' + signal.windowMs + ' ms. Actual move ' +
           Math.abs(signal.moveBps).toFixed(2) + ' bps.' : '';
       add(stamp(signal?.at) ?? at, 'Bot detected the ' + (signal?.side ?? 'entry') + ' signal.' +
@@ -103,7 +106,10 @@ export function timelineEvent(attempt, row) {
       break;
     case 'flat_verified':
     case 'flat_verified_recovery':
-      if (row.event === 'flat_verified' || row.hadExposure === true) add(at, 'Position closed and account confirmed flat.');
+      if (row.event === 'flat_verified' || row.hadExposure === true) {
+        add(at, row.exitReason === 'manual_close' ? 'Position manually closed and account confirmed flat.'
+          : 'Position closed and account confirmed flat.');
+      }
       break;
     case 'close_verified':
       add(at, 'Position closed and account confirmed flat' +

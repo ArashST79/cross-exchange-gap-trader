@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bitbase Gap Trader</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <div><h1>Bitbase Gap Trader</h1><p class="muted">USDT-M futures</p></div>
+      <div class="status"><span id="connection" class="badge" role="status">Connecting</span></div>
+    </header>
+    <div class="toolbar">
+      <span id="liveStatus" class="badge">Paper signals</span>
+      <span id="symbol" class="muted"></span>
+      <button id="startLive" type="button" disabled>Start live Bitbase</button>
+      <button id="stopLive" type="button" disabled>Stop</button>
+      <span id="liveResult" role="status"></span>
+    </div>
+    <section class="metrics" aria-label="Bitbase account">
+      <article class="metric"><span>Available margin</span><strong id="balance">—</strong><small>USDT</small></article>
+      <article class="metric"><span>Entry margin budget</span><strong id="sizing">60–90%</strong><small id="budget">Of available margin</small></article>
+      <article class="metric"><span>Positions</span><strong id="positions">—</strong></article>
+      <article class="metric"><span>Open orders</span><strong id="orders">—</strong></article>
+    </section>
+    <section class="metrics" aria-label="Paper signal activity">
+      <article class="metric"><span>Shared trading pairs</span><strong id="pairs">—</strong><small id="feed"></small></article>
+      <article class="metric"><span>Binance trades</span><strong id="trades">—</strong></article>
+      <article class="metric"><span>Entry candidates</span><strong id="candidates">—</strong><small id="confirmed"></small></article>
+      <article class="metric"><span>Last candidate</span><strong id="candidate">—</strong></article>
+      <article class="metric"><span>Last live acknowledgement</span><strong id="ack">—</strong><small id="wire"></small></article>
+    </section>
+    <section class="panel" aria-labelledby="journalHeading">
+      <div class="panel-head">
+        <div><h2 id="journalHeading">Activity journal</h2><p id="journalHint" class="muted" role="status">Loading trades</p></div>
+        <div class="tabs" role="group" aria-label="Journal view">
+          <button type="button" id="ordersTab" aria-pressed="true">Orders &amp; fills</button>
+          <button type="button" id="signalsTab" aria-pressed="false">Signals</button>
+        </div>
+      </div>
+      <div class="toolbar" style="padding: 0 16px">
+        <label>Pair <input id="journalPair" type="search" placeholder="e.g. KOMAUSDT"></label>
+        <label id="journalStatusLabel">Orders <select id="journalStatus">
+          <option value="all">All attempts</option><option value="fills">With fills</option>
+          <option value="closed">Closed positions</option><option value="unfilled">Unfilled</option>
+        </select></label>
+      </div>
+      <div class="scroll">
+        <table><thead id="journalColumns"></thead><tbody id="journalRows"></tbody></table>
+      </div>
+      <div class="detail" id="journalDetails" hidden></div>
+    </section>
+  </main>
+  <script type="module" src="/journal.js"></script>
+  <script type="module">
+    const set = (id, value) => { document.getElementById(id).textContent = value; };
+    const startButton = document.getElementById('startLive');
+    const stopButton = document.getElementById('stopLive');
+    let actionPending = false;
+    async function liveAction(action) {
+      if (actionPending) return;
+      actionPending = true;
+      startButton.disabled = stopButton.disabled = true;
+      set('liveResult', '');
+      try {
+        const response = await fetch('/api/live', { method: 'POST', headers: { 'X-Bitbase-Action': action } });
+        const result = await response.json();
+        set('liveResult', response.ok ? (action === 'start' ? 'Live start accepted' : 'Stop requested') : result.error);
+      } catch { set('liveResult', 'Live control request failed'); }
+      finally { actionPending = false; }
+    }
+    startButton.addEventListener('click', () => {
+      if (window.confirm('Start live Bitbase trading with the LBank margin sizing rule?'))
+        void liveAction('start');
+    });
+    stopButton.addEventListener('click', () => void liveAction('stop'));
+    async function refresh() {
+      try {
+        const response = await fetch('/api/status', { signal: AbortSignal.timeout(6500) });
+        const { account, marginPolicy, marginPlan, paper, live, status } = await response.json();
+        set('connection', status);
+        const balance = account?.availableMargin;
+        set('balance', Number.isFinite(balance) ? balance.toFixed(4) : '—');
+        set('symbol', account?.symbol?.replace('_', '').toUpperCase() ?? '');
+        set('positions', account?.positions ?? '—');
+        set('orders', account?.openOrders ?? '—');
+        const ack = live?.lastAck, wire = ack?.wire;
+        set('ack', ack ? ack.symbol.replace('_', '').toUpperCase() + ' · ' + ack.latencyMs + ' ms' : '—');
+        const stages = [['Handoff', wire?.transportToRequestObservedMs], ['Chrome queue', wire?.requestToHttpSendMs],
+          ['HTTP send to headers', wire?.httpSendEndToFirstHeaderMs], ['Headers to acknowledgement', wire?.headersObservedToAckMs]];
+        set('wire', stages.filter(([, value]) => Number.isFinite(value))
+          .map(([name, value]) => name + ' ' + value.toFixed(1) + ' ms').join(' · '));
+        set('liveStatus', live?.status === 'live' ? (live.busy ? 'Live · managing order' : 'Live · waiting for signal') :
+          live?.status === 'halted' ? 'Halted · ' + live.lastReason : live?.status === 'starting' ?
+          'Starting live' : 'Paper signals');
+        startButton.disabled = actionPending || live?.status !== 'off' || !Number.isFinite(account?.availableMargin);
+        stopButton.disabled = actionPending || !['live', 'starting'].includes(live?.status);
+        set('trades', paper?.trades ?? '—');
+        set('pairs', paper?.pairs ?? '—');
+        set('candidates', paper?.candidates ?? '—');
+        set('confirmed', (paper?.confirmed ?? 0) + ' qualifying Binance jumps');
+        const last = paper?.lastCandidate;
+        set('candidate', last ? last.symbol.replace('_', '').toUpperCase() + ' · ' + last.side.toUpperCase() +
+          ' @ ' + last.price : '—');
+        set('feed', paper?.feedError || ('Fresh books · Bitbase ' + (paper?.bitbaseBookPairs ?? 0) +
+          ' · Binance ' + (paper?.binanceBookPairs ?? 0)));
+        set('sizing', Number.isFinite(balance) && marginPlan && marginPlan.maxUsdt !== balance * marginPolicy.maxFraction ?
+          'Capped at ' + marginPolicy.capUsdt + ' USDT' : '60–90%');
+        set('budget', marginPlan ? marginPlan.minUsdt.toFixed(2) + '–' + marginPlan.maxUsdt.toFixed(2) + ' USDT' :
+          'Of available margin');
+      } catch {
+        set('connection', 'Account data unavailable');
+        for (const id of ['balance', 'positions', 'orders']) set(id, '—');
+        set('budget', 'Of available margin');
+      } finally {
+        setTimeout(refresh, 5000);
+      }
+    }
+    refresh();
+  </script>
+</body>
+</html>

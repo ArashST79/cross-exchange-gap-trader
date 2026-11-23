@@ -59,7 +59,207 @@ await assert.rejects(Strategy.prototype.order.call(make(quote('sell',.0755)),sig
 });
 
 test('Scheduled LBank entry writes its independent stop plan after a fill',async()=>{
- const journal=[];const context={busy:false,halted:false,entriesBlocked:false,exposureState:'ready',risk:{leverage:20},lastBySymbol:new Map(),now:()=>({wallMs:1000,monoMs:1000}),journal:async row=>journal.push(row),accountAfterFailure:async()=>({flat:true,openOrderCount:0}),broker:{rules:async()=>({priceTick:.01,volumeTick:.1,minVolume:.1,contractMultiplier:1})},market:{snapshot:()=>({lbankUsable:true,lbank:{executablePrice:100}})},order:async()=>({fills:[{id:'scheduled-fill',price:100,quantity:1,fee:.06}],observed:{wallMs:1000}}),exitWithPolicy:async()=>({closed:true,reason:'maximum_hold',attempts:1}),markExposureReady:()=>{},manageExposure:async()=>{throw Error('unexpected recovery')}};
+ const journal=[];const context={busy:false,halted:false,entriesBlocked:false,exposureState:'ready',risk:{leverage:20},entryCooldownReason:()=>null,recordPositionClose:()=>{},now:()=>({wallMs:1000,monoMs:1000}),journal:async row=>journal.push(row),accountAfterFailure:async()=>({flat:true,openOrderCount:0}),broker:{rules:async()=>({priceTick:.01,volumeTick:.1,minVolume:.1,contractMultiplier:1})},market:{snapshot:()=>({lbankUsable:true,lbank:{executablePrice:100}})},order:async()=>({fills:[{id:'scheduled-fill',price:100,quantity:1,fee:.06}],observed:{wallMs:1000}}),exitWithPolicy:async()=>({closed:true,reason:'maximum_hold',attempts:1}),markExposureReady:()=>{},manageExposure:async()=>{throw Error('unexpected recovery')}};
  const result=await Strategy.prototype.randomEntry.call(context,{symbol:'TEST',orderKind:'market',holdMsMin:600000,holdMsMax:600000});
  assert(result.closed);assert.equal(journal.find(r=>r.event==='exit_plan').stopBps,100);
+});
+test('first-cycle-only entry refuses a signal when a newer book cycle is already active', async () => {
+  const cycleClock = new LbankCycleClock();
+  cycleClock.observe('TEST', 1500, 500);
+  await assert.rejects(awaitEntryCycle({
+    cycleClock,
+    signal: { symbol: 'TEST', triggerMode: 'lbank_cycle', cycleAnchorExchangeMs: 1000 },
+    now: () => ({ wallMs: 800 }),
+    requireSignalCycle: true,
+  }), /cycle_advanced_before_send/);
+});
+
+test('open-order query cannot delay canceling a first-cycle entry', async () => {
+  let time = 1400;
+  let releaseDeadline;
+  const deadline = new Promise(resolve => { releaseDeadline = resolve; });
+  const broker = {
+    now: () => ({ monoMs: time }),
+    sleep: ms => {
+      assert.equal(ms, 600);
+      return deadline;
+    },
+    openOrders: () => new Promise(() => {}),
+    async cancelAndReconcile(orderId, options) {
+      assert.equal(orderId, 'order');
+      assert.equal(options.reason, 'entry_timeout');
+      assert.equal(time, 2000);
+      return { state: 'canceled', fills: [], noExposure: true };
+    },
+  };
+  const result = LbankFuturesBroker.prototype.reconcile.call(broker, {
+    clientOrderId: 'client', orderId: 'order', phase: 'open', cancelAtMonoMs: 2000,
+  });
+  time = 2000;
+  releaseDeadline();
+  assert.equal((await result).noExposure, true);
+});
+test('recovery preserves the scheduled hold and disables reverse-gap exits', async () => {
+  const journal = [];
+  let accountReads = 0;
+  const context = {
+    exposureState: 'ready', risk: { leverage: 20 }, exitGapMode: 'standard', entryCooldownReason: () => null, recordPositionClose: () => {},
+    now: () => ({ wallMs: 1000, monoMs: 1000 }),
+    journal: async row => journal.push(row),
+    accountAfterFailure: async () => ++accountReads === 2
+      ? { flat: false, openOrderCount: 0, positionSide: context.entrySide,
+          positionQuantity: 1, positionOpenPrice: 100 }
+      : { flat: true, openOrderCount: 0 },
+    broker: { rules: async () => ({ priceTick: 0.01, volumeTick: 0.1, contractMultiplier: 1 }) },
+    market: { snapshot: () => ({ lbankUsable: true, lbank: { executablePrice: 100 } }) },
+    async order(signal) {
+      this.entrySide = signal.side;
+      throw Error('order_outcome_unknown');
+    },
+    manageExposure: Strategy.prototype.manageExposureInner,
+    drawPositionPolicy: () => { throw Error('scheduled hold was lost'); },
+    runExitPolicy: async () => ({ reason: 'maximum_hold' }),
+    markExposureReady() {},
+  };
+  await Strategy.prototype.randomEntry.call(context, {
+    symbol: 'TEST', holdMsMin: 600_000, holdMsMax: 600_000,
+  });
+  const plan = journal.find(row => row.event === 'exit_plan');
+  assert.equal(plan.maxHoldMs, 600_000);
+  assert.equal(plan.deadlineAt, 601_000);
+  assert.equal(plan.gapMode, 'none');
+  assert.equal(plan.stopBps, 100);
+  assert.equal(plan.random, true);
+});
+test('entry preflight with a cold account cache skips without a venue query', async () => {
+  const context = {
+    exposureState: 'ready',
+    now: () => ({ wallMs: 1000, monoMs: 1000 }),
+    risk: { cachedOnlyPreflight: true },
+    hasFreshExposure: () => false, entryCooldownReason: () => null,
+    accountAfterFailure() { assert.fail('entry preflight made an account request'); },
+    broker: { rules() { assert.fail('entry preflight made a rules request'); } },
+  };
+  const result = await Strategy.prototype.randomEntry.call(context, { symbol: 'SOLUSDT' });
+  assert.equal(result.skipped, 'account_verification_pending');
+  assert.equal(context.busy, false);
+});
+
+test('a queued major entry obeys the shared randomized cooldown after a close', async () => {
+  let now = 1000;
+  const strategy = new Strategy({ market: {}, journal: async () => {},
+    now: () => ({ wallMs: now, monoMs: now }),
+    globalCooldownMs: 60_000, pairCooldownMs: 60_000, minAttemptGapMs: 20_000,
+    cooldownJitter: 0.3,
+  });
+  strategy.recordPositionClose('BTCUSDT');
+  const globalDelay = strategy.globalCooldownUntil - now;
+  const pairDelay = strategy.pairCooldownUntil.get('BTCUSDT') - now;
+  assert.ok(globalDelay >= 42_000 && globalDelay <= 78_000);
+  assert.ok(pairDelay >= 42_000 && pairDelay <= 78_000);
+  for (let i = 0; i < 50; i++) {
+    const delay = strategy.drawCooldown(20_000);
+    assert.ok(delay >= 14_000 && delay <= 26_000);
+  }
+  assert.deepEqual(await strategy.randomEntry({ symbol: 'SOLUSDT' }), { skipped: 'global_cooldown' });
+  now = strategy.globalCooldownUntil;
+  assert.equal(strategy.entryCooldownReason('SOLUSDT', strategy.now()), null);
+  assert.equal(strategy.entryCooldownReason('BTCUSDT', strategy.now()),
+    pairDelay > globalDelay ? 'pair_cooldown' : null);
+});
+test('a gap candidate below the venue minimum is skipped without halting', async () => {
+  const events = [];
+  const at = { wallMs: 1000, monoMs: 1000 };
+  const quote = { lbankUsable: true, lbank: { bid: 9.99, ask: 10, executablePrice: 10 },
+    binanceBook: { usable: true, bid: 10.1, ask: 10.11 } };
+  const strategy = new Strategy({
+    market: { snapshot: () => quote }, now: () => at, journal: async row => events.push(row),
+    broker: {
+      cachedRules: () => ({ priceTick: 0.01, volumeTick: 1, minVolume: 10, contractMultiplier: 1 }),
+      submitIoc: () => assert.fail('undersized order was submitted'),
+    },
+    risk: { maxNotionalUsdt: 20, holdMs: 3000, leveragePolicy: 'accept_current', slippageBps: 10,
+      entryPricing: 'binance_jump', cachedOnlyPreflight: true },
+  });
+  strategy.markExposureReady('test_flat');
+  await strategy.onSignal({ id: 'too-small', symbol: 'TEST', side: 'buy', moveBps: 100, at });
+  assert.ok(events.some(row => row.event === 'skipped_before_submit' && row.reason === 'size_or_price_outside_rules'));
+  assert.equal(strategy.halted, false);
+  assert.equal(strategy.exposureState, 'ready');
+});
+test('a manual close ends position management without sending a close order', async () => {
+  let ms = 1000;
+  let checks = 0;
+  const events = [];
+  const account = { flat: true, openOrderCount: 0 };
+  const context = {
+    risk: { manualClosePollMs: 3000 },
+    now: () => ({ wallMs: ms, monoMs: ms }),
+    market: { snapshot: () => null },
+    broker: { async account() { checks++; return account; } },
+    journal: async event => events.push(event),
+    checkForExternalClose: Strategy.prototype.checkForExternalClose,
+    runExitPolicy: Strategy.prototype.runExitPolicy,
+    closeOnce: () => assert.fail('a broker close was attempted after manual closure'),
+    async sleep(delay) { ms += delay; await new Promise(resolve => setImmediate(resolve)); },
+  };
+  const state = { signal: { id: 'manual', symbol: 'ETHUSDT' }, side: 'buy',
+    exitPlan: { clockStart: 1000, maxHoldMs: 300_000 } };
+  const result = await Strategy.prototype.exitWithPolicy.call(context, state, {});
+  assert.equal(checks, 2);
+  assert.equal(result.reason, 'manual_close');
+  assert.equal(result.closed, true);
+  assert.equal(events[0].reason, 'manual_close');
+});
+test('the second exit mode uses a ten-second reverse-gap gate and a one-minute deadline', () => {
+  const strategy = new Strategy({ market: {}, journal: async () => {}, risk: {
+    exitGapMode: 'late', lateExitMinHoldMs: 10_000, lateExitMaxHoldMs: 60_000,
+  } });
+  assert.deepEqual(strategy.drawPositionPolicy(), { gapMode: 'late', gapGateMs: 10_000, maxHoldMs: 60_000 });
+});
+test('a stop-loss sends a market close for the verified remaining quantity', async () => {
+  let checks = 0;
+  let request;
+  const context = {
+    risk: { marketStopExit: true, slippageBps: 10 },
+    now: () => ({ wallMs: 1000, monoMs: 1000 }),
+    market: { snapshot: () => null },
+    journal: async () => {},
+    sleep: async () => {},
+    accountAfterFailure: async () => ++checks === 1
+      ? { flat: false, positionSide: 'buy', positionQuantity: 4, openOrderCount: 0 }
+      : { flat: true, openOrderCount: 0 },
+    async order(signal, phase, order) { request = { phase, ...order }; },
+  };
+  const result = await Strategy.prototype.closeOnce.call(context, {
+    signal: { id: 'stop', symbol: 'TEST' }, side: 'buy', exitSide: 'sell',
+    exitPlan: { quantity: 5, entryPrice: 100 },
+  }, { contractMultiplier: 1 }, 'stop_loss_100bps');
+  assert.equal(result.closed, true);
+  assert.equal(request.orderKind, 'market');
+  assert.equal(request.reduceOnly, true);
+  assert.equal(request.stopLoss, true);
+  assert.equal(request.quantity, 4);
+});
+
+test('LBank market stop encodes a close and sends no limit price', async () => {
+  const requests = [];
+  const broker = new LbankFuturesBroker({
+    volumeMultiple: 1, journal: async () => {},
+    authorization: { approved: true, grants: { submitOrders: true, cancelOrders: true },
+      scope: { symbols: ['TEST'], maxTotalNotionalUsdt: 1000 } },
+    transport: { async request(req) {
+      requests.push(req);
+      return { code: 200, data: { OrderSysID: 'stop-1' } };
+    } },
+  });
+  const request = { clientOrderId: 'stop', symbol: 'TEST', side: 'sell',
+    price: 100, quantity: 4, reduceOnly: true, phase: 'close', orderKind: 'market' };
+  await assert.rejects(broker.submitIoc(request), /scheduled_order_kind_invalid/);
+  await broker.submitIoc({ ...request, stopLoss: true });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].body.OffsetFlag, '1');
+  assert.equal(requests[0].body.OrderPriceType, '4');
+  assert.equal(requests[0].body.OrderType, '1');
+  assert.equal('Price' in requests[0].body, false);
 });

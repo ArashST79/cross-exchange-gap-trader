@@ -52,7 +52,7 @@ export function pagePrelude() {
     const txt = await r.text();
     const bodyAt = performance.now();
     // Never truncate the response used for decisions. Truncate only a logging copy.
-    return JSON.stringify({ ms: Math.round(bodyAt - t0), status: r.status, body: txt, timing: { auth_sign_ms: t0-pageStart, fetch_to_headers_ms: headersAt-t0, response_body_ms: bodyAt-headersAt, page_total_ms: bodyAt-pageStart } });
+    return JSON.stringify({ ms: Math.round(bodyAt - t0), status: r.status, body: txt, timing: { auth_sign_ms: t0-pageStart, fetch_started_wall_ms: performance.timeOrigin+t0, fetch_to_headers_ms: headersAt-t0, response_body_ms: bodyAt-headersAt, page_total_ms: bodyAt-pageStart } });
   }
   `;
 }
@@ -65,6 +65,7 @@ const session = createSession({onConnect: async c => {
 export const warmPage = () => session.warm();
 export const closePage = () => session.close();
 export const takeNetworkTimings = () => networkTiming.drain();
+export const takeNetworkTiming = (path, method, since) => networkTiming.take(path, method, since);
 export async function withPage(fn) { return session.run(fn); }
 
 export async function pageRun(code) {

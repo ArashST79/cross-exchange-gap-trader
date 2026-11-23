@@ -161,6 +161,18 @@ function liveSetup({ exchange, auth = authorizationFixture(), clock = fakeClock(
 const signal = { id: 'signal-live-1', symbol: 'BTCUSDT', side: 'buy',
   at: { wallMs: fakeClock().epoch, monoMs: 0 }, signalPrice: 96480, moveBps: 45 };
 
+test('an ordinary LBank gap entry can use the native IOC limit encoding', async () => {
+  const exchange = new FixtureExchange();
+  exchange.submitPlan = () => ({ code: 200, orderId: '9002' });
+  const { broker } = brokerSetup({ exchange });
+  const ack = await broker.submitIoc({ clientOrderId: 'gap-ioc', symbol: 'BTCUSDT',
+    side: 'buy', price: 96000, quantity: 0.1, reduceOnly: false, phase: 'open', orderKind: 'ioc' });
+  assert.equal(ack.timeInForce, 'IOC');
+  assert.equal(exchange.sends()[0].body.OrderType, '1');
+  assert.equal(exchange.sends()[0].body.OrderPriceType, '0');
+  assert.equal(exchange.sends()[0].body.Price, 96000);
+});
+
 test('submit preserves the supplied LBank body and reconciles an aggregate fill', async () => {
   const exchange = new FixtureExchange();
   exchange.submitPlan = body => ({ code: 200, orderId: '9001',

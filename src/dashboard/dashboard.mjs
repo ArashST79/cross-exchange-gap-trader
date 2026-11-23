@@ -1,17 +1,94 @@
 import { createServer } from 'node:http';
-import { open, readdir, readFile, stat } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdir, open, readdir, readFile, stat } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { journalModel } from './journal-model.mjs';
 import { createPositionTimelines, positionTimelinePath } from '../bitunix/position-timeline.mjs';
+import { majorEntryCycleFile, readMajorEntryCycle, validMajorSettings } from '../live/major-entry-cycle.mjs';
+import { entryOverrideFile, entryScheduleStatus, makeEntryOverride, readEntryOverride } from '../live/entry-hours.mjs';
+import { saveSchedule } from '../live/random-schedule.mjs';
+import { jumpThresholdFile, readJumpThreshold, validJumpThreshold } from '../live/confirmed-jump-signals.mjs';
 
 const assetRoot = new URL('./', import.meta.url);
 const roots = process.env.DASHBOARD_JOURNAL_DIR
   ? [pathToFileURL(resolve(process.env.DASHBOARD_JOURNAL_DIR) + sep)]
-  : [new URL('../bitunix/', import.meta.url), pathToFileURL(resolve('journals') + sep)];
-const port = Number(process.argv[2] ?? 18793);
+  : [new URL('../bitunix/', import.meta.url), pathToFileURL(resolve('journals') + sep),
+      pathToFileURL(resolve(process.env.LBANK_RUNTIME_DIR ?? 'journals/lbank-cycle') + sep)];
+const port = Number(process.argv[2] ?? 8793);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('invalid dashboard port');
+const localHost = '127.0.0.1:' + port;
+const localOrigin = 'http://' + localHost;
+const runtimeDirectory = resolve(process.env.LBANK_RUNTIME_DIR ?? 'journals/lbank-cycle');
+const overridePath = join(runtimeDirectory, entryOverrideFile);
+let entryOverride = await readEntryOverride(overridePath);
+let savingEntryOverride = false;
+const runnerConfigured = process.env.DASHBOARD_ALLOW_LBANK_START === '1' &&
+  Boolean(process.env.LBANK_WEB_SIGNING_KEY_B64);
+let runner = null;
+let runnerStatus = runnerConfigured ? 'Ready to start' : 'Live launch is disabled';
+let drainAction = null;
+let runnerReady = false;
+
+function sendRunnerControl(child, action, threshold, leverage) {
+  return new Promise(resolve => {
+    const id = randomUUID();
+    function finish(error) {
+      clearTimeout(timeout);
+      child.off('message', onMessage);
+      child.off('exit', onExit);
+      resolve(error);
+    }
+    function onMessage(message) {
+      if (message?.type === 'lbank-controls-result' && message.id === id) finish(message.status);
+    }
+    const onExit = () => finish('Runner exited while applying the change');
+    const timeout = setTimeout(() => finish('Runner did not confirm the change. Check the current value.'), 3000);
+    child.on('message', onMessage);
+    child.once('exit', onExit);
+    child.send({ type: 'lbank-controls', id, action, threshold, leverage }, error => {
+      if (error) finish('Could not reach the runner');
+    });
+  });
+}
+
+function startLbankRunner() {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../../scripts/run-lbank-cycle.mjs', assetRoot))], {
+    cwd: fileURLToPath(new URL('../../', assetRoot)),
+    env: { ...process.env, LBANK_ENABLE_LIVE: '1' },
+    stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+    windowsHide: true,
+  });
+  runner = child;
+  runnerReady = false;
+  runnerStatus = 'Live runner starting';
+  child.on('message', message => {
+    if (message === 'running') {
+      runnerReady = true;
+      if (!drainAction) runnerStatus = 'Live runner active';
+    }
+  });
+  child.once('error', () => {
+    if (child.pid) return;
+    runner = null;
+    drainAction = null;
+    runnerStatus = 'Could not launch the live runner';
+  });
+  child.once('exit', code => {
+    const action = drainAction;
+    runner = null;
+    drainAction = null;
+    if (action === 'restart-live' && code === 0) {
+      startLbankRunner();
+      return;
+    }
+    runnerStatus = code === 0 ? 'Live runner stopped' :
+      'Live runner exited (code ' + (code ?? 'unknown') + ')';
+  });
+}
 const MAX_BYTES = 2 * 1024 * 1024;
+const MAX_INITIAL_BYTES = 16 * 1024 * 1024;
 const MAX_ROWS = 3000;
 const SCHEDULE_WINDOW_MS = 2 * 60 * 60 * 1000;
 const ASSETS = new Map(await Promise.all([
@@ -26,8 +103,18 @@ const ASSETS = new Map(await Promise.all([
 })));
 
 const cache = new Map();
+const priceWindowIdPattern = /^[a-f0-9-]{36}(?:-try-[23])?$/i;
+
+async function loadPriceWindow(id) {
+  if (!priceWindowIdPattern.test(id)) return null;
+  for (const root of roots) {
+    try { return await readFile(new URL('price-windows/' + id + '.json', root), 'utf8'); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  return null;
+}
 const timelines = createPositionTimelines({
-  directory: new URL('./position-timelines/', roots.at(-1)),
+  directory: new URL('./position-timelines/', roots[1] ?? roots[0]),
   async openClient() {
     const { open: connect } = await import('../bitunix/bitunix-lib.mjs');
     return connect();
@@ -38,6 +125,8 @@ let publishedSchedule = null;
 
 async function loadSchedule(root) {
   try {
+    const cycle = await readMajorEntryCycle(new URL(majorEntryCycleFile, root));
+    if (cycle) return { kind: 'order-cycle', ordersPerMajor: cycle.ordersPerMajor ?? 4, ...cycle };
     const state = JSON.parse(await readFile(new URL('random-trade-schedule.json', root), 'utf8'));
     const from = state?.windowStart;
     const at = state?.at;
@@ -53,20 +142,34 @@ async function loadSchedule(root) {
 }
 
 async function refresh() {
-  const schedules = await Promise.all(roots.map(loadSchedule));
-  const schedule = schedules.filter(Boolean).sort((a,b) => b.windowStart - a.windowStart)[0] ?? null;
+  const schedules = await Promise.all(roots.map(async root => {
+    try { return await loadSchedule(root); }
+    catch (error) {
+      console.error('Dashboard schedule read:', error.code ?? error.name);
+      return null;
+    }
+  }));
+  const schedule = schedules.find(state => state?.kind === 'order-cycle') ??
+    schedules.filter(Boolean).sort((a,b) => b.windowStart - a.windowStart)[0] ?? null;
   const groups = await Promise.all(roots.map(async (root, index) => {
     let names;
     try { names = await readdir(root); }
-    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    catch (error) {
+      if (error.code !== 'ENOENT') console.error('Dashboard journal directory:', error.code ?? error.name);
+      return [];
+    }
     return Promise.all(names.filter(name => (index === 0 && roots.length > 1
       ? /^bitunix-(?:live|monitor)-.*\.jsonl$/.test(name) : /^(?:live-multi-orders-|bitunix-(?:live|monitor)-)[\w.-]+\.jsonl$/.test(name)
     )).map(async name => {
       const url = new URL(name, root);
-      return { name, id: index + '/' + name, url, info: await stat(url) };
+      try { return { name, id: index + '/' + name, url, info: await stat(url) }; }
+      catch (error) {
+        if (error.code !== 'ENOENT') console.error('Dashboard journal stat:', error.code ?? error.name);
+        return null;
+      }
     }));
   }));
-  const files = groups.flat().filter(file => file.info.isFile())
+  const files = groups.flat().filter(file => file?.info.isFile())
     .sort((a, b) => a.info.mtimeMs - b.info.mtimeMs).slice(-32);
   const ids = new Set(files.map(file => file.id));
   const scheduleKey = JSON.stringify(schedule);
@@ -80,12 +183,29 @@ async function refresh() {
     changed = true;
     const end = info.size;
     const canAppend = prev && prev.size < end && end - prev.offset <= MAX_BYTES;
-    const start = canAppend ? prev.offset : 0;
+    const start = canAppend ? prev.offset : Math.max(0, end - MAX_INITIAL_BYTES);
     const buffer = Buffer.alloc(end - start);
-    const handle = await open(url, 'r');
-    let bytesRead;
-    try { ({ bytesRead } = await handle.read(buffer, 0, buffer.length, start)); }
-    finally { await handle.close(); }
+    let bytesRead, startup = prev?.startup;
+    try {
+      const handle = await open(url, 'r');
+      try {
+        ({ bytesRead } = await handle.read(buffer, 0, buffer.length, start));
+        if (!startup && start > 0) {
+          const head = Buffer.alloc(128 * 1024);
+          const { bytesRead: count } = await handle.read(head, 0, head.length, 0);
+          for (const line of head.subarray(0, count).toString('utf8').split('\n')) {
+            if (!line.includes('"startup"')) continue;
+            try {
+              const event = JSON.parse(line);
+              if (event.event === 'startup') { startup = event; break; }
+            } catch { /* the final line can be partial */ }
+          }
+        }
+      } finally { await handle.close(); }
+    } catch (error) {
+      console.error('Dashboard journal file:', id, error.code ?? error.name);
+      continue;
+    }
     const lastLine = buffer.lastIndexOf(10, bytesRead - 1);
     const firstLine = !canAppend && start > 0 ? buffer.indexOf(10) + 1 : 0;
     const rows = canAppend ? prev.rows : [];
@@ -93,33 +213,103 @@ async function refresh() {
       if (!line.trim()) continue;
       try { rows.push(JSON.parse(line)); } catch { /* A malformed log row is skipped. */ }
     }
-    const startup = prev?.startup ?? rows.find(row => row.event === 'startup');
+    startup ??= rows.find(row => row.event === 'startup');
     const tail = rows.slice(-MAX_ROWS);
     cache.set(id, { rows: startup && !tail.includes(startup) ? [startup, ...tail] : tail, startup,
       offset: start + Math.max(0, lastLine + 1),
       size: end, mtime: info.mtimeMs });
   }
   if (changed) {
-    const data = journalModel(files.map(file => [file.id, cache.get(file.id)]));
-    timelines.update(data.attempts.filter(row => row.venue?.toLowerCase() === 'bitunix'), cache);
+    const data = journalModel(files.filter(file => cache.has(file.id)).map(file => [file.id, cache.get(file.id)]));
     snapshot = JSON.stringify({ ...data, schedule, updatedAt: Date.now() });
     publishedSchedule = scheduleKey;
+    try { timelines.update(data.attempts.filter(row => row.venue?.toLowerCase() === 'bitunix'), cache); }
+    catch (error) { console.error('Dashboard timeline update:', error.code ?? error.name); }
   }
 }
 
 async function poll() {
   try { await refresh(); } catch (error) { console.error('Dashboard journal read:', error.code ?? error.name); }
-  void timelines.poll();
+  void timelines.poll().catch(error => console.error('Dashboard timeline poll:', error.code ?? error.name));
   setTimeout(poll, 3000).unref();
 }
 await poll();
 createServer(async (req, res) => {
-  if (req.method !== 'GET') { res.writeHead(405).end(); return; }
   const path = new URL(req.url, 'http://127.0.0.1').pathname;
+  if (path === '/api/lbank-runner') {
+    const reply = (status, body) => res.writeHead(status, {
+      'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+    }).end(JSON.stringify(body));
+    if (req.headers.host !== localHost) return reply(403, { status: 'Open ' + localOrigin });
+    if (req.method === 'GET') return reply(200, { canStart: runnerConfigured && !runner,
+      canStop: Boolean(runnerReady && runner?.connected && !drainAction), status: runnerStatus,
+      canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride),
+      canChangeControls: Boolean(runnerReady && runner?.connected && !drainAction),
+      gapThreshold: await readJumpThreshold(join(runtimeDirectory, jumpThresholdFile)).catch(() => null),
+      majorSettings: await readMajorEntryCycle(join(runtimeDirectory, majorEntryCycleFile)).catch(() => null) });
+    if (req.method !== 'POST') return reply(405, { status: 'Method not allowed' });
+    const action = req.headers['x-lbank-action'];
+    if (req.headers.origin !== localOrigin) {
+      return reply(403, { status: 'Start from the local dashboard' });
+    }
+    if (!runnerConfigured) return reply(409, { status: runnerStatus });
+    if (['set-gap', 'defer-major', 'set-major'].includes(action)) {
+      if (!runnerReady || !runner?.connected || drainAction) return reply(409, { status: runnerStatus });
+      const threshold = Number(req.headers[action === 'set-major' ? 'x-lbank-major-count' : 'x-lbank-gap-bps']);
+      const leverage = Number(req.headers['x-lbank-major-leverage']);
+      if (action === 'set-gap' && !validJumpThreshold(threshold)) {
+        return reply(400, { status: 'Enter a positive gap threshold in basis points' });
+      }
+      if (action === 'set-major' && !validMajorSettings(threshold, leverage))
+        return reply(400, { status: 'Enter a positive whole order count and leverage from 10× to 50×' });
+      const error = await sendRunnerControl(runner, action, threshold || null, leverage || null);
+      return error ? reply(409, { status: error }) : reply(200, { status: 'Applied' });
+    }
+    if (['hours-active', 'hours-idle', 'hours-scheduled'].includes(action)) {
+      if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending' });
+      savingEntryOverride = true;
+      try {
+        const override = action === 'hours-scheduled' ? null : makeEntryOverride(action === 'hours-active');
+        await mkdir(runtimeDirectory, { recursive: true });
+        await saveSchedule(overridePath, override);
+        entryOverride = override;
+        if (runner?.connected) runner.send({ type: 'entry-override', override }, () => {});
+        return reply(200, { entrySchedule: entryScheduleStatus(Date.now(), entryOverride) });
+      } catch (error) {
+        console.error('Dashboard schedule change:', error.code ?? error.name);
+        return reply(500, { status: 'Could not save the schedule change' });
+      } finally {
+        savingEntryOverride = false;
+      }
+    }
+    if (!['start-live', 'stop-live', 'restart-live'].includes(action)) {
+      return reply(400, { status: 'Unknown runner action' });
+    }
+    if (action === 'start-live') {
+      if (runner) return reply(409, { status: runnerStatus });
+      startLbankRunner();
+    } else {
+      if (!runnerReady || !runner?.connected || drainAction) return reply(409, { status: runnerStatus });
+      const child = runner;
+      drainAction = action;
+      runnerStatus = action === 'restart-live' ? 'Restart queued. Waiting for a flat account.' :
+        'Stopping after active orders and positions are resolved.';
+      child.send('drain', error => {
+        if (!error || runner !== child) return;
+        drainAction = null;
+        runnerStatus = 'Could not send stop request';
+      });
+    }
+    return reply(202, { status: runnerStatus });
+  }
+  if (req.method !== 'GET') { res.writeHead(405).end(); return; }
   if(path.startsWith('/api/price-window/')) {
     const id=path.slice('/api/price-window/'.length);
-    if(!/^[a-f0-9-]{36}(?:-try-[23])?$/i.test(id)){res.writeHead(400).end();return;}
-    for(const root of roots){try{const body=await readFile(new URL('price-windows/'+id+'.json',root),'utf8');res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(body);return;}catch(e){if(e.code!=='ENOENT'){res.writeHead(500).end();return;}}}
+    if(!priceWindowIdPattern.test(id)){res.writeHead(400).end();return;}
+    try {
+      const body = await loadPriceWindow(id);
+      if (body !== null) { res.writeHead(200, {'Content-Type':'application/json','Cache-Control':'no-store'}).end(body); return; }
+    } catch { res.writeHead(500).end(); return; }
     res.writeHead(404).end();return;
   }
   const positionId = positionTimelinePath.exec(path)?.[1];

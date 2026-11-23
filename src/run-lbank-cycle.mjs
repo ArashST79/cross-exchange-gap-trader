@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import {LbankCycleSignals} from './live/lbank-cycle-signals.mjs';
+import { confirmedJumpPolicy, jumpThresholdFile, readJumpThreshold, validJumpThreshold } from './live/confirmed-jump-signals.mjs';
+import { entriesActive, entryOverrideFile, entryScheduleStatus, readEntryOverride } from './live/entry-hours.mjs';
 // Supervised multi-symbol live run. The execution gate is intentionally removed
 // at the owner's explicit instruction. Trading is continuous: after each verified
 // flat the runner keeps watching, with a 60 s gap between completed trades. Not for
@@ -13,10 +14,28 @@ import { Market, Strategy, clock } from './strategy.mjs';
 import { discover } from './universe.mjs';
 import { selectLiveMovers } from './live-movers.mjs';
 import { scanHotCoins } from './scan-hot-coins.mjs';
-import { readSchedule, saveSchedule, scheduledSlot } from './live/random-schedule.mjs';
+import { saveSchedule } from './live/random-schedule.mjs';
+import { countGapOrder, deferMajorEntry, majorEntryCycleFile, ordersPerMajor, prepareMajorEntryCycle, readMajorEntryCycle, setMajorSettings, validMajorSettings, verifyMajorEntryExposure } from './live/major-entry-cycle.mjs';
+import { createMarketCapture } from './live/market-capture.mjs';
+import { entryMarginPlan } from './live/entry-margin.mjs';
+import { MinuteVolatility, prefillMinuteVolatility } from './live/minute-volatility.mjs';
 import { DurableJournal } from './live/journal.mjs';
 import { acquireLock } from './live/lock.mjs';
 import { LbankFuturesBroker } from './live/lbank-broker.mjs';
+
+let operatorDrain = false;
+let entryOverride = null;
+let receivedEntryOverride = false;
+let changingControls = false;
+process.on('message', message => {
+  if (message === 'drain') operatorDrain = true;
+  if (message?.type === 'entry-override') {
+    entryOverride = message.override;
+    receivedEntryOverride = true;
+  }
+  if (message?.type === 'lbank-controls') void changeControls(message);
+});
+process.channel?.unref();
 
 if(process.env.LBANK_ENABLE_LIVE!=='1'){console.error('Set LBANK_ENABLE_LIVE=1 to explicitly enable the LBank cycle runner.');process.exit(1);}
 if (existsSync('lbank-live.pause')) {
@@ -49,18 +68,22 @@ process.on('exit', code => {
   }
 });
 console.error('live-multi: lock+journal ready');
-await scanHotCoins();
 const universe = await discover();
 console.error('live-multi: universe loaded');
-const savedPairs = universe.frozen.filter(row => row.compatible && row.lbank?.volumeMultiple === 1);
-if (savedPairs.length !== 35) throw Error('expected_35_pairs');
 const RANDOM_PAIRS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'];
-let movers = await selectLiveMovers(universe);
-const pairs = [...savedPairs, ...movers];
-const scheduledOnly = universe.discovery.filter(row => RANDOM_PAIRS.includes(row.symbol) &&
-  row.lbank?.volumeMultiple === 1 && !pairs.some(pair => pair.symbol === row.symbol));
-pairs.push(...scheduledOnly);
-const scheduledOnlySymbols = new Set(scheduledOnly.map(row => row.symbol));
+const eligiblePairs = catalog => catalog.discovery.filter(pair => pair.lbank.volumeMultiple === 1);
+async function rankMovers(catalog) {
+  try {
+    await scanHotCoins();
+    return await selectLiveMovers(catalog);
+  } catch (error) {
+    console.error('live-multi: mover ranking unavailable ' + error.message);
+    return [];
+  }
+}
+const pairs = eligiblePairs(universe);
+if (!pairs.length) throw Error('no_compatible_lbank_pairs');
+let movers = await rankMovers(universe);
 const symbols = pairs.map(row => row.symbol);
 console.error('live-multi: movers selected ' + movers.map(pair => pair.symbol).join(','));
 
@@ -77,8 +100,10 @@ const authorization = {
   exit: { holdMsMin: 3000, holdMsMax: 5000 },
 };
 
-const market = new Market();
+const market = new Market({ historyMs: 12_000 });
 const stop = new AbortController();
+const volatility = new MinuteVolatility();
+void prefillMinuteVolatility(volatility, [...movers, ...pairs], stop.signal);
 const sockets = new Set();
 const timers = new Set();
 const pending = new Set();
@@ -91,10 +116,51 @@ let exposureUnknown = false;
 // declared inside the startup try block, throwing ReferenceError and killing the
 // process ~12s after any halt while exposure was still being managed.
 let strategyRef = null;
-let cycleSignalRef = null;
 let fillRow = null, flatRow = null;
 let balance = null;
 let rotationPending = false;
+let majorEntryCycle;
+let checkingSchedule = false;
+let cycleWrites = Promise.resolve();
+
+function updateMajorCycle(update) {
+  const work = cycleWrites.then(async () => {
+    const next = update(majorEntryCycle);
+    if (next !== majorEntryCycle) {
+      await saveSchedule(majorEntryCycleFile, next);
+      majorEntryCycle = next;
+    }
+  });
+  cycleWrites = work.catch(() => {});
+  return work;
+}
+
+async function changeControls({ id, action, threshold, leverage }) {
+  const reply = status => process.connected && process.send({ type: 'lbank-controls-result', id, status }, () => {});
+  if (!strategyRef || operatorDrain || changingControls || (action !== 'set-gap' && checkingSchedule)) {
+    reply('The runner is busy with another change or a major entry. Try again shortly.');
+    return;
+  }
+  changingControls = true;
+  try {
+    if (action === 'set-gap' && validJumpThreshold(threshold)) {
+      await saveSchedule(jumpThresholdFile, threshold);
+      strategyRef.signals.setThreshold(threshold);
+    } else if (action === 'defer-major') {
+      await updateMajorCycle(deferMajorEntry);
+    } else if (action === 'set-major' && validMajorSettings(threshold, leverage)) {
+      await updateMajorCycle(state => setMajorSettings(state, threshold, leverage));
+    } else {
+      reply('Invalid control setting');
+      return;
+    }
+    reply(null);
+  } catch {
+    reply('Could not save the change');
+  } finally {
+    changingControls = false;
+  }
+}
 let rotationTimer;
 let rotationWork;
 const feeds = Object.fromEntries(symbols.map(s => [s, { binance: 0, binanceBook: 0, lbank: 0,
@@ -121,10 +187,24 @@ function feedDiagnostics(symbol) {
   };
 }
 
+const unsyncedDiagnostics = new Set([
+  'signal', 'preflight_timing', 'size_selected', 'size_clamped_to_risk_limit',
+  'size_clamped_to_max_volume', 'exposure_state', 'order_intent',
+]);
+
 async function tap(row) {
   priceWindows.event(row);
   if (row.event === 'signal') row = { ...row, feedDiagnostics: feedDiagnostics(row.signal.symbol) };
-  await durable.append(row);
+  if (row.event === 'flat_verified' || (row.event === 'flat_verified_recovery' && row.hadExposure === true)) {
+    row = { ...row, nextEntryAt: strategyRef?.globalCooldownUntil };
+  }
+  // The broker fsyncs order_send_attempt before Chrome sends, flushing these
+  // earlier records as part of the same durable order boundary.
+  await durable.append(row, { sync: !unsyncedDiagnostics.has(row.event) });
+  if (majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
+      row.status === 'accepted' && row.orderId) {
+    await updateMajorCycle(state => countGapOrder(state, row));
+  }
   if (row.event === 'signal') {
     console.error('signal ' + row.signal.symbol + ' ' + row.signal.side + ' ' +
       (row.disposition ?? '') + ' gap=' + (row.quote?.directionalGapBps ?? 'null'));
@@ -183,6 +263,8 @@ async function tap(row) {
 }
 
 const transport = await createLbankTransport();
+const marginRefreshIntervalMs = 30_000;
+let lastMarginReadAt = 0;
 async function refreshMargin(reason) {
   const previousBalance = balance;
   balance = null;
@@ -199,17 +281,19 @@ async function refreshMargin(reason) {
   }
   await durable.append({ event: 'margin_balance_refreshed', reason, previousBalance, balance: refreshed });
   balance = refreshed;
+  lastMarginReadAt = Date.now();
   return true;
 }
 console.error('live-multi: transport created');
 let broker;
+let capture;
 let ruleRefreshTimer;
 let ruleRefresh;
 try {
   await transport.warm();
   console.error('live-multi: transport warm');
   broker = new LbankFuturesBroker({ transport, journal: tap, authorization,
-    volumeMultiple: 1, entryFillGraceMs: 800,
+    volumeMultiple: 1, entryFillGraceMs: 800, ruleTtlMs: 30 * 60_000,
     venueSymbols: new Map(pairs.map(pair => [pair.symbol, pair.lbank.symbol])) });
   console.error('live-multi: broker ready');
   const startup = await broker.account(pairs[0].symbol);
@@ -218,8 +302,17 @@ try {
   }
   console.error('live-multi: startup flat verified');
   if (!await refreshMargin('startup')) throw new Error('margin_balance_unavailable');
+  const previousMajorCycle = await readMajorEntryCycle(majorEntryCycleFile);
+  majorEntryCycle = prepareMajorEntryCycle(previousMajorCycle,
+    previousMajorCycle?.majorLeverage != null ? previousMajorCycle.ordersPerMajor : ordersPerMajor);
+  if (majorEntryCycle !== previousMajorCycle) {
+    await saveSchedule(majorEntryCycleFile, majorEntryCycle);
+    await durable.append({ event: 'major_entry_cycle_reset', ordersPerMajor: majorEntryCycle.ordersPerMajor });
+  }
   console.error('live-multi: margin balance ' + balance);
   const leverageReady = new Set();
+  const orderReady = symbol => leverageReady.has(symbol) &&
+    broker.rulesCache.get(symbol)?.rules.contractMultiplier === 1;
   for (const pair of pairs) {
     try { await broker.setLeverage(pair.symbol, 20); leverageReady.add(pair.symbol); }
     catch { console.error('live-multi: leverage_set_failed ' + pair.symbol); }
@@ -250,40 +343,52 @@ try {
   // Margin rule, in order of precedence:
   //   1. 60-90% of balance, but never more than 500 USDT per trade;
   //   2. if that band would start above 500, draw uniformly from 100-500 instead.
-  const MARGIN_CAP_USDT = 500;
-  const MARGIN_CAP_FLOOR_USDT = 100;
-  const marginPlan = () => {
-    if (!(balance > 0)) return null;
-    const max = balance * 0.90;
-    const min = balance * 0.60;
-    if (min > MARGIN_CAP_USDT) return { minUsdt: MARGIN_CAP_FLOOR_USDT, maxUsdt: MARGIN_CAP_USDT, leverage: 20 };
-    return { minUsdt: min, maxUsdt: Math.min(max, MARGIN_CAP_USDT), leverage: 20 };
-  };
+  const marginPlan = () => entryMarginPlan(balance);
+  const persistedEntryOverride = await readEntryOverride(entryOverrideFile);
+  const jumpThreshold = await readJumpThreshold(jumpThresholdFile);
+  if (!receivedEntryOverride) entryOverride = persistedEntryOverride;
+  const allowNewEntries = (at = Date.now()) => entriesActive(at, entryOverride);
   strategyRef = null;
   const strategy = new Strategy({ market, broker, journal: tap, now: clock,
     moveThresholdBps, globalCooldownMs: 60000, pairCooldownMs: 60000, minAttemptGapMs: 20000,
-    canEnter: signal => !rotationPending && balance > 0 && !scheduledOnlySymbols.has(signal.symbol) &&
-      leverageReady.has(signal.symbol) && broker.rulesCache.has(signal.symbol),
+    cooldownJitter: 0.3,
+    readyMaxAgeMs: 15_000,
+    canEnter: signal => !operatorDrain && !rotationPending && !checkingSchedule &&
+      !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
+      balance > 0 && orderReady(signal.symbol),
     risk: { maxNotionalUsdt: 100000, marginPlan,
       maxBaseQuantity: 1e9, slippageBps: 10,
       holdMsMin: 3000, holdMsMax: 5000, leveragePolicy: 'accept_current', leverage: null,
-      maxHoldMinMs: 300000, maxHoldMaxMs: 1200000, emergencySlippageBps: 30, feeRate: 0.0006,
-      signalMode: 'lbank_cycle', entryPricing: 'binance_jump', exitGapMode: 'random', cycleEntry: true, cycleRetries: true, retryOnCancelAck: true,
+      maxHoldMinMs: 300000, maxHoldMaxMs: 1200000, lateExitMinHoldMs: 10_000, lateExitMaxHoldMs: 60_000,
+      emergencySlippageBps: 30, feeRate: 0.0006,
+      marketStopExit: true,
+      stopPolicyFor: (symbol, at) => volatility.plan(symbol, at),
+      signalMode: 'confirmed_binance_jump', jumpConfirmations: 1,
+      entryPricing: 'binance_jump', exitGapMode: 'random',
+      gapEntryOrderKind: 'ioc', entryReferenceShare: 0.40,
+      cycleRetries: false, cycleEntryCancelDelayMs: 1000, cachedOnlyPreflight: true, manualClosePollMs: 10_000,
+      entriesActive: allowNewEntries,
       requireDepth: true } });
+  strategy.signals.setThreshold(jumpThreshold);
   strategyRef = strategy;
-  cycleSignalRef=new LbankCycleSignals({market,cycleClock:strategy.cycleClock,now:clock,onSignal:signal=>{
-    if(stop.signal.aborted)return;
-    const work=strategy.onSignal(signal);pending.add(work);
-    work.catch(error=>{failure='dispatch_error';stop.abort();}).finally(()=>pending.delete(work));
-  }});
-  strategy.cycleSignals=cycleSignalRef;
+  function checkConfirmedJump(symbol, at) {
+    const signal = strategy.takeConfirmedJump(symbol, at);
+    if (!signal) return;
+    const work = strategy.onSignal(signal);
+    pending.add(work);
+    work.catch(() => { failure = 'dispatch_error'; stop.abort(); }).finally(() => pending.delete(work));
+  }
   // The startup check just proved flat with zero open orders: that is the only
   // point at which local exposure knowledge may be seeded from the venue.
   strategy.markExposureReady('startup_flat_verified');
-  await durable.append({event:'entry_signal_policy',signalMode:'lbank_cycle',thresholdBps:80,leadMs:200,baseline:'latest Binance trade known at each received LBank book update',decision:'next predicted LBank public update minus 200ms',retryEligibility:'original_cycle_baseline_80bps_and_gap'});
+  await durable.append({ event: 'entry_signal_policy', signalMode: 'confirmed_binance_jump',
+    ...confirmedJumpPolicy, thresholdBps: jumpThreshold, confirmations: strategy.signals.confirmations,
+    maxAttempts: 1, orderKind: 'ioc', entryReferenceShare: 0.40 });
+  capture = await createMarketCapture('market-capture',
+    error => console.error('market capture write failed ' + (error.code ?? error.name)));
 
   const socketTimers = new Set();
-  function connection(url, label, onFrame, onDown, onOpen, delay = 0) {
+  function connection(url, label, onFrame, onDown, onOpen, delay = 0, captureOnly = false) {
     let failures = 0;
     let disposed = false;
     let currentSocket;
@@ -311,14 +416,15 @@ try {
         if (!stop.signal.aborted && !disposed) {
           // A dropped feed means the local exposure knowledge can no longer be
           // trusted: block entries until LBank confirms the account again.
-          strategyRef?.markExposureUnknown('feed_disconnected:' + label);
+          if (!captureOnly) strategyRef?.markExposureUnknown('feed_disconnected:' + label);
           onDown();
           schedule(Math.min(30000, 1000 * 2 ** Math.min(failures++, 5)));
         }
       });
       ws.addEventListener('error', () => { if (!stop.signal.aborted && !disposed) onDown(); });
     }
-    connect();
+    if (delay > 0) schedule(delay);
+    else connect();
     return () => {
       disposed = true;
       clearInterval(ping);
@@ -327,10 +433,11 @@ try {
     };
   }
 
-  function subscribePairs(groupPairs) {
+  function subscribePairs(groupPairs, captureOnly = false, offset = 0) {
     const disposers = [];
     const groupSymbols = groupPairs.map(pair => pair.symbol);
-    const connectionForGroup = (...args) => disposers.push(connection(...args));
+    const connectionForGroup = (url, label, onFrame, onDown, onOpen, delay) =>
+      disposers.push(connection(url, label, onFrame, onDown, onOpen, delay, captureOnly));
   const binanceSymbols = new Map(groupPairs.map(row => [row.binance.symbol, row.symbol]));
   // Top of book from Binance is required by the exit policy: long compares LBank
   // bid against Binance bid, short compares LBank ask against Binance ask.
@@ -344,13 +451,18 @@ try {
     const bid = Number(d.b), ask = Number(d.a);
     if (!(bid > 0) || !(ask > 0) || bid >= ask) throw Error('invalid_binance_book');
     if (!Number.isFinite(Number(d.E))) return false;
+    capture.record(symbol, 'binance-book', at.wallMs, Number(d.E), [bid, ask, Number(d.B), Number(d.A)]);
+    if (captureOnly) return true;
     market.push(symbol, 'binanceBook', { at, bid, ask,
       bidQty: Number(d.B), askQty: Number(d.A), exchangeMs: Number(d.E), updateId: d.u });
     feeds[symbol].binanceBook++;
     feeds[symbol].binanceBookAt = at.wallMs;
     feeds[symbol].binanceBookWireLagMs = at.wallMs - Number(d.E);
+    checkConfirmedJump(symbol, at);
     return true;
-  }, () => { for (const symbol of groupSymbols) { market.invalidate(symbol, 'binanceBook'); } });
+  }, () => {
+    if (!captureOnly) for (const symbol of groupSymbols) market.invalidate(symbol, 'binanceBook');
+  });
   const streams = groupPairs.map(row => encodeURIComponent(row.binance.symbol.toLowerCase()) + '@aggTrade').join('/');
   connectionForGroup('wss://fstream.binance.com/market/stream?streams=' + streams, 'binance', (raw, at) => {
     const d = JSON.parse(raw).data;
@@ -358,7 +470,10 @@ try {
     if (d?.e !== 'aggTrade' || !symbol) return false;
     const price = Number(d.p);
     if (!Number.isFinite(price) || price <= 0 || ![d.a, d.E, d.T].every(Number.isSafeInteger)) throw Error('invalid_trade');
+    capture.record(symbol, 'binance-trade', at.wallMs, d.T, [price, Number(d.q), d.a]);
+    if (captureOnly) return true;
     feeds[symbol].binance++; feeds[symbol].binanceAt = at.wallMs; feeds[symbol].binanceExchangeMs = d.T;
+    if (Math.abs(at.wallMs - d.T) <= 500) volatility.observe(symbol, price, d.T);
     feeds[symbol].binanceWireLagMs = at.wallMs - d.E;
     priceWindows.push({venue: 'binance',symbol,kind: 'trade',receiptMs: at.wallMs,exchangeMs:d.T,eventMs:d.E,price,quantity:Number(d.q),aggregateId:d.a});
     const work = strategy.trade(symbol, { at, price, exchangeMs: d.T, eventMs: d.E, id: d.a });
@@ -366,7 +481,8 @@ try {
     work.catch(error => { failure = 'dispatch_error'; stop.abort(); }).finally(() => pending.delete(work));
     return true;
   }, () => {
-    for (const symbol of groupSymbols) { feeds[symbol].binanceAt = null; market.invalidate(symbol, 'binance'); strategy.signals.invalidate(symbol); cycleSignalRef?.invalidate(symbol); }
+    if (captureOnly) return;
+    for (const symbol of groupSymbols) { feeds[symbol].binanceAt = null; market.invalidate(symbol, 'binance'); strategy.signals.invalidate(symbol); }
   });
 
   const context = '{"bvc":"202","isUsd":1}';
@@ -388,6 +504,17 @@ try {
         }
       }
       if (!instrumentKey || d?.x !== 3) return false;
+      if (captureOnly) {
+        const exchangeMs = Number(d.w);
+        if (![3, 4].includes(d.z) || !Number.isSafeInteger(exchangeMs) ||
+            exchangeMs <= lastExchangeMs || !Array.isArray(d.b) || !Array.isArray(d.s)) return false;
+        const bid = Math.max(...d.b.map(item => Number(item[0])));
+        const ask = Math.min(...d.s.map(item => Number(item[0])));
+        if (!Number.isFinite(bid) || !Number.isFinite(ask) || !(bid > 0 && bid < ask)) return false;
+        lastExchangeMs = exchangeMs;
+        capture.record(symbol, 'lbank-book', at.wallMs, exchangeMs, [bid, ask]);
+        return true;
+      }
       const feed = feeds[symbol];
       feed.lbankMessages = (feed.lbankMessages ?? 0) + 1;
       const gapMs = feed.lbankMessageAt ? at.wallMs - feed.lbankMessageAt : 0;
@@ -415,52 +542,74 @@ try {
       const bid = Math.max(...d.b.map(item => Number(item[0])));
       const ask = Math.min(...d.s.map(item => Number(item[0])));
       if (bid >= ask) return reject('crossed_book');
+      capture.record(symbol, 'lbank-book', at.wallMs, exchangeMs, [bid, ask]);
       const levels = (rows, side) => rows.map(([price, quantity]) => [Number(price), Number(quantity) * 1])
         .sort((a, b) => side * (a[0] - b[0]));
       lastExchangeMs = exchangeMs;
       feeds[symbol].lbank++; feeds[symbol].lbankAt = at.wallMs; feeds[symbol].lbankExchangeMs = exchangeMs;
-      priceWindows.push({venue:'lbank',symbol,kind:'depth',receiptMs:at.wallMs,exchangeMs,bid,ask,bids:levels(d.b,-1),asks:levels(d.s,1)});
-      const cycleObservation=strategy.cycleClock.observe(symbol,exchangeMs,at.wallMs);
-      if(cycleObservation)void tap(cycleObservation).catch(error=>console.error('cycle observation journal failed '+error.message));
-      market.push(symbol, 'lbank', { at, bid, ask, exchangeMs, levels: { bids: levels(d.b, -1), asks: levels(d.s, 1) } });
-      cycleSignalRef.start(symbol,exchangeMs,at.wallMs);
+      const depth = { bids: levels(d.b, -1), asks: levels(d.s, 1) };
+      priceWindows.push({venue:'lbank',symbol,kind:'depth',receiptMs:at.wallMs,exchangeMs,bid,ask,...depth});
+      market.push(symbol, 'lbank', { at, bid, ask, exchangeMs, levels: depth });
+      checkConfirmedJump(symbol, at);
       return true;
     }, () => {
-      strategy.cycleClock.invalidate(symbol);cycleSignalRef?.invalidate(symbol);
+      if (captureOnly) { instrumentKey = null; lastExchangeMs = 0; return; }
+      strategy.signals.invalidate(symbol);
       instrumentKey = null; lastExchangeMs = 0; feeds[symbol].lbankAt = null; market.invalidate(symbol, 'lbank');
-    }, ws => { instrumentKey = null; lastExchangeMs = 0; subscribe(ws, 23, exchangeSymbol); }, index * 120);
+    }, ws => { instrumentKey = null; lastExchangeMs = 0; subscribe(ws, 23, exchangeSymbol); }, (offset + index) * 120);
   }
 
     return () => { for (const dispose of disposers) dispose(); };
   }
-  let disposeFeeds = subscribePairs(pairs);
+  function subscribeTradingCatalog(catalog) {
+    const disposers = [];
+    for (let from = 0; from < catalog.length; from += 80) {
+      disposers.push(subscribePairs(catalog.slice(from, from + 80), false, from));
+    }
+    return () => { for (const dispose of disposers) dispose(); };
+  }
+  let disposeFeeds = subscribeTradingCatalog(pairs);
+  let captureCatalogKey;
+  let disposeCaptureFeeds = [];
+  let capturePairCount = 0;
+  function subscribeCaptureCatalog(catalog) {
+    const trading = new Set(symbols);
+    const extra = catalog.filter(pair => !trading.has(pair.symbol));
+    capturePairCount = trading.size + extra.length;
+    const key = JSON.stringify(extra.map(pair => [pair.symbol, pair.binance.symbol, pair.lbank.symbol]));
+    if (key === captureCatalogKey) return;
+    captureCatalogKey = key;
+    for (const dispose of disposeCaptureFeeds) dispose();
+    disposeCaptureFeeds = [];
+    for (let from = 0; from < extra.length; from += 80) {
+      disposeCaptureFeeds.push(subscribePairs(extra.slice(from, from + 80), true, pairs.length + from));
+    }
+  }
+  subscribeCaptureCatalog(universe.discovery);
 
   console.error('live-multi: feeds started');
   const rotationIntervalMs = 20 * 60_000;
   let nextRotationAt = Date.now() + rotationIntervalMs;
   await durable.append({ event: 'universe_rotated', symbols: [...symbols],
-    tradingSymbols: symbols.filter(symbol => leverageReady.has(symbol) && !scheduledOnlySymbols.has(symbol)),
+    tradingSymbols: symbols.filter(orderReady),
     movers: { symbols: movers.map(pair => pair.symbol) }, nextRotationAt });
   rotationTimer = setInterval(() => {
-    if (stop.signal.aborted || rotationWork ||
+    if (stop.signal.aborted || operatorDrain || rotationWork || checkingSchedule ||
         (Date.now() < nextRotationAt && !existsSync('live-rotation.request'))) return;
     rotationWork = (async () => {
       await unlink('live-rotation.request').catch(error => { if (error.code !== 'ENOENT') throw error; });
-      await scanHotCoins();
       const latestUniverse = await discover();
-      const freshMovers = await selectLiveMovers(latestUniverse);
-      if (!freshMovers.length) throw Error('fresh_movers_unavailable');
-      const nextPairs = [...savedPairs, ...freshMovers];
-      const nextScheduledOnly = latestUniverse.discovery.filter(pair => RANDOM_PAIRS.includes(pair.symbol) &&
-        pair.lbank?.volumeMultiple === 1 && !nextPairs.some(item => item.symbol === pair.symbol));
-      nextPairs.push(...nextScheduledOnly);
+      const nextPairs = eligiblePairs(latestUniverse);
+      if (!nextPairs.length) throw Error('no_compatible_lbank_pairs');
+      const freshMovers = await rankMovers(latestUniverse);
       const before = new Set(symbols);
       const after = new Set(nextPairs.map(pair => pair.symbol));
       const same = before.size === after.size && [...before].every(symbol => after.has(symbol));
       nextRotationAt = Date.now() + rotationIntervalMs;
       if (same) {
+        subscribeCaptureCatalog(latestUniverse.discovery);
         await durable.append({ event: 'universe_rotated', symbols: [...symbols],
-          tradingSymbols: symbols.filter(symbol => leverageReady.has(symbol) && !scheduledOnlySymbols.has(symbol)),
+          tradingSymbols: symbols.filter(orderReady),
           movers: { symbols: freshMovers.map(pair => pair.symbol) }, nextRotationAt });
         return;
       }
@@ -495,15 +644,13 @@ try {
         market.invalidate(symbol, 'binance');
         market.invalidate(symbol, 'binanceBook');
         market.invalidate(symbol, 'lbank');
-        strategy.signals.invalidate(symbol);cycleSignalRef?.invalidate(symbol);strategy.cycleClock.invalidate(symbol);
+        strategy.signals.invalidate(symbol);
         if (feeds[symbol]) { feeds[symbol].binanceAt = null; feeds[symbol].lbankAt = null; }
       }
       const removed = symbols.filter(symbol => !after.has(symbol));
       symbols.splice(0, symbols.length, ...after);
       authorization.scope.symbols.splice(0, authorization.scope.symbols.length, ...after);
       pairs.splice(0, pairs.length, ...nextPairs);
-      scheduledOnlySymbols.clear();
-      for (const pair of nextScheduledOnly) scheduledOnlySymbols.add(pair.symbol);
       for (const symbol of removed) {
         leverageReady.delete(symbol);
         broker.rulesCache.delete(symbol);
@@ -511,9 +658,10 @@ try {
         delete feeds[symbol];
       }
       movers = freshMovers;
-      disposeFeeds = subscribePairs(pairs);
+      disposeFeeds = subscribeTradingCatalog(pairs);
+      subscribeCaptureCatalog(latestUniverse.discovery);
       await durable.append({ event: 'universe_rotated', symbols: [...symbols],
-        tradingSymbols: symbols.filter(symbol => leverageReady.has(symbol) && !scheduledOnlySymbols.has(symbol)),
+        tradingSymbols: symbols.filter(orderReady),
         added: symbols.filter(symbol => !before.has(symbol)), removed,
         movers: { symbols: movers.map(pair => pair.symbol) }, nextRotationAt });
       console.error('live-multi: rotated ' + symbols.length + ' pairs');
@@ -525,59 +673,119 @@ try {
   }, 1000).unref();
 
   let refreshIndex = 0;
+  let nextExposureCheckAt = 0;
   ruleRefreshTimer = setInterval(() => {
-    if (stop.signal.aborted || rotationPending || strategy.busy || ruleRefresh) return;
-    if (!(balance > 0)) {
-      ruleRefresh = refreshMargin('retry')
+    if (stop.signal.aborted || operatorDrain || rotationPending || checkingSchedule || strategy.busy || ruleRefresh) return;
+    const hasBalance = balance > 0;
+    if (!hasBalance || Date.now() - lastMarginReadAt >= marginRefreshIntervalMs) {
+      ruleRefresh = refreshMargin(hasBalance ? 'periodic_idle' : 'retry')
         .catch(error => console.error('live-multi: margin retry failed ' + error.message))
         .finally(() => { ruleRefresh = null; });
+      return;
+    }
+    const now = Date.now();
+    if (now >= nextExposureCheckAt && !strategy.halted && !strategy.entriesBlocked &&
+        (strategy.exposureState !== 'ready' || now - strategy.stateVerifiedAt >= 10_000)) {
+      nextExposureCheckAt = now + 2500;
+      const revision = strategy.exposureRevision;
+      ruleRefresh = broker.account('BTCUSDT').then(account => {
+        if (strategy.busy || strategy.exposureRevision !== revision || operatorDrain) return;
+        if (account.flat === true && account.openOrderCount === 0) {
+          strategy.markExposureReady('background_account_verified');
+        } else {
+          strategy.markExposureUnknown('background_account_not_flat');
+        }
+      }).catch(() => {
+        if (!strategy.busy && strategy.exposureRevision === revision) {
+          strategy.markExposureUnknown('background_account_unavailable');
+        }
+      }).finally(() => { ruleRefresh = null; });
       return;
     }
     for (let offset = 0; offset < symbols.length; offset++) {
       const index = (refreshIndex + offset) % symbols.length;
       const symbol = symbols[index];
       const cached = broker.rulesCache.get(symbol);
-      if (!leverageReady.has(symbol) || !cached || clock().wallMs - cached.at < 120000) continue;
+      if (!leverageReady.has(symbol) || (cached && now - cached.at < 5 * 60_000)) continue;
       refreshIndex = (index + 1) % symbols.length;
       ruleRefresh = broker.rules(symbol, { refresh: true })
         .catch(error => console.error('live-multi: rule refresh failed ' + symbol + ' ' + error.message))
         .finally(() => { ruleRefresh = null; });
       break;
     }
-  }, 2500).unref();
+  }, 1000).unref();
   // Occasional random position on a major pair, alongside the signal-driven run.
   // It obeys the same one-position-at-a-time rule: it only acts while the strategy
   // is ready and idle, and the signal path is blocked while it holds.
-  const schedulePath = 'random-trade-schedule.json';
-  let slot = await readSchedule(schedulePath);
-  let checkingSchedule = false;
+  let nextMajorAccountCheckAt = 0;
+  let nextMajorEntryAttemptAt = 0;
   const randomTimer = setInterval(async () => {
-    if (checkingSchedule || stop.signal.aborted) return;
+    if (checkingSchedule || changingControls || stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
     checkingSchedule = true;
     try {
       const now = Date.now();
-      const current = scheduledSlot(slot, now);
-      if (current !== slot) {
-        await saveSchedule(schedulePath, current);
-        slot = current;
-        await durable.append({ event: 'random_slot_scheduled', windowStart: slot.windowStart, scheduledAt: slot.at });
-        console.error('random_entry scheduled ' + new Date(slot.at).toISOString());
-      }
-      if (rotationPending || slot.attempted || now < slot.at || !(balance > 0) || !strategyRef ||
-          strategyRef.busy || strategyRef.halted || strategyRef.entriesBlocked ||
-          strategyRef.exposureState !== 'ready') return;
-      const eligible = RANDOM_PAIRS.filter(symbol => leverageReady.has(symbol) && broker.rulesCache.has(symbol));
+      const slot = majorEntryCycle.pending[0];
+      if (rotationPending || !slot || slot.ordersRemaining > 0 || now < slot.at ||
+          now < nextMajorEntryAttemptAt || !(balance > 0) || !strategyRef ||
+          strategyRef.busy || strategyRef.halted || strategyRef.entriesBlocked) return;
+      const checkedAt = clock();
+      const eligible = RANDOM_PAIRS.filter(symbol => orderReady(symbol) &&
+        !strategyRef.entryCooldownReason(symbol, checkedAt));
       if (!eligible.length) return;
       const symbol = eligible[Math.floor(Math.random() * eligible.length)];
+      if (strategyRef.exposureState !== 'ready') {
+        if (now < nextMajorAccountCheckAt) return;
+        const verified = await verifyMajorEntryExposure(strategyRef, symbol);
+        nextMajorAccountCheckAt = Date.now() + 5000;
+        if (!verified) return;
+        await durable.append({ event: 'major_entry_exposure_verified', symbol });
+        if (stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
+      }
       const orderKind = Math.random() < 0.5 ? 'market' : 'ioc';
-      const claimed = { ...slot, attempted: true };
-      await saveSchedule(schedulePath, claimed);
-      slot = claimed;
-      if (stop.signal.aborted || scheduledSlot(slot, Date.now()) !== slot) return;
+      const queued = majorEntryCycle;
+      const majorLeverage = queued.majorLeverage ?? 20;
+      let restoreLeverage = false;
+      try {
+      if (majorLeverage !== 20) {
+        const account = await broker.account(symbol);
+        if (account.flat !== true || account.openOrderCount !== 0) return;
+        leverageReady.delete(symbol);
+        restoreLeverage = true;
+        await broker.setLeverage(symbol, majorLeverage);
+        await broker.rules(symbol, { refresh: true });
+      }
+      if (stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
+      const claimed = { ...queued, pending: queued.pending.slice(1) };
+      await saveSchedule(majorEntryCycleFile, claimed);
+      if (operatorDrain || !allowNewEntries()) {
+        await saveSchedule(majorEntryCycleFile, queued);
+        return;
+      }
+      majorEntryCycle = claimed;
+      if (stop.signal.aborted) return;
       console.error('random_entry ' + symbol + ' ' + orderKind);
-      const result = await strategyRef.randomEntry({ symbol, orderKind });
+      const result = await strategyRef.randomEntry({ symbol, orderKind, majorLeverage, holdMsMin: 300_000, holdMsMax: 900_000 });
+      if (result.skipped && result.skipped !== 'unfilled') {
+        await saveSchedule(majorEntryCycleFile, queued);
+        majorEntryCycle = queued;
+        nextMajorEntryAttemptAt = Date.now() + 5000;
+        await durable.append({ event: 'major_entry_deferred', symbol, reason: result.skipped });
+      }
       console.error('random_entry_result ' + JSON.stringify(result));
+      } finally {
+        if (restoreLeverage) {
+          const account = await broker.account(symbol).catch(() => null);
+          if (account?.flat === true && account.openOrderCount === 0) {
+            try {
+              await broker.setLeverage(symbol, 20);
+              await broker.rules(symbol, { refresh: true });
+              leverageReady.add(symbol);
+            } catch { console.error('Major leverage restore failed for ' + symbol); }
+          }
+        }
+      }
     } catch (error) {
+      nextMajorEntryAttemptAt = Date.now() + 5000;
       console.error('random_entry_error ' + String(error?.message ?? error));
     } finally {
       checkingSchedule = false;
@@ -589,14 +797,29 @@ try {
     const bb = Object.values(feeds).reduce((sum, f) => sum + f.binanceBook, 0);
     console.error('hb binanceFrames=' + b + ' binanceBookFrames=' + bb + ' lbankFrames=' + l +
       ' elapsedMs=' + (Date.now() - started));
-    void durable.append({ event: 'feed_health', cycleSignals:cycleSignalRef?.stats,
-      symbols: Object.fromEntries(symbols.map(symbol => [symbol, feedDiagnostics(symbol)])) })
+    void durable.append({ event: 'feed_health', signalStats: strategy.signals.stats,
+      entrySchedule: entryScheduleStatus(Date.now(), entryOverride),
+      heapUsedBytes: process.memoryUsage().heapUsed,
+      capture: { pairs: capturePairCount, ...capture.totals },
+      symbols: Object.fromEntries(symbols.map(symbol => [symbol, feedDiagnostics(symbol)])) }, { sync: false })
       .catch(error => console.error('feed health journal failed ' + error.message));
     loopDelay.reset();
   }, 30000);
   const deadline = maxSeconds > 0 ? started + maxSeconds * 1000 : Infinity;
-  while (!stop.signal.aborted && Date.now() < deadline) await new Promise(r => setTimeout(r, 250));
-  cycleSignalRef?.dispose();
+  if (!operatorDrain && process.connected) process.send('running');
+  let drainVerified = false;
+  while (!stop.signal.aborted && Date.now() < deadline) {
+    if (operatorDrain && !strategy.busy && !checkingSchedule && !rotationWork && pending.size === 0) {
+      const account = await broker.account(pairs[0].symbol).catch(() => null);
+      if (account?.flat === true && account.openOrderCount === 0) {
+        drainVerified = true;
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    } else {
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  }
   clearInterval(rotationTimer);
   await rotationWork;
   clearInterval(ruleRefreshTimer);
@@ -620,10 +843,12 @@ try {
   }
   if (finalAccount === null) failure = failure ?? 'final_account_unverified';
   else if (finalAccount.flat !== true || finalAccount.openOrderCount !== 0) failure = 'exposure_at_exit';
-  success = completedTrades > 0 && failure === null;
+  success = (completedTrades > 0 || drainVerified) && failure === null;
   if (!success && failure === null) failure = 'no_trade_before_deadline';
+  stop.abort();
   for (const t of socketTimers) clearTimeout(t);
   for (const ws of sockets) { try { ws.close(); } catch {} }
+  await capture.close();
   await Promise.allSettled([...pending]);
   const summary = { mode: 'live_multi_supervised', gate: 'removed_by_owner', startedAt: started,
     finishedAt: Date.now(), elapsedMs: Date.now() - started, pairs: symbols.length,
@@ -645,8 +870,10 @@ try {
   await lock.release();
   await transport.close();
   process.exitCode = success ? 0 : 1;
+  if (process.connected) process.disconnect();
 } catch (error) {
-  cycleSignalRef?.dispose();
+  stop.abort();
+  await capture?.close().catch(() => {});
   loopDelay.disable();
   clearInterval(rotationTimer);
   await rotationWork;
@@ -658,4 +885,5 @@ try {
   try { await lock.release(); } catch {}
   try { await transport.close(); } catch {}
   process.exitCode = 1;
+  if (process.connected) process.disconnect();
 }

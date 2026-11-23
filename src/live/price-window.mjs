@@ -1,17 +1,95 @@
-import {mkdir,writeFile} from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+const historyMs = 2500;
+const trimBatchMs = 500;
+
+function sameLevels(left, right) {
+  if (left === right) return true;
+  return left?.length === right?.length && left?.every(([price, size], index) =>
+    price === right[index][0] && size === right[index][1]);
+}
+
 export class PriceWindows {
- constructor(dir='price-windows'){this.dir=dir;this.rings=new Map();this.active=new Map();this.lastBook=new Map();}
- push(row){
-  if(row.venue==='lbank'){const key=JSON.stringify([row.bid,row.ask,row.bids,row.asks]);if(this.lastBook.get(row.symbol)===key)return;this.lastBook.set(row.symbol,key);}
-  let ring=this.rings.get(row.symbol)??[];ring=ring.filter(x=>x.receiptMs>=row.receiptMs-2500);ring.push(row);this.rings.set(row.symbol,ring);
-  for(const c of this.active.values())if(c.symbol===row.symbol&&row.receiptMs>=c.start&&row.receiptMs<=c.end)c.rows.push(row);
- }
- event(row){
-  const rootId=row.signal?.id??row.signalId;const id=row.event==='entry_retry_ready'?rootId+'-try-'+row.attemptNumber:rootId;const at=row.signal?.at?.wallMs??row.at?.wallMs??row.at;
-  if((row.event==='signal'||row.event==='random_entry_planned'||row.event==='entry_retry_ready')&&id&&!this.active.has(id)){
-   const symbol=row.signal?.symbol??row.symbol;const c={signalId:id,originalSignalId:rootId,symbol,anchor:at,start:at-1000,end:at+1500,basis:'local receipt time; exchange timestamps shown separately',rows:(this.rings.get(symbol)??[]).filter(x=>x.receiptMs>=at-1000&&x.receiptMs<=at+1500),events:[]};
-   this.active.set(id,c);setTimeout(()=>{this.active.delete(id);c.rows.sort((a,b)=>a.receiptMs-b.receiptMs);mkdir(this.dir,{recursive:true}).then(()=>writeFile(this.dir+'/'+id+'.json',JSON.stringify(c))).catch(e=>console.error('price window save failed',e.message));},1650);
+  constructor(dir = 'price-windows') {
+    this.dir = dir;
+    this.rings = new Map();
+    this.active = new Map();
+    this.activeBySymbol = new Map();
+    this.lastBook = new Map();
+    this.directoryReady = null;
   }
-  for(const c of this.active.values())if(c.originalSignalId===rootId&&at>=c.start&&at<=c.end)c.events.push({receiptMs:at,event:row.event,phase:row.phase,price:row.price,quantity:row.quantity});
- }
+
+  push(row) {
+    const { symbol, receiptMs } = row;
+    if (row.venue === 'lbank') {
+      const last = this.lastBook.get(symbol);
+      if (last && last.bid === row.bid && last.ask === row.ask &&
+          sameLevels(last.bids, row.bids) && sameLevels(last.asks, row.asks)) return;
+      this.lastBook.set(symbol, row);
+    }
+    let ring = this.rings.get(symbol);
+    if (!ring) {
+      ring = [];
+      this.rings.set(symbol, ring);
+    }
+    const cutoff = receiptMs - historyMs;
+    if (ring[0]?.receiptMs < cutoff - trimBatchMs) {
+      const keepFrom = ring.findIndex(sample => sample.receiptMs >= cutoff);
+      if (keepFrom < 0) ring.length = 0;
+      else if (keepFrom > 0) ring.splice(0, keepFrom);
+    }
+    ring.push(row);
+    const captures = this.activeBySymbol.get(symbol);
+    if (!captures) return;
+    for (const capture of captures) {
+      if (receiptMs >= capture.start && receiptMs <= capture.end) capture.rows.push(row);
+    }
+  }
+
+  event(row) {
+    const rootId = row.signal?.id ?? row.signalId;
+    const id = row.event === 'entry_retry_ready' ? rootId + '-try-' + row.attemptNumber : rootId;
+    const at = row.signal?.at?.wallMs ?? row.at?.wallMs ?? row.at;
+    if (['signal', 'random_entry_planned', 'entry_retry_ready'].includes(row.event) && id && !this.active.has(id)) {
+      const symbol = row.signal?.symbol ?? row.symbol;
+      const start = at - 1000;
+      const end = at + 1500;
+      const capture = { signalId: id, originalSignalId: rootId, symbol, anchor: at, start, end,
+        basis: 'local receipt time; exchange timestamps shown separately',
+        rows: (this.rings.get(symbol) ?? []).filter(sample => sample.receiptMs >= start && sample.receiptMs <= end),
+        events: [] };
+      this.active.set(id, capture);
+      let captures = this.activeBySymbol.get(symbol);
+      if (!captures) {
+        captures = new Set();
+        this.activeBySymbol.set(symbol, captures);
+      }
+      captures.add(capture);
+      setTimeout(() => void this.save(capture), 1650);
+    }
+    for (const capture of this.active.values()) {
+      if (capture.originalSignalId === rootId && at >= capture.start && at <= capture.end) {
+        capture.events.push({ receiptMs: at, event: row.event, phase: row.phase, price: row.price, quantity: row.quantity });
+      }
+    }
+  }
+
+  async save(capture) {
+    this.active.delete(capture.signalId);
+    const captures = this.activeBySymbol.get(capture.symbol);
+    captures.delete(capture);
+    if (!captures.size) this.activeBySymbol.delete(capture.symbol);
+    capture.rows.sort((a, b) => a.receiptMs - b.receiptMs);
+    try {
+      this.directoryReady ??= mkdir(this.dir, { recursive: true }).catch(error => {
+        this.directoryReady = null;
+        throw error;
+      });
+      await this.directoryReady;
+      await writeFile(join(this.dir, capture.signalId + '.json'), JSON.stringify(capture));
+    } catch (error) {
+      console.error('price window save failed', error.message);
+    }
+  }
 }

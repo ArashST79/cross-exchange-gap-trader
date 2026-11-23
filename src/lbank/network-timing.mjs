@@ -6,7 +6,8 @@ export class NetworkTiming {
    let u;try{u=new URL(p.request.url);}catch{return;}
    if(u.hostname!=='uuapi.rerrkvifj.com')return;
    if(this.active.size>=512)this.active.delete(this.active.keys().next().value);
-   this.active.set(p.requestId,{path:u.pathname,method:p.request.method,start:p.timestamp,wall_time_ms:p.wallTime*1000,type:p.type,redirect:!!p.redirectResponse});
+   this.active.set(p.requestId,{path:u.pathname,method:p.request.method,start:p.timestamp,wall_time_ms:p.wallTime*1000,type:p.type,redirect:!!p.redirectResponse,
+    requestId:p.requestId,preflightFor:p.initiator?.type==='preflight'?p.initiator.requestId:null});
   });
   c.on('Network.responseReceived',p=>{
    const r=this.active.get(p.requestId);if(!r)return;
@@ -21,4 +22,13 @@ export class NetworkTiming {
   c.on('Network.loadingFinished',p=>done(p,false));c.on('Network.loadingFailed',p=>done(p,true));
  }
  drain(){const rows=this.finished;this.finished=[];return rows;}
+ take(path,method,since){
+  const index=this.finished.findLastIndex(row=>row.path===path&&row.method===method&&
+    (!Number.isFinite(since)||row.wall_time_ms>=since-5));
+  if(index<0)return null;
+  const {requestId,preflightFor,...request}=this.finished.splice(index,1)[0];
+  const preflightIndex=this.finished.findLastIndex(row=>row.preflightFor===requestId&&row.method==='OPTIONS');
+  const preflight=preflightIndex<0?null:this.finished.splice(preflightIndex,1)[0];
+  return {...request,preflight_ms:preflight?.total_ms??null};
+ }
 }

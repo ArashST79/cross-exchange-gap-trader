@@ -36,12 +36,13 @@ function priceTable(data,order) {
   const markers=[{at:data.anchor,label:order.attemptNumber>1?'Retry entry decision.':'Bot detected the signal.',marker:'signal'}];
   if(order.triggerMode==='lbank_cycle'&&Number.isFinite(order.measurementStartAt)&&order.measurementStartAt>=data.start)markers.push({at:order.measurementStartAt,label:'LBank cycle starts · Binance baseline '+order.baselinePrice,marker:'baseline'});
   for(const event of order.timeline??[]){if(event.at<data.start||event.at>data.end||event.precision==='venue second')continue;
-    if(/^(Entry order dispatched|Order submission recorded|LBank acknowledged the entry|Bot confirmed the entry fill)/.test(event.label))markers.push({at:event.at,label:event.label,marker:eventTone(event.label)[0]});}
+    if(/^(Entry order dispatched|Order submission recorded|(?:LBank|Bitbase) acknowledged|Bot confirmed the entry fill)/.test(event.label))markers.push({at:event.at,label:event.label,marker:eventTone(event.label)[0]});}
   let index=0,binance=null,lbank=null;
-  for(const marker of markers.sort((a,b)=>a.at-b.at)){while(index<records.length&&records[index].receiptMs<=marker.at){const r=records[index++];if(r.venue==='binance')binance=r;if(r.venue==='lbank')lbank=r;}samples.push({...marker,binance,lbank});}
+  const venue = order.venue ?? 'LBank';
+  for(const marker of markers.sort((a,b)=>a.at-b.at)){while(index<records.length&&records[index].receiptMs<=marker.at){const r=records[index++];if(r.venue==='binance')binance=r;if(r.venue===venue.toLowerCase())lbank=r;}samples.push({...marker,binance,lbank});}
   samples.sort((a,b)=>a.at-b.at);
   const table=document.createElement('table');table.dataset.priceSamples='true';table.className='price-tape';const head=table.createTHead().insertRow();
-  for(const label of ['UTC · received','Δ signal','Binance trade','Move','LBank bid / ask','Quote age · B / L','Gap vs trade','Observation']){const th=document.createElement('th');th.textContent=label;head.append(th);}
+  for(const label of ['UTC · received','Δ signal','Binance trade','Move',venue+' bid / ask','Quote age','Gap vs trade','Observation']){const th=document.createElement('th');th.textContent=label;head.append(th);}
   const body=table.createTBody();let previousB=null,previousL=null;
   const direction=(value,previous)=>previous==null||value==null?['','']:value>previous?['price-up','↑']:value<previous?['price-down','↓']:['price-flat','→'];
   for(const sample of samples){const tr=body.insertRow();if(sample.marker)tr.className='tape-event tape-'+sample.marker;
@@ -51,9 +52,9 @@ function priceTable(data,order) {
     const bp=tr.insertCell();bp.className=bc;bp.textContent=b?ba+' '+b.price:'—';
     const move=tr.insertCell();move.className=bc;move.textContent=b&&previousB?((b.price/previousB-1)*10000).toFixed(2)+' bps':'—';
     const lp=tr.insertCell();lp.className=lc;lp.textContent=l?la+' '+l.bid+' / '+l.ask:'—';
-    const ages=tr.insertCell();ages.textContent=(b?Math.round(sample.at-b.receiptMs):'—')+' / '+(l?Math.round(sample.at-l.receiptMs):'—')+' ms';if((b&&sample.at-b.receiptMs>100)||(l&&sample.at-l.receiptMs>500))ages.className='quote-aged';
+    const ages=tr.insertCell();ages.textContent=(b?Math.round(sample.at-b.receiptMs):'—')+' / '+(l?Math.round(sample.at-l.receiptMs):'—')+' ms';if((b&&sample.at-b.receiptMs>100)||(l&&sample.at-l.receiptMs>(venue==='Bitbase'?2000:500)))ages.className='quote-aged';
     const gap=b&&l?(order.side==='sell'?l.bid/b.price-1:b.price/l.ask-1)*10000:null;tr.insertCell().textContent=gap==null?'—':gap.toFixed(2)+' bps';
-    const observation=tr.insertCell();if(sample.marker){const badge=document.createElement('strong');badge.className='event-badge '+sample.marker;badge.textContent=sample.marker==='baseline'?'◆ BASELINE':sample.marker==='signal'?(order.attemptNumber>1?'◆ RETRY':'◆ SIGNAL'):eventTone(sample.label)[1];observation.append(badge);const text=document.createElement('span');text.textContent=sample.label;observation.append(text);}else observation.textContent=sample.label.replace('Binance sample','Binance observation').replace('LBank book change','◆ LBank book update');
+    const observation=tr.insertCell();if(sample.marker){const badge=document.createElement('strong');badge.className='event-badge '+sample.marker;badge.textContent=sample.marker==='baseline'?'◆ BASELINE':sample.marker==='signal'?(order.attemptNumber>1?'◆ RETRY':'◆ SIGNAL'):eventTone(sample.label)[1];observation.append(badge);const text=document.createElement('span');text.textContent=sample.label;observation.append(text);}else observation.textContent=sample.label.replace('Binance sample','Binance observation').replace('Venue book change','◆ '+venue+' book update');
     if(b)previousB=b.price;if(l)previousL=(l.bid+l.ask)/2;
   }
   return table;
@@ -70,13 +71,16 @@ function distributedPrices(data) {
     add(trades.reduce((a,b)=>a.price<=b.price?a:b),'Binance low');add(trades.reduce((a,b)=>a.price>=b.price?a:b),'Binance high');
     add(trades.reduce((a,b)=>Math.abs(a.receiptMs-data.anchor)<=Math.abs(b.receiptMs-data.anchor)?a:b),'Near signal');
   }
-  for(const r of rows)if(r.venue==='lbank')add(r,'LBank book change');
+  for(const r of rows)if(r.venue!=='binance')add(r,'Venue book change');
   const result=[];let binance=null,lbank=null;
-  for(const r of rows){if(r.venue==='binance'&&Number.isFinite(r.price))binance=r;if(r.venue==='lbank')lbank=r;if(chosen.has(r))result.push({at:r.receiptMs,binance,lbank,label:chosen.get(r).join(' · ')});}
+  for(const r of rows){if(r.venue==='binance'&&Number.isFinite(r.price))binance=r;if(r.venue!=='binance')lbank=r;if(chosen.has(r))result.push({at:r.receiptMs,binance,lbank,label:chosen.get(r).join(' · ')});}
   return result;
 }
 
 const $ = id => document.getElementById(id);
+const managedVenue = document.body.dataset.tradingVenue ?? 'LBank';
+const isBitbase = managedVenue === 'Bitbase';
+const runnerEndpoint = isBitbase ? '/api/bitbase-runner' : '/api/lbank-runner';
 const count = new Intl.NumberFormat('en-US');
 const time = new Intl.DateTimeFormat('en-GB', {
   month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'UTC',
@@ -87,7 +91,9 @@ const utcClock = value => new Date(value).toISOString().slice(11,19);
 const entrySource = row => (row.source === 'scheduled'||row.strategy === 'scheduled')
   ? 'Scheduled' + (row.orderKind ? ' · ' + ({ market: 'Market', ioc: 'IOC limit', gtc: 'GTC limit' }[row.orderKind] ?? row.orderKind) : '')
   : row.source === 'binance_jump' ? 'Binance jump' : 'Gap signal';
-const triggerLabel = row => row.triggerMode==='lbank_cycle' ? '≥80 bps / LBank cycle' : row.triggerWindowMs != null
+let currentLbankGap;
+const triggerLabel = row => row.triggerMode === 'confirmed_binance_jump' ? '≥' + (row.triggerThresholdBps ?? 80) + ' bps / confirmed Binance jump'
+  : row.triggerMode==='lbank_cycle' ? '≥80 bps / LBank cycle' : row.triggerWindowMs != null
   ? row.triggerThresholdBps + ' bps / ' + row.triggerWindowMs + ' ms' : '—';
 const values = (rows, key) => rows.map(row => row[key]).filter(Number.isFinite).sort((a,b) => a-b);
 const quantile = (sorted, fraction) => {
@@ -99,6 +105,12 @@ const labels = {
   quote_gate: 'Initial quote did not qualify', pre_dispatch_gate: 'Pre-dispatch gap too small',
   quote_not_usable: 'Price feed missing or stale', no_book: 'Missing execution book',
   signal_stale: 'Signal too old', reserving: 'Another signal is being handled',
+  cycle_target_missed: 'Missed the cycle dispatch deadline',
+  cycle_advanced_before_send: 'A new LBank book cycle began before dispatch',
+  cycle_timer_late: 'Cycle dispatch timer ran too late',
+  schedule_idle: 'New entries paused during idle hours',
+  manual_close: 'Manually closed',
+  close_source_unverified: 'Close source unverified',
   attempt_gap: 'Minimum time between attempts', global_cooldown: 'Global cooldown',
   pair_cooldown: 'Pair cooldown', size_below_min: 'Below venue minimum size',
   busy: 'Order or position in progress', max_trades: 'Trade limit reached',
@@ -148,14 +160,21 @@ function status(latest) {
 }
 
 function renderLbankSchedule(schedule, showLbank) {
-  $('scheduledPanel').hidden = !schedule || !showLbank;
-  if (!schedule || !showLbank) return;
-  const now = Date.now();
-  set('scheduledWindow', utcClock(schedule.windowStart).slice(0,5) + '–' +
-    utcClock(schedule.windowEnd).slice(0,5) + ' UTC · One attempt per window');
-  set('scheduledTime', 'Selected time ' + utcClock(schedule.at) + ' UTC');
-  set('scheduledStatus', schedule.attempted ? 'Slot used' : now >= schedule.windowEnd
-    ? 'Window ended' : now >= schedule.at ? 'Due · awaiting eligibility' : 'Scheduled');
+  $('scheduledPanel').hidden = !showLbank;
+  if (!showLbank) return;
+  if (schedule?.kind !== 'order-cycle') {
+    set('scheduledWindow', 'Order countdown starts with the updated runner');
+    set('scheduledTime', '');
+    set('scheduledStatus', 'Runner restart required');
+    return;
+  }
+  const next = schedule.pending[0];
+  const ordersLeft = next?.ordersRemaining || schedule.ordersPerMajor + (schedule.extraOrders ?? 0) - schedule.count;
+  set('scheduledWindow', ordersLeft + ' gap ' + (ordersLeft === 1 ? 'order' : 'orders') +
+    (next && !next.ordersRemaining ? ' left to queue another entry' : ' left'));
+  set('scheduledTime', next && !next.ordersRemaining ? 'Next eligible at ' + utcClock(next.at) + ' UTC' : '');
+  set('scheduledStatus', next?.ordersRemaining ? 'Entry deferred' :
+    next ? (Date.now() >= next.at ? 'Due · awaiting eligibility' : 'Entry queued') : 'Counting orders');
 }
 
 function metric(id, detailId, rows, field, unit, digits, label) {
@@ -217,14 +236,16 @@ function draw() {
   const y = value => pad.top + (max - value) / (max - min) * plot;
   const x = index => pad.left + (rows.length === 1 ? .5 : index / (rows.length - 1)) * (width - pad.left - pad.right);
   ctx.font = '11px "Segoe UI", sans-serif';
-  ctx.fillStyle = '#9aadaa';
+  const theme = getComputedStyle(document.documentElement);
+  const chartMuted = theme.getPropertyValue('--muted').trim() || '#9aadaa';
+  ctx.fillStyle = chartMuted;
   for (let index = 0; index <= 4; index++) {
     const value = min + (max - min) * index / 4;
-    ctx.strokeStyle = '#2f4540';
+    ctx.strokeStyle = theme.getPropertyValue('--chart-grid').trim() || '#2f4540';
     ctx.beginPath(); ctx.moveTo(pad.left,y(value)); ctx.lineTo(width-pad.right,y(value)); ctx.stroke();
     ctx.textAlign = 'right'; ctx.fillText(value.toFixed(0),pad.left-8,y(value)+3);
   }
-  for (const [key,color] of [['gapBps','#93a8bd'],['captureBps','#8deec7']]) {
+  for (const [key,color] of [['gapBps','#93a8bd'],['captureBps',theme.getPropertyValue('--teal').trim() || '#8deec7']]) {
     let previous = false;
     ctx.strokeStyle = color; ctx.lineWidth = 1.45; ctx.beginPath();
     rows.forEach((row,index) => {
@@ -241,7 +262,7 @@ function draw() {
       dots.push({ x:x(index), y:y(row[key]), row });
     });
   }
-  ctx.fillStyle = '#9aadaa'; ctx.textAlign = 'left'; ctx.fillText(date(rows[0].at),pad.left,height-7);
+  ctx.fillStyle = chartMuted; ctx.textAlign = 'left'; ctx.fillText(date(rows[0].at),pad.left,height-7);
   if (rows.length > 1) { ctx.textAlign = 'right'; ctx.fillText(date(rows.at(-1).at),width-pad.right,height-7); }
 }
 
@@ -345,6 +366,15 @@ function details(row) {
     assessment.textContent = entry + ' ' + outcome;
   }
   const siblings=row.attempts??[row];
+  const venueFills = siblings.flatMap(attempt => attempt.venueFills ?? []);
+  const fillLines = phase => venueFills.filter(fill => fill.phase === phase).map(fill => {
+    const time = Number.isFinite(fill.executionMs)
+      ? new Date(fill.executionMs).toISOString().slice(11, fill.precision === 'second' ? 19 : 23) + ' UTC'
+      : 'Exchange time unavailable';
+    return [venue + (phase === 'entry' ? ' entry fill' : ' exit fill'),
+      time + ' · price ' + formatPrice(fill.price) +
+      (Number.isFinite(fill.quantity) ? ' · qty ' + fill.quantity : '')];
+  });
   const attemptTable=document.createElement('table');attemptTable.className='attempt-overview';
   const attemptHead=attemptTable.createTHead().insertRow();
   for(const label of ['Attempt','Time UTC','Status','Submitted limit','Signal → sent','Order ACK','Cancel audit']){const th=document.createElement('th');th.textContent=label;attemptHead.append(th);}
@@ -352,7 +382,7 @@ function details(row) {
   for(const attempt of siblings){const tr=attemptBody.insertRow();for(const value of ['Try '+(attempt.attemptNumber??1),new Date(attempt.at).toISOString().slice(11,23),attempt.status,attempt.requested??'—',format(attempt.preSendMs,' ms',1),format(attempt.httpMs,' ms',1),attempt.cancelAckPending?'ACK accepted · final check pending':attempt.flatConfirmed?'Flat confirmed':'—'])tr.insertCell().textContent=value;}
   const attemptScroll=document.createElement('div');attemptScroll.className='attempt-overview-scroll';attemptScroll.append(attemptTable);assessment.append(attemptScroll);
   const overview=document.createElement('div');overview.className='detail-summary';
-  for(const [label,value] of [['Trigger',triggerLabel(row)],['Signal → sent',format(row.preSendMs,' ms',2)],['Order round trip',format(row.httpMs,' ms',2)],['Exit',row.closeReason?reason(row.closeReason):row.status]]){const item=document.createElement('div');const key=document.createElement('span');key.textContent=label;const val=document.createElement('strong');val.textContent=value;item.append(key,val);overview.append(item);}assessment.append(overview);
+  for(const [label,value] of [['Trigger',triggerLabel(row)],['Signal → dispatch',format(row.preSendMs,' ms',2)],['Order round trip',format(row.httpMs,' ms',2)],['Exit',row.closeReason?reason(row.closeReason):row.status]]){const item=document.createElement('div');const key=document.createElement('span');key.textContent=label;const val=document.createElement('strong');val.textContent=value;item.append(key,val);overview.append(item);}assessment.append(overview);
   const exitReason = row.closeReason || positionClosed(row) ? closeReasonLabel(row.closeReason) : '—';
   const costs = row.economics ?? {};
   const afterFees = costs.netReturnBps != null ? format(costs.netReturnBps,' bps')
@@ -360,19 +390,37 @@ function details(row) {
   const fees = costs.feeCostBps != null ? format(costs.feeCostBps,' bps')
     : costs.estimatedFeeCostBps != null ? format(costs.estimatedFeeCostBps,' bps') + ' estimated' : 'Unknown';
   const latency = row.executionTiming ?? {};
+  const captureRef = row.captureReference;
+  const exchangeTime = ms => Number.isFinite(ms) ? new Date(ms).toISOString().slice(11, 23) + ' UTC' : '—';
   const range = bounds => bounds?.length === 2 ? bounds[0] + '–' + bounds[1] + ' ms' : 'Unknown';
   const groups = [
     ['Entry gap', [
       ['Gap at decision', format(row.gapBps,' bps')],
-      ['Gap retained', format(row.captureBps,' bps') + (row.capturePct == null ? '' : ' · ' + format(row.capturePct,'%'))],
+      [venue === 'LBank' || venue === 'Bitbase' ? 'Estimated captured gap' : 'Gap retained',
+        format(row.captureBps,' bps') + (row.capturePct == null ? '' : ' · ' + format(row.capturePct,'%'))],
+      ...(venue === 'LBank' || venue === 'Bitbase' ? [
+        [venue + ' order acknowledgement', exchangeTime(row.ackAt ?? captureRef?.ackAt)],
+        ['Binance trade at acknowledgement', formatPrice(captureRef?.binancePrice)],
+        ['Binance trade · exchange time', exchangeTime(captureRef?.binanceExchangeMs)],
+      ] : []),
       ['Reference price at decision', formatPrice(row.binanceDecisionPrice)],
       [venue + ' at decision', formatPrice(row.touch)],
-      [venue + ' entry fill', row.fillPriceVerified ? formatPrice(row.fillPrice) :
-        row.basket != null ? formatPrice(row.fillPrice) + ' simulated' : 'Unverified'],
+      ...(venueFills.some(fill => fill.phase === 'entry') ? fillLines('entry') : [
+        [venue + ' entry fill', row.fillPriceVerified ? formatPrice(row.fillPrice) :
+          row.basket != null ? formatPrice(row.fillPrice) + ' simulated' : 'Unverified'],
+      ]),
       ['Entry slippage',format(row.slippageBps,' bps')],
+      ...(venue === 'Bitbase' ? [
+        ['Requested contracts', row.requestedQuantity ?? '—'],
+        ['Filled contracts', row.quantity ?? '—'],
+        ['Initial margin budget', format(row.marginBudget, ' USDT', 2)],
+        ['Estimated initial margin', format(row.estimatedMargin, ' USDT', 2)],
+        ['Sizing leverage', format(row.sizingLeverage, '×', 0)],
+      ] : []),
     ]],
     ['Trade outcome', [
       ['Exit reason',exitReason],
+      ...fillLines('exit'),
       ['Exit policy',row.exitPolicy ?? '—'],
       ['Selected hold',format(row.plannedHoldMs / 1000,' seconds',1)],
       [venue + ' exit fill',formatPrice(row.closePrice)],
@@ -387,10 +435,25 @@ function details(row) {
       ['Reported close commission',format(costs.closeCommissionUsdt ?? row.closeFee,' USDT',4)],
     ]],
     ['Execution evidence', [
+      ...(row.entryWire ? [
+        ['Dispatch → browser transport', format(row.entryWire.dispatchToTransportMs,' ms',2)],
+        ['Durable write before send', format(row.entryWire.preSendJournalMs,' ms',2)],
+        ['Dispatch → HTTP send (estimate)', format(row.entryWire.dispatchToSendMs,' ms',2)],
+        ['Chrome request → HTTP send', format(row.entryWire.browserRequestToSendMs,' ms',2)],
+        ['Matched CORS preflight', format(row.entryWire.browserPreflightMs,' ms',2)],
+        ['Browser transport → fetch', format(row.entryWire.transportToFetchMs,' ms',2)],
+        ['Fetch → Chrome request', format(row.entryWire.fetchToBrowserRequestMs,' ms',2)],
+        ['Chrome signing', format(row.entryWire.signToFetchMs,' ms',2)],
+        ['HTTP send → first response headers', format(row.entryWire.sendToHeadersMs,' ms',2)],
+        ...(venue === 'Bitbase' ? [
+          ['Chrome request → response headers', format(row.entryWire.requestToHeadersMs,' ms',2)],
+          ['Response headers → acknowledgement', format(row.entryWire.headersToAckMs,' ms',2)],
+        ] : []),
+      ] : []),
       ['Entry source',entrySource(row)],
       ['Trigger rule',triggerLabel(row)],
       ['Entry attempt',(row.attemptNumber??1)+' / '+(row.maxAttempts??1)],
-      ['Cancellation audit',row.cancelAckPending?'Cancel ACK accepted; final result pending':'—'],
+      ['Cancellation audit',row.cancelAudit ?? (row.cancelAckPending?'Cancel ACK accepted; final result pending':'—')],
       ['Retry stop reason',row.retryStopReason?reason(row.retryStopReason):'—'],
       ['Current retry rule',row.maxAttempts>1?'Fixed first-cycle Binance baseline · move ≥80 bps · gap ≥30 bps':'—'],
       ['Cycle wait',format(row.cycleTiming?.waitMs,' ms',1)],
@@ -406,7 +469,7 @@ function details(row) {
       ['Cycle measurement starts UTC',row.measurementStartAt?new Date(row.measurementStartAt).toISOString().slice(11,23):'—'],
       ['Cycle decision UTC',row.measurementEndAt?new Date(row.measurementEndAt).toISOString().slice(11,23):'—'],
       ['Binance signal price',Number.isFinite(row.signalPrice) ? String(row.signalPrice) : '—'],
-      ['Limit-price anchor',row.entryRevalidation ? 'LBank current bid/ask' : row.source==='binance_jump' ? 'Binance original signal' : '—'],
+      ['Limit-price anchor',row.entryRevalidation ? venue + ' current bid/ask' : row.source==='binance_jump' ? 'Binance original signal' : '—'],
       ['Entry price concession',row.entryRevalidation ? format(row.entryRevalidation.offsetBps,' bps',2) : row.source==='binance_jump' ? format(Math.abs(row.moveBps)/2,' bps',2) : '—'],
       ['Executable gap at final check',format(row.entryRevalidation?.gapBps,' bps',2)],
       ['Gap retained at submitted limit',format(row.entryRevalidation?.retainedGapBps,' bps',2)],
@@ -470,7 +533,7 @@ function loadAttemptPrices(prices,row,content) {
     const data=await response.json();
     prices.querySelector('h4').textContent='Try '+(row.attemptNumber??1)+' · Prices · '+(row.attemptNumber>1?'retry':'signal')+' −'+((data.anchor-data.start)/1000)+' seconds to +'+((data.end-data.anchor)/1000)+' seconds';
     const note=document.createElement('p');
-    note.textContent='Binance observations spaced across the full recorded window, plus price extremes and every recorded LBank book change. Prices are the latest received at that row; age shows how old each quote is. Missing prices stay blank. Arrows show price direction, not profit. Move is versus the preceding displayed Binance price. Gap vs trade is indicative; entry gates use executable books.';
+    note.textContent='The tape samples Binance trades across the window and shows every recorded '+(row.venue??'venue')+' book change. Age shows how old each quote was. The displayed trade gap is indicative; entry checks use executable books.';
     const legend=document.createElement('div');legend.className='tape-legend';
     for(const [label,kind] of [['↑ Price up','price-up'],['↓ Price down','price-down'],['◆ Signal','signal'],['➜ Sent','dispatch'],['✓ Acknowledged','ack']]){const item=document.createElement('span');item.className=kind;item.textContent=label;legend.append(item);}
     const table=priceTable(data,row);
@@ -485,7 +548,7 @@ function loadAttemptPrices(prices,row,content) {
 function table(rows) {
   const orders = tab === 'attempts';
   const keys = orders
-    ? ['Time (UTC)','Pair','Side','Order status','Decision gap','Gap captured','Trade return',
+    ? ['Time (UTC)','Pair','Side','Order status','Decision gap','Captured gap (est.)','Trade return',
       'Signal → dispatch','HTTP round trip','Fill observed','Close reason','Entry source','Trigger','Attempts']
     : ['Time (UTC)','Pair','Side','Reference move','Gap','Spread','Outcome','Trigger'];
   const head = document.createElement('tr');
@@ -498,8 +561,9 @@ function table(rows) {
     const tr = document.createElement('tr');
     if (orders) { tr.dataset.index = index; tr.tabIndex = 0; }
     const side = row.side?.toUpperCase() ?? '—';
+    const skipReason = row.status === 'skipped' ? row.reasons?.map(reason).join(', ') : '';
     const cells = orders
-      ? [date(row.at),row.symbol,side,row.status,
+      ? [date(row.at),row.symbol,side,skipReason ? 'Skipped · ' + skipReason : row.status,
         format(row.gapBps,' bps'),format(row.captureBps,' bps'),
         format(row.tradeMoveBps,' bps'),format(row.preSendMs,' ms',2),format(row.httpMs,' ms',0),
         format(row.fillObservedMs,' ms',0),closedPosition(row) ? reason(row.closeReason ?? 'reason_unavailable') : '—',
@@ -539,6 +603,12 @@ function renderSchedule(slot) {
 }
 
 function render() {
+  const balance = snapshot.sessions.reduce((latest, session) => {
+    const reading = session.marginBalance;
+    return reading && (!latest || reading.at > latest.at) ? reading : latest;
+  }, null);
+  set('lbankMarginBalance', balance ? format(balance.usdt, ' USDT', 4) : '—');
+  set('lbankMarginReadAt', balance ? 'Last read ' + utcClock(balance.at) + ' UTC' : 'No recorded balance');
   if (!snapshot) { status(null); return; }
   const venueFilter = $('filterVenue');
   const venueName = venueFilter.value;
@@ -553,7 +623,12 @@ function render() {
   const sessionIds = new Set(sessions.map(session => session.id));
   const latest = sessions[0];
   status(latest);
-  renderLbankSchedule(snapshot.schedule, sessions.some(session => session.venue === 'LBank' && session.mode === 'live'));
+  renderLbankSchedule(snapshot.schedule, sessions.some(session => session.venue === managedVenue && session.mode === 'live'));
+  if (isBitbase) {
+    $('deferMajor').hidden = true;
+    $('majorSettings').hidden = true;
+    $('majorSettings').style.display = 'none';
+  }
   const pairs = [...new Set([...sessions.flatMap(s => s.symbols),
     ...snapshot.signals.filter(row => sessionIds.has(row.session)).map(row => row.symbol)])].filter(Boolean).sort();
   const select = $('filterSymbol');
@@ -580,7 +655,9 @@ function render() {
   const trigger = $('filterTrigger').value;
   const include = row => sessionIds.has(row.session) && (select.value === 'all' || row.symbol === select.value) &&
     (strategy.value === 'all' || (row.strategy ?? 'gap') === strategy.value) &&
-    (trigger === 'all' || (trigger==='cycle'?row.triggerMode==='lbank_cycle':row.triggerMode!=='lbank_cycle'&&String(row.triggerWindowMs)===trigger)) &&
+    (trigger === 'all' || (trigger === 'confirmed' ? row.triggerMode === 'confirmed_binance_jump'
+      : trigger === 'cycle' ? row.triggerMode === 'lbank_cycle'
+      : !row.triggerMode && String(row.triggerWindowMs) === trigger)) &&
     (window === 'all' || (window === 'current' && row.session === latest?.id) ||
       (window === 'hour' && row.at >= Date.now()-3600000));
   const signals = snapshot.signals.filter(include);
@@ -618,6 +695,11 @@ function render() {
     row => triggerLabel(row) + ' · ' + (row.opened && !closedPosition(row) ? 'Position opened' : reason(row.status)));
   if (jumpSignals.length) set('strategy','Binance jump · 80 bps / 100 ms · 120 bps / 200 ms · 160 bps / 300 ms' + (jumpSignals.some(r=>r.entryPolicy==='jump_gap_lbank') ? ' · Gap ≥30 bps · LBank-priced limits' : ''));
   if(latest?.signalMode==='lbank_cycle')set('strategy','Binance move ≥80 bps per LBank cycle · decide 200 ms before next update · Gap ≥30 bps');
+  if (latest?.signalMode === 'confirmed_binance_jump') {
+    const count = latest.signalConfirmations ?? 3;
+    set('strategy', 'Binance move ≥' + (currentLbankGap ?? latest.signalThresholdBps ?? 80) +
+      ' bps · ' + (count === 1 ? 'First qualifying trade' : count + ' qualifying trades') + ' · Gap ≥30 bps');
+  }
   distribution('closeReasons', attempts.filter(closedPosition), row => reason(row.closeReason ?? 'reason_unavailable'));
   distribution('orderOutcomes', attempts, row => row.opened && !closedPosition(row) ? 'Position opened' : reason(row.status));
   $('orderFilter').hidden = tab !== 'attempts';
@@ -678,3 +760,142 @@ const poll = async () => {
   setTimeout(poll,4000);
 };
 poll();
+const startLbankButton = document.querySelector('#startLbank');
+const stopLbankButton = document.querySelector('#stopLbank');
+const restartLbankButton = document.querySelector('#restartLbank');
+const cancelLbankStart = document.querySelector('#cancelLbankStart');
+const lbankRunnerStatus = document.querySelector('#lbankRunnerStatus');
+let lbankStartConfirmed = false;
+let lbankStartPending = false;
+let lbankStartError = '';
+let lbankRestartConfirmed = false;
+const torontoSwitchTime = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Toronto', weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+});
+const hoursActive = document.querySelector('#hoursActive');
+const hoursIdle = document.querySelector('#hoursIdle');
+const hoursScheduled = document.querySelector('#hoursScheduled');
+
+function renderEntryHours(schedule, canSetHours = false) {
+  const mode = document.querySelector('#entryHoursMode');
+  const next = document.querySelector('#entryHoursNext');
+  const known = typeof schedule?.active === 'boolean' && Number.isFinite(schedule.nextAt);
+  mode.classList.toggle('good', known && schedule.active);
+  mode.textContent = !known ? 'Trading hours unavailable' :
+    (schedule.overridden ? 'Manual' : 'Schedule') + (schedule.active ? ' active' : ' idle');
+  next.textContent = known ? (schedule.active ? 'Idle' : 'Active') + ' at ' +
+    torontoSwitchTime.format(schedule.nextAt) + ' · Toronto' : '';
+  hoursActive.disabled = !known || !canSetHours || lbankStartPending || schedule.active;
+  hoursIdle.disabled = !known || !canSetHours || lbankStartPending || !schedule.active;
+  hoursScheduled.hidden = !canSetHours || !schedule?.overridden;
+  hoursScheduled.disabled = lbankStartPending;
+}
+
+function resetLbankConfirmation() {
+  lbankStartConfirmed = false;
+  lbankRestartConfirmed = false;
+  startLbankButton.textContent = 'Start live ' + managedVenue + ' bot';
+  restartLbankButton.textContent = 'Restart';
+  cancelLbankStart.hidden = true;
+}
+
+async function refreshLbankRunner() {
+  try {
+    const response = await fetch(runnerEndpoint);
+    const state = await response.json();
+    currentLbankGap = state.gapThreshold;
+    const gapInput = $('lbankGap');
+    if (!gapInput.value && Number.isFinite(currentLbankGap)) gapInput.value = currentLbankGap;
+    set('lbankGapCurrent', Number.isFinite(currentLbankGap) ? 'Current: ' + currentLbankGap + ' bps' : '');
+    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'majorLeverage', 'applyMajorSettings']) $(id).disabled =
+      !state.canChangeControls || lbankStartPending;
+    if (state.majorSettings) {
+      if (!$('majorCount').value) $('majorCount').value = state.majorSettings.ordersPerMajor ?? 10;
+      if (!$('majorLeverage').value) $('majorLeverage').value = state.majorSettings.majorLeverage ?? 20;
+      set('majorSettingsCurrent', (state.majorSettings.ordersPerMajor ?? 10) + ' orders · ' +
+        (state.majorSettings.majorLeverage ?? 20) + '× currently applied');
+    }
+    renderEntryHours(state.entrySchedule, state.canSetHours);
+    startLbankButton.disabled = lbankStartPending || !state.canStart;
+    stopLbankButton.disabled = lbankStartPending || !state.canStop;
+    restartLbankButton.disabled = lbankStartPending || !state.canStop;
+    if ((lbankStartConfirmed && !state.canStart) || (lbankRestartConfirmed && !state.canStop)) resetLbankConfirmation();
+    if (!lbankStartConfirmed && !lbankRestartConfirmed && !lbankStartPending) {
+      lbankRunnerStatus.textContent = lbankStartError || state.status;
+    }
+  } catch {
+    renderEntryHours(null);
+    startLbankButton.disabled = true;
+    stopLbankButton.disabled = true;
+    restartLbankButton.disabled = true;
+    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'majorLeverage', 'applyMajorSettings']) $(id).disabled = true;
+    lbankRunnerStatus.textContent = 'Live runner status unavailable';
+  }
+}
+
+async function sendLbankAction(action, threshold, leverage) {
+  lbankStartError = '';
+  resetLbankConfirmation();
+  lbankStartPending = true;
+  startLbankButton.disabled = true;
+  stopLbankButton.disabled = true;
+  restartLbankButton.disabled = true;
+  hoursActive.disabled = true;
+  hoursIdle.disabled = true;
+  hoursScheduled.disabled = true;
+  for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'majorLeverage', 'applyMajorSettings']) $(id).disabled = true;
+  lbankRunnerStatus.textContent = 'Sending request…';
+  try {
+    const headers = { [isBitbase ? 'X-Bitbase-Action' : 'X-LBank-Action']: action };
+    if (action === 'set-major') {
+      headers['X-LBank-Major-Count'] = String(threshold);
+      headers['X-LBank-Major-Leverage'] = String(leverage);
+    } else if (threshold !== undefined) headers['X-LBank-Gap-Bps'] = String(threshold);
+    const response = await fetch(runnerEndpoint, { method: 'POST', headers });
+    if (!response.ok) lbankStartError = (await response.json()).status || 'Request rejected';
+  } catch {
+    lbankStartError = 'Could not send the runner request';
+  } finally {
+    lbankStartPending = false;
+    await refreshLbankRunner();
+  }
+}
+
+$('lbankGapForm').addEventListener('submit', event => {
+  event.preventDefault();
+  const threshold = $('lbankGap').valueAsNumber;
+  if (threshold > 0) void sendLbankAction('set-gap', threshold);
+});
+$('deferMajor').addEventListener('click', () => void sendLbankAction('defer-major'));
+$('majorSettings').addEventListener('submit', event => {
+  event.preventDefault();
+  void sendLbankAction('set-major', $('majorCount').valueAsNumber, $('majorLeverage').valueAsNumber);
+});
+
+startLbankButton.addEventListener('click', () => {
+  if (lbankStartConfirmed) return void sendLbankAction('start-live');
+  lbankStartConfirmed = true;
+  startLbankButton.textContent = 'Confirm live start';
+  cancelLbankStart.hidden = false;
+  lbankRunnerStatus.textContent = isBitbase ? 'This can place real Bitbase futures orders.' :
+    'This can change leverage and place real futures orders on the signed-in account.';
+});
+stopLbankButton.addEventListener('click', () => void sendLbankAction('stop-live'));
+hoursActive.addEventListener('click', () => void sendLbankAction('hours-active'));
+hoursIdle.addEventListener('click', () => void sendLbankAction('hours-idle'));
+hoursScheduled.addEventListener('click', () => void sendLbankAction('hours-scheduled'));
+restartLbankButton.addEventListener('click', () => {
+  if (lbankRestartConfirmed) return void sendLbankAction('restart-live');
+  lbankRestartConfirmed = true;
+  restartLbankButton.textContent = 'Confirm restart';
+  cancelLbankStart.hidden = false;
+  lbankRunnerStatus.textContent = isBitbase ? 'The bot will wait until flat, then restart the live runner.' :
+    'The bot will wait until flat, then load the latest code and resume live trading.';
+});
+cancelLbankStart.addEventListener('click', () => {
+  resetLbankConfirmation();
+  void refreshLbankRunner();
+});
+
+void refreshLbankRunner();
+setInterval(refreshLbankRunner, 3000);

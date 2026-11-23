@@ -7,13 +7,17 @@
 const LIB = '../lbank/lbank-lib.mjs';
 
 const REQUEST_TIMEOUT_MS = Number(process.env.LIVE_REQUEST_TIMEOUT_MS ?? 8000);
+const ORDER_ACK_TIMEOUT_MS = 36_000;
+const ORDER_INSERT = '/cfd/cff/v1/SendOrderInsert';
 // LBank rate-limits its query endpoints; a 250 ms reconcile poll alone is enough
 // to earn 429s. Query calls are spaced, order submission never is.
 const QUERY_MIN_GAP_MS = Number(process.env.LIVE_QUERY_MIN_GAP_MS ?? 130);
 let lastQueryAt = 0;
 
-export async function createLbankTransport() {
-  const lib = await import(new URL(LIB, import.meta.url).href);
+export async function createLbankTransport({
+  library, requestTimeoutMs = REQUEST_TIMEOUT_MS, orderAckTimeoutMs = ORDER_ACK_TIMEOUT_MS,
+} = {}) {
+  const lib = library ?? await import(new URL(LIB, import.meta.url).href);
   return {
     async warm() { await lib.warmPage(); },
     async close() { try { await lib.closePage(); } catch { /* closing is best effort */ } },
@@ -34,6 +38,9 @@ export async function createLbankTransport() {
 
     async request({ path, method = 'GET', body = {}, gapMs = null }) {
       const isQuery = String(path).startsWith('/cfd/query/');
+      // Keep the original submission alive through the CDP command deadline.
+      // Without its reply, there is no verified venue ID to cancel.
+      const timeoutMs = method === 'POST' && path === ORDER_INSERT ? orderAckTimeoutMs : requestTimeoutMs;
       // Read-only queries retry; a submitted order never does, because a retry
       // could duplicate an order whose first attempt actually reached the venue.
       const maxAttempts = isQuery ? 4 : 1;
@@ -57,7 +64,7 @@ export async function createLbankTransport() {
           response = await Promise.race([
             lib.pageApi(path, method, body),
             new Promise((_, reject) => {
-              timer = setTimeout(() => reject(new Error('transport_request_timeout')), REQUEST_TIMEOUT_MS);
+              timer = setTimeout(() => reject(new Error('transport_request_timeout')), timeoutMs);
             }),
           ]);
         } catch (error) {
@@ -73,9 +80,7 @@ export async function createLbankTransport() {
             const retryable = response.status === 429 || response.status >= 500 ||
               (Number(parsed.code) === 429);
             if (!retryable || attempt === maxAttempts) {
-              const network = lib.takeNetworkTimings()
-                .filter(row => row.path === path.split('?')[0])
-                .at(-1) ?? null;
+              const network = lib.takeNetworkTiming(path.split('?')[0], method, response.timing?.fetch_started_wall_ms);
               return {
                 status: response.status,
                 code: parsed.code,

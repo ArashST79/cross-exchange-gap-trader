@@ -160,9 +160,14 @@ export class LbankFuturesBroker {
     return this.authorization;
   }
 
-  async rules(symbol, { refresh = false } = {}) {
+  cachedRules(symbol) {
     const cached = this.rulesCache.get(symbol);
-    if (!refresh && cached && this.now().wallMs - cached.at < this.ruleTtlMs) return cached.rules;
+    return cached && this.now().wallMs - cached.at < this.ruleTtlMs ? cached.rules : null;
+  }
+
+  async rules(symbol, { refresh = false } = {}) {
+    const cached = refresh ? null : this.cachedRules(symbol);
+    if (cached) return cached;
     const response = await this.transport.request({ path: RULES(this.venueSymbols.get(symbol) ?? symbol), method: 'GET' });
     const data = response?.code === 200 ? response.data : null;
     if (!data || typeof data !== 'object') throw new Error('rules_unavailable');
@@ -303,7 +308,10 @@ export class LbankFuturesBroker {
     if (typeof reduceOnly !== 'boolean') throw new GateError('reduce_only_flag_invalid');
     this.#assertOrderWithinLimits({ symbol, side, price, quantity, reduceOnly });
     const scheduled = SCHEDULED_ORDER_TYPES.get(orderKind);
-    if (orderKind !== undefined && (!scheduled || request.random !== true || reduceOnly)) {
+    const marketStop = orderKind === 'market' && reduceOnly && request.stopLoss === true &&
+      request.phase?.startsWith('close');
+    const entryIoc = orderKind === 'ioc' && request.phase === 'open' && !reduceOnly;
+    if (orderKind !== undefined && (!scheduled || (!marketStop && !entryIoc && (request.random !== true || reduceOnly)))) {
       throw new GateError('scheduled_order_kind_invalid');
     }
     if (scheduled && auth.grants.cancelOrders !== true) throw new GateError('authorization_cancel_not_granted');
@@ -326,6 +334,7 @@ export class LbankFuturesBroker {
       Volume: quantity,
       orderProportion: '0.0000',
     };
+    const journalStarted = this.now();
     await this.journal({ event: 'order_send_attempt', clientOrderId, phase: request.phase ?? null,
       symbol, side, reduceOnly, price, quantity, body, orderType: body.OrderType,
       orderPriceType: body.OrderPriceType, offsetFlag: body.OffsetFlag, direction: body.Direction,
@@ -343,6 +352,25 @@ export class LbankFuturesBroker {
     }
     const returned = this.now();
     const timing = timingOf(response, started, returned);
+    timing.wire.preSendJournalMs = started.monoMs - journalStarted.monoMs;
+    if (Number.isFinite(request.dispatch?.monoMs)) {
+      timing.wire.dispatchToTransportMs = started.monoMs - request.dispatch.monoMs;
+    }
+    const browserStart = response?.network?.wall_time_ms;
+    const browserToSend = response?.network?.phases?.request_event_to_send_ms;
+    const fetchStart = response?.timing?.fetch_started_wall_ms;
+    // Renderer and network timestamps can have different wall-clock offsets.
+    // Publish the split only when both timestamps fit within the measured handoff.
+    if (Number.isFinite(fetchStart) && Number.isFinite(started.wallMs) &&
+        Number.isFinite(browserStart) && started.wallMs <= fetchStart && fetchStart <= browserStart) {
+      timing.wire.transportToFetchMs = fetchStart - started.wallMs;
+      timing.wire.fetchToBrowserRequestMs = browserStart - fetchStart;
+    }
+    if (Number.isFinite(browserStart) && Number.isFinite(browserToSend) &&
+        Number.isFinite(request.dispatch?.wallMs)) {
+      const estimate = browserStart + browserToSend - request.dispatch.wallMs;
+      if (estimate >= 0) timing.wire.dispatchToSendMs = estimate;
+    }
     const accepted = response?.code === 200;
     const orderId = orderIdOf(response?.data) ?? orderIdOf(response?.data?.data);
     await this.journal({ event: 'order_send_returned', clientOrderId, ok: accepted && Boolean(orderId),
@@ -465,9 +493,33 @@ export class LbankFuturesBroker {
       const terminal=result.state==='canceled'||result.state==='filled';
       return {clientOrderId,terminal,remainingOpen:terminal?false:null,fills:result.fills??[],terminalReason:result.state,fillPriceSource:result.fillPriceSource??null,aggregate:result.aggregate===true,noExposure:result.noExposure===true};
     }
+    if (phase === 'open' && Number.isFinite(request.cancelAtMonoMs)) {
+      const remaining = request.cancelAtMonoMs - this.now().monoMs;
+      const options = { clientOrderId, requestedQuantity: quantity, symbol, phase };
+      if (remaining > 0) {
+        const deadline = this.sleep(remaining).then(() => null);
+        // A slow status lookup must not hold up cancellation of a known order.
+        const orders = await Promise.race([deadline, this.openOrders().catch(() => null)]);
+        if (orders) {
+          const row = orders.find(order => order.orderId === orderId);
+          if (!row) {
+            return this.#resolveAbsent(orderId, options);
+          } else if (row.remaining !== null && row.remaining <= EPS) {
+            return this.#resolvedFromRow(row, options);
+          }
+        }
+        await deadline;
+      }
+      const result = await this.cancelAndReconcile(orderId, { ...options, reason: 'entry_timeout' });
+      const terminal = result.state === 'canceled' || result.state === 'filled';
+      return { clientOrderId, terminal, remainingOpen: terminal ? false : null,
+        fills: result.fills ?? [], terminalReason: result.state,
+        fillPriceSource: result.fillPriceSource ?? null, aggregate: result.aggregate === true,
+        noExposure: result.noExposure === true };
+    }
     const graceMs = phase === 'open'
       ? (orderKind === undefined ? this.entryFillGraceMs : 0)
-      : (typeof phase === 'string' && phase.startsWith('close') ? this.closeFillGraceMs : 0);
+      : (typeof phase === 'string' && phase.startsWith('close') && orderKind !== 'market' ? this.closeFillGraceMs : 0);
     const deadline = this.now().monoMs + this.reconcileTimeoutMs;
     let graceUntil = null;
     let readFailures = 0;
@@ -768,7 +820,10 @@ function timingOf(response, started, returned) {
     return Number.isFinite(value) && value >= 0 ? value : null;
   };
   const wire = {
-    dispatchToSendMs: null, // not measurable from the page API alone
+    dispatchToSendMs: null, // populated for sends with a matching Chrome trace
+    browserRequestToSendMs: Number.isFinite(network?.phases?.request_event_to_send_ms)
+      ? network.phases.request_event_to_send_ms : null,
+    browserPreflightMs: network?.preflight_ms ?? null,
     sendToHeadersMs: Number.isFinite(network?.phases?.send_end_to_first_headers_ms)
       ? network.phases.send_end_to_first_headers_ms : null,
     signToFetchMs: number('auth_sign_ms'),

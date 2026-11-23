@@ -24,6 +24,16 @@ export function journalModel(files) {
         ?? (row.signalId != null ? trackedOrders.get(row.signalId + '/' + (row.basket ?? '')) : undefined);
       if (linked) {
         timelineEvent(linked, row);
+        if (row.event === 'order_fill' && lbankMulti && numeric(row.price) !== null) {
+          const executionMs = numeric(row.exchangeExecutionMs);
+          (linked.venueFills ??= []).push({
+            phase: row.phase?.startsWith('close') ? 'exit' : 'entry',
+            price: row.price,
+            quantity: numeric(row.quantity),
+            executionMs,
+            precision: executionMs === null ? null : executionMs % 1000 === 0 ? 'second' : 'millisecond',
+          });
+        }
         if(row.event==='entry_attempt_selected')trackedOrders.set(row.signalId+'/'+(row.basket??''),linked);
         if(row.event==='entry_cancel_ack_pending'){linked.status='cancel ACK · checking';linked.cancelAckPending=true;}
         if(row.event==='order_reconciled')linked.cancelAckPending=false;
@@ -34,7 +44,9 @@ export function journalModel(files) {
         if (row.phase?.startsWith('close') && row.clientOrderId) byClientOrder.set(row.clientOrderId, linked);
         if (row.event === 'exit_plan') {
           linked.opened = true;
-          linked.exitPolicy = row.timerOnly === true ? 'Timed 10–30 seconds' : 'Standard exit policy';
+          linked.exitPolicy = row.timerOnly === true ? 'Timed 10–30 seconds'
+            : row.gapMode === 'late' ? (row.maxHoldMs === 60_000 ? 'Short hold · up to 1 minute' : 'Late reverse-gap exit')
+            : row.random === true ? 'Major entry exit' : 'Standard exit policy';
           linked.plannedHoldMs = numeric(row.maxHoldMs);
         }
         if (row.event === 'exit_decision' || row.event === 'exit_dispatch') {
@@ -47,6 +59,12 @@ export function journalModel(files) {
       }
       if (at !== null) session.lastAt = at;
       switch (row.event) {
+        case 'margin_balance_refreshed':
+          if (lbankMulti && at !== null && numeric(row.balance) !== null && row.balance >= 0 &&
+              at >= (session.marginBalance?.at ?? 0)) {
+            session.marginBalance = { usdt: row.balance, at };
+          }
+          break;
         case 'startup':
           Object.assign(session, { start: at, mode: row.mode, venue: row.venue ?? session.venue,
             referenceVenue: row.referenceVenue ?? session.referenceVenue, symbols: row.symbols ?? [],
@@ -56,7 +74,9 @@ export function journalModel(files) {
             moveBps: row.moveThresholdBps, minGapBps: row.minGapBps });
           break;
         case 'entry_signal_policy':
-          session.signalMode=row.signalMode;session.signalThresholdBps=row.thresholdBps;session.signalLeadMs=row.leadMs;break;
+          session.signalMode=row.signalMode;session.signalThresholdBps=row.thresholdBps;session.signalLeadMs=row.leadMs;
+          session.signalConfirmations = numeric(row.confirmations);
+          break;
         case 'universe_rotated':
           Object.assign(session, { symbols: row.symbols, tradingSymbols: row.tradingSymbols,
             movers: row.movers, nextRotationAt: row.nextRotationAt, nextFastRotationAt: row.nextFastRotationAt });
@@ -97,6 +117,7 @@ export function journalModel(files) {
           signals.push({ session: id, venue: session.venue, at: wall(row.signal.at) ?? at,
             symbol: row.signal.symbol, side: row.signal.side, moveBps: numeric(row.signal.moveBps),
             triggerMode:row.signal.triggerMode,baselinePrice:numeric(row.signal.baseline),measurementStartAt:row.signal.measurementStartAt,measurementEndAt:row.signal.measurementEndAt,predictedUpdateAt:row.signal.predictedUpdateAt,
+            confirmationCount: numeric(row.signal.confirmationCount), confirmationSpanMs: numeric(row.signal.confirmationSpanMs),
             triggerWindowMs: numeric(row.signal.windowMs), triggerThresholdBps: numeric(row.signal.thresholdBps),
             entryPolicy: row.entryPolicy,
             source: row.signal.source === 'binance_jump' ? 'binance_jump' : 'gap',
@@ -151,6 +172,7 @@ export function journalModel(files) {
           if (['order_send_returned', 'order_unfilled_confirmed'].includes(row.event) &&
               row.clientOrderId !== attempt.entryClientOrderId) break;
           if (row.event === 'order_dispatch' && row.phase === 'open') {
+            attempt.dispatchAt = wall(row.dispatch);
             attempt.gapBps = numeric(row.entryRevalidation?.gapBps ?? row.quote?.directionalGapBps);
             attempt.touch = numeric(row.quote?.lbank?.executablePrice);
             attempt.binanceDecisionPrice = numeric(row.quote?.binance?.lastTrade);
@@ -171,6 +193,15 @@ export function journalModel(files) {
             if (row.reason) attempt.reasons = [...(attempt.reasons ?? []), row.reason];
           } else if (row.event === 'order_ack' && row.phase === 'open') {
             attempt.orderId = row.orderId ?? attempt.orderId;
+            if (session.venue === 'LBank' && row.status === 'accepted' && row.quote?.usable &&
+                row.quote.binance?.lastTrade > 0 && Number.isFinite(wall(row.ackAt))) {
+              attempt.captureReference = {
+                ackAt: wall(row.ackAt),
+                binancePrice: row.quote.binance.lastTrade,
+                binanceExchangeMs: numeric(row.quote.binance.exchangeMs),
+              };
+            }
+            attempt.entryWire = row.wire;
             attempt.httpMs = numeric(row.timing?.submitToAckMs);
             attempt.signalToAckMs = row.orderId && Number.isFinite(attempt.preSendMs) && Number.isFinite(attempt.httpMs)
               ? attempt.preSendMs + attempt.httpMs : null;
@@ -184,7 +215,7 @@ export function journalModel(files) {
               attempt.opened = true;
               attempt.status = row.event === 'paper_entry' ? 'simulated fill' : 'filled';
               const sign = attempt.side === 'sell' ? -1 : 1;
-              if (attempt.binanceDecisionPrice > 0) {
+              if (session.venue !== 'LBank' && attempt.binanceDecisionPrice > 0) {
                 attempt.captureBps = sign * 10000 * (attempt.binanceDecisionPrice / attempt.fillPrice - 1);
                 if (attempt.gapBps > 0) attempt.capturePct = 100 * attempt.captureBps / attempt.gapBps;
               }
@@ -310,6 +341,14 @@ export function journalModel(files) {
       }
     }
     sessions.push(session);
+  }
+  for (const attempt of attempts) {
+    if (attempt.venue !== 'LBank' || !attempt.fillPriceVerified || !(attempt.fillPrice > 0) ||
+        !attempt.captureReference || !['buy', 'sell'].includes(attempt.side)) continue;
+    const { binancePrice } = attempt.captureReference;
+    const ratio = attempt.side === 'buy' ? binancePrice / attempt.fillPrice : attempt.fillPrice / binancePrice;
+    attempt.captureBps = (ratio - 1) * 10_000;
+    attempt.capturePct = attempt.gapBps > 0 ? 100 * attempt.captureBps / attempt.gapBps : null;
   }
   return { sessions: sessions.reverse(), signals: signals.reverse().slice(0, 3000),
     attempts: attempts.reverse().slice(0, 3000) };

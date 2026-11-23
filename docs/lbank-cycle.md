@@ -1,20 +1,14 @@
 # LBank cycle strategy
 
-This describes the current multi-symbol LBank implementation in `src/run-lbank-cycle.mjs`. It is separate from the older guarded BTC micro-test and the Bitunix strategy. All examples use UTC; local receipt timestamps and exchange timestamps are distinct clock domains.
+This page preserves an earlier multi-symbol LBank strategy revision. For live entry, exits and dashboard controls, see the [current strategy](live-strategy.md). It is separate from the older guarded BTC micro-test and the Bitunix strategy. All examples use UTC; local receipt timestamps and exchange timestamps are distinct clock domains.
 
 See [findings and research backlog](findings-and-research.md) for the measured cadence sample, the reasoning behind these choices, and questions that remain unverified.
 
-## Signal and fixed baseline
+## Confirmed Binance jump
 
-1. Every newly timestamped, validated LBank book message starts a cycle for that symbol, even when its best bid/ask prices are unchanged.
-2. Save the latest Binance aggregate-trade price already known at that received update. This is the first cycle baseline `B0`; no future price is used. A stale/missing baseline produces no initial signal.
-3. Estimate the next public update using that symbol’s recent intervals (median of up to 20 intervals in the 400–650 ms range; 500 ms fallback until warmed).
-4. Evaluate at the predicted next update **minus 200 ms**. With a 500 ms cycle this measures roughly 300 ms, not a fixed trade-time window. A move that exceeded the threshold earlier but retraced before the decision is not an initial signal.
-5. Compute `moveBps = (BinanceDecisionPrice / B0 - 1) × 10000`. At least +80 bps gives a long candidate; at most −80 bps gives a short candidate. The old 80/100, 120/200 and 160/300 rules are historical only in this live mode.
-6. Normal exposure, quote, gap, balance and cooldown checks still apply. The runner permits one active execution/management chain across symbols, a 20 s attempt spacing and 60 s close/pair cooldowns.
+A move of at least 80 bps from a Binance aggregate-trade baseline in the last 300 ms starts a candidate. The move must hold for two distinct Binance trade timestamps. A retrace below 80 bps or expiry of the baseline clears the candidate. Send as soon as the move is confirmed and the live executable gap qualifies. The runner compares the latest books and skips a candidate that retraces during order preparation.
 
-The decision is scheduled at the cutoff. Journaling, local preparation, timer jitter and request delivery add delay before actual submission. Cycle-mode preparation may proceed up to 50 ms after the target; excessively late/missed cycles are skipped. The dashboard records target error; exact server arrival or matching time is not guaranteed.
-
+There is no additional confirmation timer. The runner permits one active execution or management chain across symbols. Both gap and queued major orders obey a randomized 14–26 second submission cooldown and 42–78 second cooldowns after a verified close, including recovery closes. The runner draws each duration once when its cooldown starts.
 ## Executable gap and LBank limit pricing
 
 A short requires `(LBankBid / BinanceAsk − 1) × 10000 ≥ 30`. A long requires `(BinanceBid / LBankAsk − 1) × 10000 ≥ 30`. These use opposite executable book sides, not the last trade or mark price.
@@ -26,30 +20,30 @@ The maximum concession is half the absolute Binance move from `B0`. The actual l
 
 Tick rounding preserves the retained gap and permitted concession; if no valid marketable tick exists the entry is skipped. Quantity is rounded down and rechecked against notional, contract multiplier, minimum order size, and venue limits. Final repricing uses cached streams rather than an extra REST request.
 
-Example: first-cycle Binance baseline 100, current Binance 98 → a 200 bps downward move. The short can concede up to 100 bps **from the latest LBank bid**, further constrained to preserve the 30 bps gap. The original baseline stays 100 for the entire retry chain; the LBank anchor is refreshed.
+Example: Binance baseline 100, current Binance 98 → a 200 bps downward move. The short can concede up to 100 bps **from the latest LBank bid**, further constrained to preserve the 30 bps gap.
 
-## Cancellation and up to three attempts
+## Single entry and cancellation
 
-The initial entry is an ordinary limit with cancellation emulating IOC; it is not a guaranteed-fill order or native IOC. Once the targeted next public update arrives, request cancellation with a 5 ms polling interval. If no update is observed, the fallback is predicted update +50 ms. If the order ACK/ID arrives later, cancellation must wait for that ID. The old ~800 ms entry grace does not apply to this cycle path.
+Each confirmed signal can submit one order immediately. Retries in later LBank book cycles are disabled.
 
-**An accepted cancel ACK permits preparing the next eligible cycle without waiting for final reconciliation.** Final status, fills and account reads continue in the background. This is an explicit timing tradeoff: accepted cancellation does not prove the order is canceled or unfilled. Late/partial fills can create overlapping exposure. A detected fill or unresolved audit blocks subsequent sends; all pending audits remain owned by the controller and are settled or escalated to exposure management before the chain is released. Rejected/unknown cancellation is not permission to retry.
-
-There are at most **three submitted attempts**, within a 15 s retry-selection budget. Each retry waits for the next usable cycle decision, compares that decision’s Binance price to **the original `B0`**, and requires at least 80 bps remaining in the original direction plus the minimum gap. It does not require a new 80 bps move from the latest cycle baseline. It does not automatically reverse direction. Every retry recalculates the concession from this total move and anchors its limit to the current LBank book.
-
-Account/API delays or a missed decision can prevent reaching the immediately following cycle. Failed eligibility or a detected fill ends the chain. Retries share one signal ID; individual client/order IDs and actual outcomes are retained.
-
+The runner targets cancellation of any unfilled remainder 1,000 ms after local dispatch. A late order acknowledgment or transport delay can push cancellation outside the 800–1,200 ms target band. A confirmed full fill skips cancellation. After a cancel request, the runner reconciles final order state and manages recorded fills before releasing the account for another entry.
 ## Sizing, universe and exits
 
-- 35 validated saved pairs plus up to 15 gainers and 15 losers, with scheduled majors added when needed. Supported contracts require multiplier 1. The scan ranks absolute 24-hour change weighted by quote volume, with a minimum-volume filter; the lists are not simply the top raw percentage movers.
-- Refresh/rank every 20 minutes; subscription rotation waits for exposure to be flat and validates rules/leverage. Expired mover scans are not used.
+- New entries are allowed daily during these Toronto local hours: midnight–2 AM, 3–5 AM, noon–2 PM, 3–5 PM, 6–7 PM, 8–9 PM, and 10–11 PM. Idle hours pause both gap and BTC/ETH/SOL entries. The feeds, recording, and position management remain active.
+- The dashboard can switch entries to Active or Idle immediately. A manual setting ends after the next scheduled block of that same state. Use Follow schedule to revert sooner.
+- While managing a position, the bot checks for an external close every 10 seconds. A verified flat account with zero open orders is labeled Manually closed if the bot did not attempt an exit. The regular post-close cooldown applies.
+
+- Evaluate all validated Binance/LBank USDT perpetual matches with contract multiplier 1. Orders require verified leverage and instrument rules. The mover ranking is informational.
+- Refresh the matched catalog every 20 minutes. Subscription changes wait for flat exposure and validate rules and leverage for newly added pairs.
+- Warm contract rules at startup and refresh them while idle. The idle runner also verifies account exposure in the background. Entry preflight reads the local results and skips a signal if the verification is stale or missing.
 - Draw 60–90% of the current margin balance at 20× sizing leverage, capped at 500 USDT margin. The legacy fallback draws 100–500 USDT if the normal lower bound exceeds the cap. Instrument limits can shrink quantity. Startup sets leverage on eligible symbols; account state remains authoritative. Refresh balance after confirmed closes; a failed balance refresh blocks fresh entries.
-- Randomly assign half of regular positions to a 10–30 s timer-only exit. The draw is per position, not a fixed half of the coin list. This group bypasses stop/reverse-gap exits. Actual completion can exceed the timer because quotes, requests and reconciliation take time.
-- Other regular positions retain the 5–20 minute maximum hold, 100 bps net-notional stop, and standard/late reverse-gap policy. Standard: 60 bps reverse gap after 10 s, decreasing to 15 bps after 10 min. Late: gap exit only after 10 min at 15 bps. Fees/depth affect the stop calculation. The hold clock starts from first confirmed fill observation; recovered fills may lack authoritative millisecond execution timestamps.
-- Scheduled BTC/ETH/SOL entries remain independent: random time in each fixed UTC two-hour window, random pair/direction, market or marketable IOC, 10–20 minute hold and the separate stop. They do not require a jump/gap. Slot claims are persisted before submission to avoid replay on restart.
+- Regular gap positions use a 100 bps net-notional stop and draw one of two exit modes. Standard mode uses a 5–20 minute maximum hold and a 60 bps reverse gap after 10 seconds, dropping to 15 bps after 10 minutes. Short-hold mode accepts a 15 bps reverse gap after 10 seconds and targets a close at one minute. Fees and depth affect the stop calculation. The hold clock starts from the first confirmed fill observation.
+- Stop-loss exits use a reduce-only market order for the verified remaining position. If a reverse-gap or time-based limit is in recovery and the price crosses the stop, the next recovery attempt uses a market order. Market orders can slip or partially fill, so the runner verifies the result before sending another close.
+- Every six venue-acknowledged gap entry orders queue one BTC/ETH/SOL entry, including accepted orders that later cancel or fill. The entry becomes due 2–4 minutes after the sixth acknowledgment and waits for verified flat exposure and normal eligibility. It uses a random pair, direction, and market or marketable IOC order, with a 5–15 minute target hold and the existing stop. The first run with the six-order policy clears the old four-order count and queue. Progress persists across later restarts.
 
 ## Runtime and startup
 
-Use Node 22.18+. No npm dependencies are required. Supply `CDP_HOST`, `CDP_PORT`, `LBANK_WEB_SIGNING_KEY_B64` and a signed-in LBank futures browser tab locally. Browser signing material is not an ordinary exchange developer API secret. The [legacy deployment value](legacy-web-signing.md) is published at the owner's request, with current validity and account portability unverified; it is not automatically loaded. Keep the debugging endpoint bound to loopback and keep the browser profile private.
+Use Node 22.18+. No npm dependencies are required. Supply `CDP_HOST`, `CDP_PORT`, `LBANK_WEB_SIGNING_KEY_B64` and a signed-in LBank futures browser tab locally. Browser signing material is not an ordinary exchange developer API secret; this repository does not contain it. Keep the debugging endpoint bound to loopback and keep the browser profile private.
 
 `node --env-file=.env scripts/run-lbank-cycle.mjs` requires `LBANK_ENABLE_LIVE=1`, creates the runtime directory and imports the cycle runner. Startup verifies no positions/open orders, refreshes balance, validates the supported universe, and warms instrument rules before receiving signals. It grants submission/cancellation/leverage actions for that run; the older authorization-file micro-test is a different entry point. Never use the example file as a claim that the strategy is safe or profitable.
 
@@ -57,7 +51,9 @@ A `lbank-live.pause` file in the runtime directory blocks **startup only**; crea
 
 ## Dashboard and recordings
 
-Start `node --env-file=.env src/dashboard/dashboard.mjs` and open `http://127.0.0.1:18793/`. Set `DASHBOARD_JOURNAL_DIR` to the runtime directory. The server binds to loopback and reads journals; it does not submit orders. The existing Bitunix archive endpoints and statistics are preserved.
+The live runner also records public data for every compatible Binance/LBank USDT perpetual pair in the matched catalog. Each one-second batch stores the latest Binance best bid/ask and aggregate trade and the latest LBank best bid/ask received during that batch. Batches are written to hourly gzip JSONL files under `market-capture/` in the runtime directory. Pairs outside the trading universe are capture-only. The heartbeat reports the subscribed pair count, recorded samples, and samples dropped due to write backpressure.
+
+Start `node --env-file=.env src/dashboard/dashboard.mjs` and open `http://127.0.0.1:8793/`. Set `DASHBOARD_JOURNAL_DIR` to the runtime directory. The server binds to loopback and reads journals. Set `DASHBOARD_ALLOW_LBANK_START=1` and configure the runner credentials locally to enable its Start, Stop, and Restart controls. The existing Bitunix archive endpoints and statistics are preserved.
 
 Orders are grouped by signal into one row and one shared detail panel. Each attempt includes its actual submitted limit, fill/cancel status, timings, and its own recording. A cancel ACK awaiting audit is explicitly distinct from a final cancellation.
 

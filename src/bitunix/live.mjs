@@ -421,8 +421,8 @@ export async function tradeOnce({
       const reason = positionMissing ? 'venue_position_closed' : stopping() ? 'operator_stop' :
         result.closeResidual ? 'entry_residual_after_venue_close' :
         !stopVerified && at.monoMs >= verifyBy ? 'venue_stop_unverified' :
-        elapsedMs >= maxHoldMs ? 'maximum_hold' : decision?.reason;
-      if (reason && reason !== 'watch_50bps') {
+        elapsedMs >= maxHoldMs ? 'maximum_hold' : decision?.watchBps == null ? decision?.reason : null;
+      if (reason) {
         exitReason = reason;
         const midpoint = snapshot.lbankUsable ? (snapshot.lbank.bid + snapshot.lbank.ask) / 2 : null;
         const estimatedExitSpreadBps = midpoint && exitPrice ? sign * (midpoint - exitPrice) / position.price * 10000 : null;

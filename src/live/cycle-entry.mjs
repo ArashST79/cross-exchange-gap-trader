@@ -8,10 +8,11 @@ export class LbankCycleClock {
  transportSample(ms){if(Number.isFinite(ms)&&ms>0&&ms<1000){this.latencies.push(ms);this.latencies=this.latencies.slice(-20);}}
  target(symbol,now){const s=this.pairs.get(symbol);if(!s)return null;const periodMs=s.periods.length>=3?median(s.periods):500;const leadMs=200;const predictedUpdateAt=s.receiptMs+periodMs;return {anchorExchangeMs:s.exchangeMs,anchorReceiptMs:s.receiptMs,periodMs,periodSamples:s.periods.length,leadMs,predictedUpdateAt,targetDispatchAt:predictedUpdateAt-leadMs,predictionBasis:'local receipt clock; public book cadence; fixed 200 ms dispatch lead; next update is an estimate'};}
 }
-export async function awaitEntryCycle({cycleClock,signal,market,now,sleep,rules}){
+export async function awaitEntryCycle({cycleClock,signal,market,now,sleep,rules,requireSignalCycle=false}){
  const started=now().wallMs,target=cycleClock.target(signal.symbol,started);
  const refuse=reason=>{const e=new Error(reason);e.entryNotSent=true;e.cycleTiming=target;throw e;};
  if(!target)refuse('cycle_clock_unavailable');
+ if(requireSignalCycle&&target.anchorExchangeMs!==signal.cycleAnchorExchangeMs)refuse('cycle_advanced_before_send');
  const preparationToleranceMs=signal.triggerMode==='lbank_cycle'?50:10;
  if(started>target.targetDispatchAt+preparationToleranceMs)refuse('cycle_target_missed');
  let checks=0;

@@ -17,6 +17,25 @@
       </div>
       <div class="status"><span id="health" class="badge"><i></i>Connecting</span><span id="updated" class="muted">Local · Read-only</span></div>
     </header>
+    <div class="toolbar">
+      <button type="button" id="startLbank" disabled>Start live LBank bot</button>
+      <button type="button" id="stopLbank" disabled>Stop</button>
+      <button type="button" id="restartLbank" disabled>Restart</button>
+      <button type="button" id="cancelLbankStart" hidden>Cancel</button>
+      <span id="lbankRunnerStatus" role="status">Checking live runner</span>
+      <div class="entry-hours">
+        <span id="entryHoursMode" class="badge">Trading hours unavailable</span>
+        <span id="entryHoursNext" class="muted"></span>
+        <button type="button" id="hoursActive" disabled>Active now</button>
+        <button type="button" id="hoursIdle" disabled>Idle now</button>
+        <button type="button" id="hoursScheduled" hidden>Follow schedule</button>
+      </div>
+      <form id="lbankGapForm" class="entry-hours">
+        <label>Binance jump (bps) <input id="lbankGap" type="number" min="0" step="any" required disabled></label>
+        <button type="submit" id="applyLbankGap" disabled>Apply</button>
+        <span id="lbankGapCurrent" class="muted"></span>
+      </form>
+    </div>
 
     <div class="toolbar">
       <div class="context"><span id="symbolCount">—</span><span id="bookRate">—</span><span id="strategy">—</span></div>
@@ -30,6 +49,7 @@
         </select></label>
         <label>Trigger <select id="filterTrigger">
           <option value="all">All triggers</option>
+          <option value="confirmed">≥80 bps / confirmed Binance jump</option>
           <option value="cycle">≥80 bps / LBank cycle</option>
           <option value="100">80 bps / 100 ms</option>
           <option value="200">120 bps / 200 ms</option>
@@ -43,14 +63,22 @@
       <p id="scheduleStatus"></p>
       <p id="scheduleDetail"></p>
     </section>
-    <section class="panel scheduled-panel" id="scheduledPanel" hidden aria-label="Scheduled trades">
-      <div><h2>Scheduled BTC, ETH &amp; SOL</h2><p id="scheduledWindow"></p></div>
-      <div><span id="scheduledTime"></span><span id="scheduledStatus" class="badge"></span></div>
+    <section class="panel scheduled-panel" id="scheduledPanel" hidden aria-label="Major entry progress">
+      <div><h2>Next major entry</h2><p id="scheduledWindow"></p></div>
+      <div><span id="scheduledTime"></span><span id="scheduledStatus" class="badge"></span>
+        <button type="button" id="deferMajor" disabled aria-label="Defer the next major entry by one gap order" title="Defer by one gap order">+</button></div>
+      <form id="majorSettings" class="entry-hours">
+        <label>Gap orders <input id="majorCount" type="number" min="1" step="1" required disabled></label>
+        <label>Leverage × <input id="majorLeverage" type="number" min="10" max="50" step="1" required disabled></label>
+        <button id="applyMajorSettings" type="submit" disabled>Apply</button>
+        <span id="majorSettingsCurrent" class="muted"></span>
+      </form>
     </section>
 
     <section class="metrics" aria-label="Performance summary">
+      <article class="metric"><span>LBank margin balance</span><strong id="lbankMarginBalance">—</strong><small id="lbankMarginReadAt">No recorded balance</small></article>
       <article class="metric"><span>Signals</span><strong id="signals">—</strong><small id="signalDetail">Recorded by the runner</small></article>
-      <article class="metric"><span>Median gap captured</span><strong id="captured">—</strong><small id="captureDetail">Against the Binance price at decision</small></article>
+      <article class="metric"><span>Median captured gap (est.)</span><strong id="captured">—</strong><small id="captureDetail">Before fees</small></article>
       <article class="metric"><span>Signal → dispatch</span><strong id="dispatch">—</strong><small id="dispatchDetail">Latest timing format</small></article>
       <article class="metric"><span>Order HTTP round trip</span><strong id="http">—</strong><small id="httpDetail">Venue response timing</small></article>
     </section>
@@ -60,7 +88,7 @@
         <div class="panel-head"><div><h2>Gap at decision and after slippage</h2><p>Each pair of points represents an entry attempt. Click a point to inspect it.</p></div><span class="unit">BPS</span></div>
         <div id="chartEmpty" class="empty" hidden>No entry attempts in this view.</div>
         <canvas id="chart" aria-label="Entry gap compared with the gap remaining at the fill price"></canvas>
-        <div class="legend"><span><i></i>Gap at decision</span><span><i></i>Gap captured vs. decision reference</span></div>
+        <div class="legend"><span><i></i>Gap at decision</span><span><i></i>Captured gap estimate</span></div>
       </article>
       <article class="panel">
         <div class="panel-head"><div><h2>Why signals were skipped</h2><p>A signal can have several reasons.</p></div></div>
@@ -121,7 +149,7 @@
       </div>
       <div id="positionDistributions" class="distribution-grid"></div>
     </section>
-    <p class="note">Gap captured compares the entry fill with the reference quote at dispatch. It excludes fees. Paper fills are simulated. Execution-time gap requires a verified fill timestamp and a matching reference quote.</p>
+    <p class="note">For LBank, the captured gap estimate compares the verified average entry fill with the latest Binance trade observed when the bot received LBank’s order acknowledgement. Estimates exclude fees.</p>
   </main>
 </body>
 </html>

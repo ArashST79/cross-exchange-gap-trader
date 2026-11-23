@@ -1,45 +1,28 @@
 # Cross-Exchange Gap Trader
 
-Node.js strategy runners and a local execution dashboard for Binance → LBank and Binance → Bitunix. This branch includes the current LBank cycle strategy, grouped order attempts, millisecond price recordings, and the existing Bitunix tools.
+Node.js strategy runners and local dashboards for Binance → LBank and Binance → Bitbase, with separate Bitunix tooling and historical LBank cycle research.
 
-**Current LBank behavior:** measure Binance against the price known at the start of an LBank book cycle; evaluate at the predicted next public update minus 200 ms; require an 80 bps directional move and an executable gap of at least 30 bps. After an unfilled attempt, retry eligibility stays anchored to the **first cycle’s Binance baseline**. Limit prices are recalculated from the **latest LBank bid/ask**, with a concession capped at half the measured move and at least 30 bps of gap retained.
+The live gap runners evaluate the first qualifying Binance move and send a price-capped IOC order when the execution venue still offers sufficient edge. See the [current strategy and risk rules](docs/live-strategy.md) for entry sizing, exit policies, BTC/ETH/SOL scheduling and the order timeline.
 
-The ~500 ms rhythm is an observed public book publication cadence, **not a verified matching-engine schedule**. A cancel acknowledgement is not final cancellation, and the live retry policy intentionally permits the next attempt after an accepted cancel ACK while final reconciliation continues. Late fills can overlap. See [the full policy and limitations](docs/lbank-cycle.md).
+## Setup
 
-## Requirements
-
-- Node.js 22.18+ with built-in WebSocket support; no runtime npm dependencies.
-- For public monitoring/paper mode: network access to the configured exchanges.
-- For LBank live mode: your own signed-in LBank browser session, loopback Chrome debugging connection, and locally configured browser signing material. Account credentials, browser profiles, private approvals and account balances are excluded. The owner-requested [legacy web signing reference](docs/legacy-web-signing.md) is published separately; current compatibility is unverified. A sanitized historical research dataset is available below.
-
-## Start with offline checks
+Use Node.js 22.18 or later. The project has no runtime npm dependencies.
 
 ~~~sh
 npm test
-npm run monitor -- 60
-npm run paper:lbank -- 60
 npm run dashboard
+npm run dashboard:bitbase
 ~~~
 
-Dashboard: [http://127.0.0.1:18793/](http://127.0.0.1:18793/). In **Orders & fills**, one row represents a signal; its shared details show all attempts, their price recordings, dispatch/cancel timing and final outcomes. The newer Bitunix archived position timelines and statistics remain available.
+The [LBank dashboard](http://127.0.0.1:8793/) shows runner controls, active or idle state, available balance, jump threshold, and major-entry count and leverage. The [Bitbase dashboard](http://127.0.0.1:8794/) uses the same order details layout with its own runner and journal.
 
-## Current LBank cycle runner
-
-Read [LBank cycle setup and exact rules](docs/lbank-cycle.md) before enabling live orders. The older guarded micro-test remains separate under `npm run lbank:check` / `npm run lbank:probe`.
-
-Copy `.env.example` to a private `.env`, provide signing material from your authorized deployment, and set `LBANK_ENABLE_LIVE=1` only when ready to enable real order submission and leverage setup. Loading the example unchanged does not enable live execution.
+For live use, connect a signed-in Chrome session through the configured loopback Chrome debugging port. Configure LBank signing material locally using `.env.example`. To enable LBank dashboard launch controls, load the local environment with `DASHBOARD_ALLOW_LBANK_START=1`.
 
 ~~~sh
-node --env-file=.env scripts/run-lbank-cycle.mjs
+node --env-file=.env src/dashboard/dashboard.mjs 8793
 ~~~
 
-In another terminal, point the dashboard at the same runtime directory:
-
-~~~sh
-node --env-file=.env src/dashboard/dashboard.mjs
-~~~
-
-The launcher stores generated files under `journals/lbank-cycle/` by default, leaving source files separate. `LBANK_RUNTIME_DIR` overrides that location; set `DASHBOARD_JOURNAL_DIR` to the same directory. Do not launch two execution processes against the same account. The lock is per runtime directory, not a cross-machine account lock.
+The LBank launcher uses `journals/lbank-cycle/` by default. Set `LBANK_RUNTIME_DIR` to use a different directory. The Bitbase runner stores events in `journals/bitbase/`. Run one execution process per account.
 
 ## Saved research data
 
@@ -53,8 +36,7 @@ This is a historical snapshot, not a live feed or complete exchange history. Fil
 
 | Guide | Contents |
 |---|---|
-| [Current LBank cycle strategy](docs/lbank-cycle.md) | Setup, fixed baseline, pricing formulas, cycle timing, cancel ACK retries, exits, rotation, recordings, tests and limitations |
-| [Legacy web signing configuration](docs/legacy-web-signing.md) | Previous adapter value for migration, provenance limits and verification steps |
+| [LBank cycle runner and historical notes](docs/lbank-cycle.md) | Setup, fixed baseline, pricing formulas, cycle timing, cancel ACK retries, exits, rotation, recordings, tests and limitations |
 | [Findings and research backlog](docs/findings-and-research.md) | Measured book cadence and pauses, interpretation limits, strategy rationale, unresolved matching-clock hypothesis and prioritized experiments |
 | [LBank adapter](docs/lbank.md) | Public paper simulator and older guarded live micro-test |
 | [Bitunix strategy](docs/strategy.md) | Existing Bitunix gap execution, scheduled entries and accounting |

@@ -1,0 +1,166 @@
+import { createServer } from 'node:http';
+import { readFile, stat } from 'node:fs/promises';
+import { createBitbaseAdapter } from './adapter.mjs';
+import { entryMarginPlan, entryMarginPolicy } from '../live/entry-margin.mjs';
+import { startBitbasePaper } from './paper-runner.mjs';
+import { createBitbaseLive } from './live-runner.mjs';
+import { readJournal } from '../live/journal.mjs';
+import { bitbaseJournal, executionSnapshot } from './journal-model.mjs';
+
+const port = Number(process.argv[2] ?? 8794);
+if (!Number.isSafeInteger(port) || port < 1024 || port > 65535) throw Error('Invalid dashboard port');
+const adapter = createBitbaseAdapter();
+const viewRoot = new URL('../dashboard/', import.meta.url);
+const template = await readFile(new URL('dashboard.html', viewRoot), 'utf8');
+const html = template.replace('<body>', '<body data-trading-venue="Bitbase">')
+  .replace('<title>Cross-Exchange Execution Monitor</title>', '<title>Bitbase Execution Monitor</title>')
+  .replace('Start live LBank bot', 'Start live Bitbase bot')
+  .replace('LBank margin balance', 'Bitbase available margin')
+  .replace('class="entry-hours">', 'class="entry-hours" hidden style="display:none">')
+  .replace('id="lbankGapForm" class="entry-hours"', 'id="lbankGapForm" class="entry-hours" hidden style="display:none"')
+  .replace('For LBank, the captured gap estimate compares the verified average entry fill with the latest Binance trade observed when the bot received LBank’s order acknowledgement.',
+    'The captured gap estimate compares the verified average entry fill with the latest Binance trade observed when the bot received Bitbase’s order acknowledgement.');
+const assets = new Map(await Promise.all([
+  ['/style.css', 'dashboard.css', 'text/css'],
+  ['/app.js', 'dashboard.js', 'text/javascript'],
+  ['/position-timeline.js', 'position-timeline.js', 'text/javascript'],
+  ['/position-stats.js', 'position-stats.js', 'text/javascript'],
+].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(file, viewRoot)) }])));
+const candidates = [];
+const paper = startBitbasePaper(adapter, { onCandidate: entry => {
+  candidates.push(entry);
+  if (candidates.length > 150) candidates.shift();
+  void live.candidate(entry);
+} });
+const live = createBitbaseLive(adapter, paper.quote);
+setInterval(() => void live.checkMajor(paper.majorCandidate), 1000).unref();
+const journalPath = 'journals/bitbase/live-orders.jsonl';
+const recovery = await readJournal(journalPath);
+const incident = recovery.events.findLast(row => row.event === 'entry_intent' || row.event === 'trade_terminal');
+if (recovery.truncatedTail || incident?.event === 'entry_intent') {
+  const halted = recovery.events.findLast(row => row.event === 'runner_halted' && row.seq > incident?.seq);
+  live.state.status = 'halted';
+  live.state.lastReason = halted?.reason ?? 'Previous Bitbase trade is unresolved';
+  live.state.orderId = halted?.orderId ?? null;
+}
+let journalSnapshot;
+let pending;
+let latestAccount;
+let restarting = false;
+let restartError;
+
+function accountStatus() {
+  if (!pending) pending = adapter.status().then(value => {
+    paper.setAccount(value);
+    latestAccount = { ...value, observedAt: Date.now() };
+    return value;
+  }).finally(() => { pending = null; });
+  return pending;
+}
+const refreshAccount = () => void accountStatus().catch(() => {});
+refreshAccount();
+setInterval(refreshAccount, 5000).unref();
+
+function runnerStatus() {
+  const status = live.state.status;
+  return {
+    canStart: status === 'off' && !restarting, canStop: ['live', 'starting'].includes(status) && !restarting,
+    canChangeControls: false, canSetHours: false, gapThreshold: paper.state.thresholdBps,
+    status: restartError ?? (restarting ? 'Restart queued. Waiting for a flat account.' :
+      status === 'halted' ? 'Live runner halted · ' + live.state.lastReason :
+      status === 'live' ? (live.state.busy ? 'Live runner managing a trade' : 'Live runner active') :
+      status === 'starting' ? 'Live runner starting' : 'Live runner stopped'),
+  };
+}
+
+async function restartWhenFlat() {
+  try {
+    await live.stop({ flatten: false });
+    while (live.state.busy || live.state.status === 'stopping')
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    await live.start();
+  } catch (error) { restartError = error.message; }
+  finally { restarting = false; }
+}
+
+async function readOrderJournal() {
+  const file = await stat(journalPath).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  const version = file ? file.mtimeMs + '/' + file.size : '';
+  if (journalSnapshot?.version !== version) {
+    const { events, truncatedTail } = await readJournal(journalPath);
+    journalSnapshot = { version, orders: bitbaseJournal(events), truncatedTail };
+  }
+  return journalSnapshot;
+}
+
+createServer(async (request, response) => {
+  if (request.url === '/api/bitbase-runner' && request.method === 'GET') {
+    return response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      .end(JSON.stringify(runnerStatus()));
+  }
+  if (request.method === 'POST' && ['/api/live', '/api/bitbase-runner'].includes(request.url)) {
+    const host = '127.0.0.1:' + port;
+    const reply = (code, body) => response.writeHead(code, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify({ ...body, status: body.status ?? body.error }));
+    if (request.headers.host !== host || request.headers.origin !== 'http://' + host)
+      return reply(403, { error: 'Use the local Bitbase dashboard' });
+    try {
+      const action = request.headers['x-bitbase-action'];
+      restartError = null;
+      if (action === 'start' || action === 'start-live') await live.start();
+      else if (action === 'stop' || action === 'stop-live') await live.stop({ flatten: action === 'stop' });
+      else if (action === 'restart-live' && runnerStatus().canStop) {
+        restarting = true;
+        void restartWhenFlat();
+        return reply(202, runnerStatus());
+      }
+      else return reply(400, { error: 'Unknown Bitbase action' });
+      return reply(200, live.state);
+    } catch (error) {
+      return reply(409, { error: error.message });
+    }
+  }
+  if (request.method !== 'GET') return response.writeHead(405).end();
+  if (request.url === '/') return response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store' }).end(html);
+  const asset = assets.get(request.url);
+  if (asset) return response.writeHead(200, { 'Content-Type': asset.type, 'Cache-Control': 'no-store' }).end(asset.body);
+  if (request.url.startsWith('/api/price-window/')) {
+    const id = request.url.slice('/api/price-window/'.length);
+    if (!/^[a-f0-9-]{36}$/i.test(id)) return response.writeHead(404).end();
+    try {
+      const tape = await readFile('journals/bitbase/price-windows/' + id + '.json');
+      return response.writeHead(200, { 'Content-Type': 'application/json' }).end(tape);
+    } catch { return response.writeHead(404).end(); }
+  }
+  if (request.url === '/api/journal' || request.url === '/api/snapshot') {
+    try {
+      const { orders, truncatedTail } = await readOrderJournal();
+      const options = { orders, candidates: [...candidates].reverse(), symbols: paper.symbols(),
+        paper: paper.state, live: live.state, account: latestAccount };
+      return response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        .end(JSON.stringify(request.url === '/api/snapshot' ? executionSnapshot(options) : { ...options, truncatedTail }));
+    } catch {
+      return response.writeHead(503, { 'Content-Type': 'application/json' })
+        .end(JSON.stringify({ error: 'Bitbase journal unavailable' }));
+    }
+  }
+  if (request.url !== '/api/status') return response.writeHead(404).end();
+  try {
+    const account = latestAccount ?? await Promise.race([accountStatus(), new Promise((_, reject) => {
+      setTimeout(() => reject(Error('Bitbase status timeout')), 1500).unref();
+    })]);
+    const known = Number.isFinite(account.availableMargin) && !account.reconnecting;
+    response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      .end(JSON.stringify({ account, marginPolicy: entryMarginPolicy,
+        marginPlan: entryMarginPlan(account.availableMargin), paper: paper.state, live: live.state,
+        status: known ? 'Bitbase tab connected' : 'Account data unavailable' }));
+  } catch {
+    response.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      .end(JSON.stringify({ marginPolicy: entryMarginPolicy, paper: paper.state, live: live.state,
+        status: 'Cannot read the signed-in Bitbase tab' }));
+  }
+}).listen(port, '127.0.0.1', () => console.log(`Bitbase dashboard http://127.0.0.1:${port}`));

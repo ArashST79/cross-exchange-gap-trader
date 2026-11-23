@@ -14,6 +14,8 @@ export function closeReasonLabel(reason, group = false) {
     opposite_gap: 'Reverse gap',
     maximum_hold: 'Maximum hold',
     operator_stop: 'Operator stop',
+    manual_close: 'Manually closed',
+    close_source_unverified: 'Close source unverified',
     venue_position_closed: 'Closed at venue',
     venue_stop_unverified: 'Stop could not be verified',
     entry_residual_after_venue_close: 'Residual after venue close',
