@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { jumpGapEntry } from './live/jump-gap-entry.mjs';
+import { ExperimentProfiles, profileFile, profileStateFile, readProfile, entryFeatures, tradingDecision } from './live/experiment-profiles.mjs';
 import { confirmedJumpPolicy, jumpThresholdFile, readJumpThreshold, validJumpThreshold } from './live/confirmed-jump-signals.mjs';
 import { entriesActive, entryOverrideFile, entryScheduleFile, entryScheduleStatus, readEntryOverride, readEntrySchedule } from './live/entry-hours.mjs';
 import { validateDailySchedule } from './live/daily-entry-schedule.mjs';
@@ -24,6 +26,9 @@ import { DurableJournal } from './live/journal.mjs';
 import { acquireLock } from './live/lock.mjs';
 import { LbankFuturesBroker } from './live/lbank-broker.mjs';
 
+const experimentProfile = readProfile(profileFile);
+let experiment;
+let experimentError = null;
 let operatorDrain = false;
 let entryOverride = null;
 let dailyEntrySchedule = null;
@@ -208,7 +213,7 @@ async function tap(row) {
   // The broker fsyncs order_send_attempt before Chrome sends, flushing these
   // earlier records as part of the same durable order boundary.
   await durable.append(row, { sync: !unsyncedDiagnostics.has(row.event) });
-  if (majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
+  if (!experimentProfile.enabled && majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
       row.status === 'accepted' && row.orderId) {
     await updateMajorCycle(state => countGapOrder(state, row));
   }
@@ -355,14 +360,20 @@ try {
   dailyEntrySchedule = await readEntrySchedule(entryScheduleFile);
   const jumpThreshold = await readJumpThreshold(jumpThresholdFile);
   if (!receivedEntryOverride) entryOverride = persistedEntryOverride;
-  const allowNewEntries = (at = Date.now()) => entriesActive(at, entryOverride, dailyEntrySchedule);
+  experiment = new ExperimentProfiles(experimentProfile, profileStateFile);
+  const allowNewEntries = (at = Date.now()) => {
+    if (!experimentProfile.enabled) return entriesActive(at, entryOverride, dailyEntrySchedule);
+    if (experimentError) return false;
+    try { return experiment.active(at); }
+    catch { experimentError = 'experiment_persistence_failed'; return false; }
+  };
   strategyRef = null;
   const strategy = new Strategy({ market, broker, journal: tap, now: clock,
     moveThresholdBps, globalCooldownMs: 60000, pairCooldownMs: 60000, minAttemptGapMs: 20000,
     cooldownJitter: 0.3,
     readyMaxAgeMs: 15_000,
     canEnter: signal => !operatorDrain && !rotationPending && !checkingSchedule &&
-      !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
+      (experimentProfile.enabled || !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining)) &&
       balance > 0 && orderReady(signal.symbol),
     risk: { maxNotionalUsdt: 100000, marginPlan,
       maxBaseQuantity: 1e9, slippageBps: 10,
@@ -376,6 +387,26 @@ try {
       gapEntryOrderKind: 'ioc', entryReferenceShare: 0.40,
       cycleRetries: false, cycleEntryCancelDelayMs: 1000, cachedOnlyPreflight: true, manualClosePollMs: 10_000,
       entriesActive: allowNewEntries,
+      observeCandidate: (signal, quote) => {
+        if (experimentProfile.enabled) {
+          const plan = jumpGapEntry(signal, quote, broker.cachedRules(signal.symbol), 0.40);
+          if (plan.ok && Number.isFinite(plan.price)) experiment.observe(signal.symbol, signal.at.wallMs, quote, signal.side, plan.price);
+        }
+      },
+      entryExperiment: experimentProfile.enabled ? async ({ signal, order, quote, at }) => {
+        const features = entryFeatures(quote, order);
+        const decision = tradingDecision(experimentProfile.tradingMode, features, order.random);
+        await durable.append({ event: 'experiment_entry_decision', signalId: signal.id, symbol: signal.symbol,
+          profile: experimentProfile, features, decision, at: { wallMs: at } });
+        if (!decision.allowed) return decision;
+        try {
+          if (!experiment.reserve(Date.now())) return { allowed: false, reason: 'experiment_hourly_cap' };
+        } catch {
+          experimentError = 'experiment_persistence_failed';
+          return { allowed: false, reason: experimentError };
+        }
+        return decision;
+      } : undefined,
       requireDepth: true } });
   strategy.signals.setThreshold(jumpThreshold);
   strategyRef = strategy;
@@ -728,7 +759,7 @@ try {
   let nextMajorAccountCheckAt = 0;
   let nextMajorEntryAttemptAt = 0;
   const randomTimer = setInterval(async () => {
-    if (checkingSchedule || changingControls || stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
+    if (experimentProfile.enabled || checkingSchedule || changingControls || stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
     checkingSchedule = true;
     try {
       const now = Date.now();
@@ -805,7 +836,8 @@ try {
     const bb = Object.values(feeds).reduce((sum, f) => sum + f.binanceBook, 0);
     console.error('hb binanceFrames=' + b + ' binanceBookFrames=' + bb + ' lbankFrames=' + l +
       ' elapsedMs=' + (Date.now() - started));
-    void durable.append({ event: 'feed_health', signalStats: strategy.signals.stats,
+    try { experiment?.tick(); } catch { experimentError = 'experiment_persistence_failed'; }
+    void durable.append({ event: 'feed_health', experimentProfile, experimentError, hunterPlan: experiment?.state.plan, signalStats: strategy.signals.stats,
       entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
       heapUsedBytes: process.memoryUsage().heapUsed,
       capture: { pairs: capturePairCount, ...capture.totals },

@@ -58,6 +58,21 @@
       </div>
     </div>
 
+    <section class="panel" id="experimentPanel">
+      <h2>Account experiment</h2>
+      <p>Choose trading rules and active-time preference independently. Save while stopped, then start normally.</p>
+      <form id="experimentForm">
+        <label><input type="checkbox" id="experimentEnabled"> Use experimental modes (replaces manual trading hours)</label>
+        <label>Trading mode <select id="experimentTrading"><option value="A">A · Broad Control</option><option value="B">B · Liquid Window · $30,000 depth</option><option value="C">C · Smart Selector · recording only, no entries</option></select></label>
+        <label>Opportunity Hunter <select id="experimentHunter"><option value="1">1 · Asia · prefers 00:00–08:00 UTC</option><option value="2">2 · Europe · prefers 06:00–14:00 UTC</option><option value="3">3 · Americas · prefers 12:00–20:00 UTC</option><option value="4">4 · Pacific · prefers 18:00–02:00 UTC</option></select></label>
+        <button type="submit" id="saveExperiment">Save modes for next start</button>
+      </form>
+      <p id="experimentSaved" role="status"></p>
+      <p id="hunterStatus" role="status"></p>
+      <p class="muted">12 planned hours: 8 preferred + 4 flexible. Strong recent opportunities can replace future fallback blocks or extend to 16 planned hours. Restarting does not reset budgets. Downtime and safety blocks can reduce actual eligible hours. Mode C evaluates candidates without sending new entries. Exits remain managed.</p>
+      <p class="muted">Research settings, not proven profit or restriction protection. This dashboard controls one account/runtime; it does not coordinate other servers.</p>
+    </section>
+
     <details class="panel daily-hours" id="dailyHoursPanel">
       <summary>Daily trading schedule <span id="dailyHoursSaved" class="muted"></span></summary>
       <p class="muted">Active: 2 hours on, 1 off. Semi-active: 1 hour on, 2 off. Inactive: no new entries. Each cycle starts at its range's start.</p>

@@ -55,5 +55,19 @@ test('daily schedule API validates, persists, clears overrides and never starts 
     assert.equal(restarted.entrySchedule.overridden, false);
     assert.equal(restarted.canStart, true);
     assert.equal((await fetch(origin + '/daily-entry-schedule.js')).status, 200);
+    const profile = {version:1,enabled:true,tradingMode:'B',hunterVariation:3};
+    assert.equal((await post('set-experiment-profile',profile,{Origin:'http://other.example'})).status,403);
+    assert.equal((await post('set-experiment-profile',{...profile,tradingMode:'unknown'})).status,400);
+    assert.equal((await post('set-experiment-profile',profile)).status,200);
+    assert.deepEqual((await get()).experimentProfile,profile);
+    assert.equal((await get()).canStop,false);
+    assert.equal((await post('hours-active')).status,409);
+    assert.equal((await post('set-entry-schedule',schedule)).status,409);
+    await stop(); await start();
+    assert.deepEqual((await get()).experimentProfile,profile);
+    assert.equal((await get()).canStop,false);
+    assert.equal((await post('set-experiment-profile',{...profile,enabled:false})).status,200);
+    assert.equal((await post('set-entry-schedule',schedule)).status,200);
+
   } finally { if (child) await stop(); await rm(runtime, { recursive: true, force: true }); }
 });

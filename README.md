@@ -94,3 +94,7 @@ This is a historical snapshot, not a live feed or complete exchange history. Fil
 | [Latency](docs/latency.md) | Timing definitions, transport and reproducible measurements |
 
 The deterministic execution path does not call an LLM. OpenClaw and DeepSeek are optional operational tools, not dependencies of the strategy. A visible cross-exchange gap is not proof of available liquidity or profitability.
+
+## Entry-mode and Opportunity Hunter experiments
+
+The LBank dashboard now has independent trading-mode (A/B/C) and Opportunity Hunter (1–4) selectors. Experiments are disabled by default. Save while stopped, then start normally. Mode C is recording-only; A/B retain existing trading safeguards. See [research findings, settings, and limitations](docs/research/2026-11-29/README.md) before enabling. Publishing these settings does not deploy them to a VPS.
