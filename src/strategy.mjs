@@ -775,6 +775,7 @@ export class Strategy {
 
   async onSignal(signal) {
     const quote = this.market.snapshot(signal.symbol, signal.side, signal.at.wallMs);
+    this.risk?.observeCandidate?.(signal, quote);
     // Jump-proportional pricing is implemented but NOT enabled: the entry guard
     // that runs between intent and dispatch still enforces the authorized
     // slippage cap, so a deeper limit is abandoned there. Enable only after that
@@ -1458,6 +1459,24 @@ export class Strategy {
       const error = new Error('account_verification_pending');
       error.entryNotSent = true;
       throw error;
+    }
+    if (phase === 'open' && this.risk.entryExperiment) {
+      const decision = await this.risk.entryExperiment({ signal, order, quote, at: this.now().wallMs });
+      if (!decision.allowed) {
+        const error = new Error(decision.reason); error.entryNotSent = true; throw error;
+      }
+      // Persistence/journaling can take time. Never send on quotes aged by that work.
+      const checked = this.market.snapshot(signal.symbol, order.side, this.now().wallMs);
+      if (!checked.lbankUsable || !checked.binanceBook?.usable ||
+          checked.lbank?.receiptMs !== quote.lbank?.receiptMs ||
+          checked.binanceBook?.receiptMs !== quote.binanceBook?.receiptMs ||
+          checked.lbank?.levels !== quote.lbank?.levels ||
+          checked.lbank?.bid !== quote.lbank?.bid || checked.lbank?.ask !== quote.lbank?.ask ||
+          checked.binanceBook?.bid !== quote.binanceBook?.bid || checked.binanceBook?.ask !== quote.binanceBook?.ask ||
+          duration(signal.at, this.now()) > 500) {
+        const error = new Error('experiment_quote_changed'); error.entryNotSent = true; throw error;
+      }
+      dispatch = this.now();
     }
     } catch(error){
       if(error?.entryNotSent===true)await this.journal({event:'order_abandoned',clientOrderId,phase,signalId:signal.id,symbol:signal.symbol,reason:error.message,cycleTiming:error.cycleTiming??cycleTiming});

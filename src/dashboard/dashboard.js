@@ -817,6 +817,7 @@ async function refreshLbankRunner() {
     }
     renderEntryHours(state.entrySchedule, state.canSetHours);
     refreshDailyHours(state);
+    renderExperiment(state);
     startLbankButton.disabled = lbankStartPending || !state.canStart;
     stopLbankButton.disabled = lbankStartPending || !state.canStop;
     restartLbankButton.disabled = lbankStartPending || !state.canStop;
@@ -1031,3 +1032,39 @@ $('dailyHoursForm').addEventListener('submit', async event => {
 
 void refreshLbankRunner();
 setInterval(refreshLbankRunner, 3000);
+
+let experimentDirty = false;
+$('experimentForm').addEventListener('input', () => { experimentDirty = true; });
+function renderExperiment(state) {
+  const p = state.experimentProfile;
+  if (!p) return;
+  if (!experimentDirty) {
+    $('experimentEnabled').checked = p.enabled;
+    $('experimentTrading').value = p.tradingMode;
+    $('experimentHunter').value = p.hunterVariation;
+  }
+  for (const id of ['experimentEnabled','experimentTrading','experimentHunter','saveExperiment']) $(id).disabled = !state.canSetExperiment;
+  set('experimentSaved', `Saved: ${p.enabled ? 'enabled' : 'disabled'} · trading ${p.tradingMode} · Hunter ${p.hunterVariation}`);
+  const plan = state.hunterState?.plan, slot = Math.floor(Date.now()/1800000)%48;
+  const today = plan?.day === Math.floor(Date.now()/86400000);
+  const d = today ? plan.decisions.find(x => x.slot === slot) : null;
+  set('hunterStatus', !p.enabled ? 'Existing manual schedule applies.' :
+    `${p.tradingMode === 'C' ? 'Recording-only mode. ' : ''}${d ? (d.active ? 'Eligible' : 'Resting') + ' · ' + d.reason.replaceAll('_',' ') : 'Waiting for runner schedule evaluation.'}`);
+  if (p.enabled) {
+    set('entryHoursMode', 'Opportunity Hunter ' + p.hunterVariation);
+    set('entryHoursNext', 'UTC · see account experiment status');
+    for (const id of ['hoursActive','hoursIdle','hoursScheduled','saveDailyHours']) if ($(id)) $(id).disabled = true;
+  }
+}
+$('experimentForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  $('saveExperiment').disabled = true;
+  try {
+    const response = await fetch(runnerEndpoint, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-LBank-Action': 'set-experiment-profile' },
+      body: JSON.stringify({version:1,enabled:$('experimentEnabled').checked,tradingMode:$('experimentTrading').value,hunterVariation:Number($('experimentHunter').value)}) });
+    const result = await response.json();
+    if (!response.ok) throw Error(result.status);
+    experimentDirty = false;
+    await refreshLbankRunner();
+  } catch (e) { set('experimentSaved', e.message); $('saveExperiment').disabled = false; }
+});

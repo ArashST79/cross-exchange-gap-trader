@@ -1,0 +1,68 @@
+{
+  "scope": "Research test specifications; no bot deployed",
+  "common": {
+    "entry_cap_per_rolling_hour": 12,
+    "count_every_entry_send_including_rejected": true,
+    "exits_and_cancels_exempt": true,
+    "random_fillers": false,
+    "price_size_signal_exit_rules": "Hold identical across A/B/C; no fixed idle hours and no permanent coin whitelist in this experiment.",
+    "counter_persistence": "Persist across restarts; an entry cap is not a total API-request cap.",
+    "terminal_unknown": "Pause new exposure and reconcile; do not label unknown as no-fill.",
+    "restriction": "Stop new entries on platform restriction; these are not approved-safe frequency thresholds."
+  },
+  "modes": [
+    {
+      "id": "A",
+      "name": "Broad Control",
+      "policy": "Keep existing genuine Binance signal, remaining-gap floor, entry limit and sizing rule. Disable random filler entries. Maximum 12 new entry sends in a rolling 60 minutes; do not queue rejected candidates.",
+      "purpose": "A profit-preserving comparison baseline; isolates the benefit of selection.",
+      "diagnostic": {
+        "attempts": 331,
+        "fills": 64,
+        "net": 1906.188461561307,
+        "return_bps_sum": 10192.133992367622
+      },
+      "attempts_reduced_vs_A_pct": 0.0,
+      "historical_net_retained_vs_A_pct": 100.0
+    },
+    {
+      "id": "B",
+      "name": "Liquid Window",
+      "policy": "Same as A, plus at least 30,000 USDT of displayed executable liquidity inside the unchanged proposed limit. Buy: sum ask price \u00d7 base quantity where ask <= limit. Sell: sum bid price \u00d7 base quantity where bid >= limit. Convert contract units correctly. Do not widen the limit to satisfy the rule. Partial fills remain acceptable.",
+      "purpose": "Test absolute liquidity independently of account balance or margin.",
+      "diagnostic": {
+        "attempts": 131,
+        "fills": 54,
+        "net": 1736.5947065513406,
+        "return_bps_sum": 8310.56782901562
+      },
+      "attempts_reduced_vs_A_pct": 60.422960725075534,
+      "historical_net_retained_vs_A_pct": 91.10299120837944
+    },
+    {
+      "id": "C",
+      "name": "Smart Selector",
+      "policy": "Same as A, plus a frozen pre-send fill-ranking model. Train only on prior-day actual terminal outcomes. Inputs: executable size/depth ratio, proposed notional, remaining gap, spread, LBank and Binance quote ages, and limit aggressiveness. Accept scores above the training sample 70th percentile. In the historical replay only, the warm-up fallback was size/depth <=10%; the supplied current model has 831 training examples, so new tests can start with a trained model. Missing features mean skip and log.",
+      "purpose": "Test whether several observable factors beat absolute liquidity alone; shadow-test integration before live use.",
+      "diagnostic": {
+        "attempts": 139,
+        "fills": 58,
+        "net": 1811.5042625211863,
+        "return_bps_sum": 8582.629544344061
+      },
+      "attempts_reduced_vs_A_pct": 58.006042296072515,
+      "historical_net_retained_vs_A_pct": 95.03279969691101
+    }
+  ],
+  "evidence": {
+    "full_feature_cohort": 831,
+    "filled_entries": 166,
+    "partial_filled_entries": 8,
+    "later_half_candidates": 416,
+    "baseline_uncapped_closed_net": 2138.706709822121,
+    "evaluation": "Retrospective selected-entry outcomes with historical sizes/fills/exits. Thresholds explored on same data; not untouched validation. No proof of restriction delay.",
+    "model_cold_start_fallback_in_replay": "size/depth <=10% until prior-day training >=150 examples",
+    "external_validity": "Four own accounts with pre-send logs only. Do not extrapolate to Ramtin, Shervin or Kamidoge without new logs."
+  },
+  "test_design": "Run A/B/C in shadow on identical candidates first. For profit/fill comparison use prescheduled account/block assignments and identical exposure/exit rules; do not send all three orders for the same opportunity. For account-restriction comparisons keep one mode fixed per account: crossover contaminates lifetime conclusions. Record confirmed restriction/withdrawal settlement times. Start with two or three arms, not ten. Do not judge from a handful of trades."
+}

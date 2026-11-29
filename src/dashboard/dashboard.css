@@ -184,3 +184,14 @@ footer { padding: 9px 15px; min-height: 41px; }
 .attempt-overview-scroll{overflow:auto;margin:14px 0}.attempt-overview th{color:#91b9aa}.attempt-prices{padding-top:12px;margin-top:14px;border-top:1px solid #36564d}.attempt-prices h4{font-size:13px}
 
 .tape-baseline{background:#38341e!important}.baseline{color:#edcf82}
+
+#experimentPanel { padding: 22px; }
+#experimentPanel h2 { font-size: 20px; margin: 0 0 10px; }
+#experimentPanel p { margin: 10px 0; line-height: 1.5; }
+#experimentForm { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 20px 0; }
+#experimentForm label { display: flex; flex-direction: column; gap: 8px; }
+#experimentForm label:first-child { grid-column: 1 / -1; flex-direction: row; align-items: center; }
+#experimentForm select { width: 100%; min-width: 0; }
+#saveExperiment { justify-self: start; grid-column: 1 / -1; }
+#experimentSaved, #hunterStatus { font-size: 14px; }
+@media (max-width: 640px) { #experimentForm { grid-template-columns: 1fr; } }

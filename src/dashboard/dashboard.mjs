@@ -1,3 +1,4 @@
+import { profileFile, profileStateFile, readProfile, validateProfile } from '../live/experiment-profiles.mjs';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -252,6 +253,9 @@ createServer(async (req, res) => {
       return reply(200, { canStart: runnerConfigured && !runner,
       canStop: Boolean(runnerReady && runner?.connected && !drainAction), status: runnerStatus,
       canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
+      experimentProfile: readProfile(join(runtimeDirectory, profileFile)),
+      canSetExperiment: runnerConfigured && !runner && !savingEntryOverride,
+      hunterState: await readFile(join(runtimeDirectory, profileStateFile), 'utf8').then(JSON.parse).catch(() => null),
       dailyEntrySchedule: dailyEntrySchedule ?? defaultDailySchedule(),
       customEntrySchedule: Boolean(dailyEntrySchedule),
       canChangeControls: Boolean(runnerReady && runner?.connected && !drainAction),
@@ -265,6 +269,26 @@ createServer(async (req, res) => {
     }
     if (!runnerConfigured) return reply(409, { status: runnerStatus });
     if (savingEntryOverride && ['start-live', 'restart-live'].includes(action)) return reply(409, { status: 'Wait for the schedule change to finish.' });
+    if (action === 'set-experiment-profile') {
+      if (runner || savingEntryOverride) return reply(409, { status: 'Stop the runner before changing test modes.' });
+      savingEntryOverride = true;
+      try {
+        let body = '';
+        for await (const chunk of req) { body += chunk.toString(); if (body.length > 4096) return reply(413, { status: 'Profile is too large.' }); }
+        let profile;
+        try { profile = validateProfile(JSON.parse(body)); } catch (e) { return reply(400, { status: e.message }); }
+        const previous = await readFile(join(runtimeDirectory, profileStateFile), 'utf8').then(JSON.parse).catch(e => {
+          if (e.code === 'ENOENT') return null; throw e;
+        });
+        if (profile.enabled && previous?.plan?.day === Math.floor(Date.now() / 86400000) && previous.plan.variation !== profile.hunterVariation)
+          return reply(409, { status: 'Choose a different Hunter variation after 00:00 UTC, so today’s time budget cannot reset.' });
+        await mkdir(runtimeDirectory, { recursive: true });
+        await saveSchedule(join(runtimeDirectory, profileFile), profile);
+        return reply(200, { status: 'Saved for next start. No bot was started.', experimentProfile: profile });
+      } catch { return reply(500, { status: 'Could not save the experiment profile.' }); }
+      finally { savingEntryOverride = false; }
+    }
+    if (['set-entry-schedule', 'hours-active', 'hours-idle', 'hours-scheduled'].includes(action) && readProfile(join(runtimeDirectory, profileFile)).enabled) return reply(409, { status: 'Opportunity Hunter controls hours. Disable the experiment while stopped to use manual hours.' });
     if (action === 'set-entry-schedule') {
       if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending' });
       if (runner && (!runnerReady || !runner.connected || drainAction)) return reply(409, { status: 'Wait until the runner is ready or stopped before saving hours.' });
