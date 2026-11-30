@@ -197,7 +197,7 @@ async function tap(row) {
   // The broker fsyncs order_send_attempt before Chrome sends, flushing these
   // earlier records as part of the same durable order boundary.
   await durable.append(row, { sync: row.event !== 'exposure_state' && row.event !== 'order_intent' });
-  if (!experimentProfile.enabled && majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
+  if (majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
       row.status === 'accepted' && row.orderId) {
     await updateMajorCycle(state => countGapOrder(state, row));
   }
@@ -354,7 +354,7 @@ try {
     cooldownJitter: 0.3,
     readyMaxAgeMs: 15_000,
     canEnter: signal => !operatorDrain && !rotationPending && !checkingSchedule &&
-      (experimentProfile.enabled || !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining)) &&
+      !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
       balance > 0 && orderReady(signal.symbol),
     risk: { maxNotionalUsdt: 100000, marginPlan,
       maxBaseQuantity: 1e9, slippageBps: 10,
@@ -375,8 +375,9 @@ try {
         }
       },
       entryExperiment: experimentProfile.enabled ? ({ order, quote, at }) => {
-        const features = entryFeatures(quote, order);
-        const decision = tradingDecision(experimentProfile.tradingMode, features, order.random);
+        const features = order.random ? null : entryFeatures(quote, order);
+        const decision = order.random ? { allowed: true, reason: 'scheduled_major_entry' }
+          : tradingDecision(experimentProfile.tradingMode, features);
         const audit = { profile: experimentProfile, features, decision, at };
         if (!decision.allowed) return { ...decision, audit };
         try {
@@ -738,7 +739,7 @@ try {
   let nextMajorAccountCheckAt = 0;
   let nextMajorEntryAttemptAt = 0;
   const randomTimer = setInterval(async () => {
-    if (experimentProfile.enabled || checkingSchedule || changingControls || stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
+    if (checkingSchedule || changingControls || stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
     checkingSchedule = true;
     try {
       const now = Date.now();
