@@ -291,7 +291,7 @@ function limits(rules, side, quote, quoteNotional, guardBps, maxBaseQuantity, re
 }
 
 export class Strategy {
-  constructor({ market = new Market(), broker, journal, now = clock, risk, canEnter = () => true,
+  constructor({ market = new Market(), broker, journal, now = clock, risk, canEnter = () => true, entryGuard = null,
     moveThresholdBps = SIGNAL_MOVE_BPS,
     globalCooldownMs = 300000, pairCooldownMs = 600000, minAttemptGapMs = 0, cooldownJitter = 0,
     readyMaxAgeMs = Infinity,
@@ -319,6 +319,9 @@ export class Strategy {
     this.entriesBlocked = false;
     this.blockReason = null;
     this.canEnter = canEnter;
+    // Permission is independent of the recoverable exposure flags below.
+    // Flat-account recovery must never clear a venue/account restriction.
+    this.entryGuard = entryGuard;
     this.sleep = sleep;
     this.incident = null;
     this.globalCooldownMs = globalCooldownMs;
@@ -373,6 +376,24 @@ export class Strategy {
   hasFreshExposure() {
     return this.exposureState === 'ready' && this.stateVerifiedAt !== null &&
       this.now().wallMs - this.stateVerifiedAt <= this.readyMaxAgeMs;
+  }
+
+  entryRestrictionReason() {
+    if (this.entryGuard == null) return null;
+    try {
+      return this.entryGuard.canEnter() === true ? null
+        : this.entryGuard.reason ?? 'venue_account_restricted';
+    } catch { return 'venue_entry_guard_unavailable'; }
+  }
+
+  assertEntryPermission() {
+    const reason = this.entryRestrictionReason();
+    if (reason === null) return;
+    const error = new Error(reason);
+    error.code = reason;
+    error.definitive = true;
+    error.entryNotSent = true;
+    throw error;
   }
 
   // Entries proceed without a venue query only while the local state is ready
@@ -616,6 +637,8 @@ export class Strategy {
   // the entry ignores the momentum gates, and it is held 10-30 minutes before the
   // deadline closes it. One position at a time and the stop still apply.
   async randomEntry({ symbol, orderKind = 'market', holdMsMin = 600000, holdMsMax = 1200000, majorLeverage }) {
+    const restriction = this.entryGuard == null ? null : this.entryRestrictionReason();
+    if (restriction) return { skipped: restriction };
     if (this.risk?.entriesActive?.(this.now().wallMs) === false) return { skipped: 'schedule_idle' };
     const cooldown = this.entryCooldownReason(symbol, this.now());
     if (cooldown) return { skipped: cooldown };
@@ -786,11 +809,12 @@ export class Strategy {
     const eligible = binanceJump ? jumpGapEntry(signal, quote).ok : acceptable(quote, MIN_EXECUTABLE_GAP_BPS, maxSpreadBps);
     const scheduleIdle = this.risk?.entriesActive?.(this.now().wallMs) === false;
     const cooldown = this.entryCooldownReason(signal.symbol, signal.at);
+    const restriction = this.entryGuard == null ? null : this.entryRestrictionReason();
     if (!eligible || !this.broker || scheduleIdle || this.busy || this.halted || this.entriesBlocked ||
-        this.canEnter(signal) !== true || cooldown) {
+        this.canEnter(signal) !== true || cooldown || restriction) {
       await this.journal({ event: 'signal', signal, quote, eligible, entryPolicy: binanceJump ? 'jump_gap_lbank' : this.entryPricing, entryGapBps: binanceJump ? jumpGapEntry(signal,quote).gapBps : null, mode: this.broker ? 'staged' : 'shadow',
         disposition: !eligible ? 'quote_gate' : !this.broker ? 'shadow' :
-          scheduleIdle ? 'schedule_idle' : cooldown ?? 'busy_halted_or_cooldown' });
+          restriction ?? (scheduleIdle ? 'schedule_idle' : cooldown ?? 'busy_halted_or_cooldown') });
       return;
     }
     this.busy = true;
@@ -1341,6 +1365,7 @@ export class Strategy {
   }
 
   async order(signal, phase, order) {
+    if (phase === 'open' && order.reduceOnly !== true && this.entryGuard != null) this.assertEntryPermission();
     this.currentOrderId = null;
     const clientOrderId = randomUUID();
     await this.journal({ event: 'order_intent', phase, signalId: signal.id, clientOrderId,
@@ -1452,6 +1477,7 @@ export class Strategy {
       error.entryNotSent = true;
       throw error;
     }
+    if (phase === 'open' && order.reduceOnly !== true && this.entryGuard != null) this.assertEntryPermission();
     if (phase === 'open' && this.risk.cachedOnlyPreflight === true &&
         (this.exposureState !== 'entry_pending' || this.stateVerifiedAt === null ||
           dispatch.wallMs - this.stateVerifiedAt > this.readyMaxAgeMs)) {

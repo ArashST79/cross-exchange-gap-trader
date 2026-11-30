@@ -69,7 +69,7 @@ function launch(command, args, options = {}) {
   });
 }
 
-export async function main() {
+export async function main({ newAccount = process.argv.includes('--new-account') } = {}) {
   const [major, minor] = process.versions.node.split('.').map(Number);
   if (major < 22 || (major === 22 && minor < 18)) throw Error('Install Node.js 22.18 or newer, then run setup again.');
   process.chdir(root);
@@ -102,8 +102,8 @@ export async function main() {
     try { await client.send('Target.createTarget', { url: futuresUrl }); } finally { client.close(); }
   }
   console.log(`Chrome connected on port ${cdpPort}. Log into LBank in that browser window.`);
-  console.log('Waiting for login. No trades will be placed. Press Ctrl+C to cancel setup.');
-  for (;;) {
+  if (!newAccount) console.log('Waiting for login. No trades will be placed. Press Ctrl+C to cancel setup.');
+  for (; !newAccount;) {
     let client;
     try {
       const target = await findPage();
@@ -116,7 +116,7 @@ export async function main() {
     finally { client?.close(); }
     await pause(1500);
   }
-  console.log('LBank login detected. Preparing dashboard...');
+  console.log(newAccount ? 'Preparing the account-switch dashboard. Trading stays stopped until you confirm the new login and press Start.' : 'LBank login detected. Preparing dashboard...');
   const runtime = join(root, 'runtime');
   mkdirSync(runtime, { recursive: true });
   const stateFile = join(runtime, 'setup-dashboard.json');
@@ -145,13 +145,24 @@ export async function main() {
     } finally { closeSync(log); }
     let ready = false;
     for (let attempt = 0; attempt < 40; attempt++) {
-      try { const s = await json(`http://127.0.0.1:${port}/api/lbank-runner`); if (s.canStart && s.status === 'Ready to start') { ready = true; break; } } catch {}
+      try { const s = await json(`http://127.0.0.1:${port}/api/lbank-runner`); if (typeof s.canStart === 'boolean' && s.status !== 'Live launch is disabled') { ready = true; break; } } catch {}
       await pause(250);
     }
     if (!ready) throw Error('Dashboard could not start. Check runtime/dashboard.log.');
     writeFileSync(stateFile, JSON.stringify({ root, cdpPort, port, pid: child.pid }));
   }
   const dashboardUrl = `http://127.0.0.1:${port}/`;
+  if (newAccount) {
+    const current = await json(dashboardUrl + 'api/lbank-runner');
+    if (!current.accountSwitch) throw Error('The running dashboard is an older version. Stop its bot safely, close that dashboard, then run this launcher again.');
+    if (current.accountSwitch.canSwitch) {
+      const response = await fetch(dashboardUrl + 'api/lbank-runner', {
+        method: 'POST', headers: { Origin: dashboardUrl.slice(0, -1), 'X-LBank-Action': 'switch-account' },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) throw Error('The account switch could not start. Open the dashboard and read its account-switch status.');
+    }
+  }
   const client = await new CDP(browser.webSocketDebuggerUrl).connect();
   try {
     const { targetInfos } = await client.send('Target.getTargets');
@@ -160,6 +171,7 @@ export async function main() {
     else await client.send('Target.createTarget', { url: dashboardUrl });
   } finally { client.close(); }
   console.log(`Ready: ${dashboardUrl}`);
+  if (newAccount) console.log('Account switch opened. Complete any official logout confirmation, log into the new account, then click Confirm new login in the dashboard.');
   console.log('Setup does not start or restart trading. Press Start in the dashboard when you are ready.');
   console.log('Chrome and the dashboard stay open after setup exits. Run setup again to reconnect.');
 }

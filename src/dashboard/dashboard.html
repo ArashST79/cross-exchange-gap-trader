@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light">
   <title>Cross-Exchange Execution Monitor</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" type="module"></script>
@@ -37,6 +37,62 @@
       </form>
     </div>
 
+    <section class="panel workspace-panel" id="accountPanel" aria-labelledby="accountHeading">
+      <div class="panel-head"><div><h2 id="accountHeading">Trading account</h2><p>Switch after the current bot finishes managing its positions.</p></div><span class="unit">ACCOUNT</span></div>
+      <div class="workspace-body">
+        <div class="workspace-actions">
+          <button type="button" id="switchAccount" disabled>Log out &amp; use a new account</button>
+          <button type="button" id="confirmAccountLogin" hidden disabled>I have signed in — verify account</button>
+        </div>
+        <p id="accountSwitchStatus" role="status">Checking account controls…</p>
+        <p class="muted">The official LBank page handles login. Verifying a new account leaves the bot stopped until you press Start.</p>
+      </div>
+    </section>
+
+    <section class="panel workspace-panel" id="randomHoursPanel" aria-labelledby="randomHoursHeading">
+      <div class="panel-head"><div><h2 id="randomHoursHeading">20 active hours · 4 idle hours</h2><p>Three hours continuously active first, then a fresh daily draw of hourly entry windows.</p></div><span class="unit">TOKYO</span></div>
+      <div class="workspace-body">
+        <div class="workspace-actions">
+          <button type="button" id="enableRandomHours" disabled>Use randomized hours</button>
+          <button type="button" id="boostRandomHours" disabled>Active for the next 3 hours</button>
+          <button type="button" id="disableRandomHours" disabled>Use saved daily schedule</button>
+        </div>
+        <p id="randomHoursStatus" role="status">Checking saved hours…</p>
+        <div id="randomHoursPreview" class="random-hours-preview" aria-label="24 hourly entry windows" hidden></div>
+        <p id="randomHoursWindows" class="muted"></p>
+        <p class="muted">Idle windows pause new entries. Existing positions keep their normal management. Restarting preserves the draw; the 3-hour button explicitly starts a new active period.</p>
+      </div>
+    </section>
+
+    <section class="panel workspace-panel" id="paperComparisonPanel" aria-labelledby="paperComparisonHeading">
+      <div class="panel-head"><div><h2 id="paperComparisonHeading">Paper comparison</h2><p>Scheduled + gap trades versus gap trades only, on the same incoming market data.</p></div><span class="unit">PAPER ONLY</span></div>
+      <div class="workspace-body">
+        <form id="paperComparisonForm" class="workspace-actions">
+          <label>Notional per trade (USDT)<input id="paperNotional" type="number" min="1" max="100000" step="0.01" value="100" required></label>
+          <label>Fee per side (%)<input id="paperFeePercent" type="number" min="0" max="1" step="0.001" value="0.06" required></label>
+          <button type="submit" id="startPaperComparison" disabled>Start 3-hour comparison</button>
+          <button type="button" id="stopPaperComparison" disabled>Stop new paper entries</button>
+        </form>
+        <p id="paperComparisonStatus" role="status">Checking paper comparison…</p>
+        <div class="paper-results" aria-live="polite">
+          <article><span>Scheduled + gap</span><strong id="paperWithScheduled">—</strong><small id="paperWithScheduledTrades">No result yet</small></article>
+          <article><span>Gap only</span><strong id="paperGapOnly">—</strong><small id="paperGapOnlyTrades">No result yet</small></article>
+          <article><span>Difference after assumed fees</span><strong id="paperDifference">—</strong><small id="paperComparisonVerdict">Waiting for observed data</small></article>
+        </div>
+        <p id="paperComparisonAssumptions" class="muted">Simulated fills and fees; funding is excluded. Each version has its own open positions, so its eligible trades can differ. No real orders are placed and the live strategy is unchanged.</p>
+        <div class="workspace-actions"><a id="paperReportLink" hidden>Download trade-by-trade report</a></div>
+        <details class="paper-experiment">
+          <summary>Paper loss-limit experiment</summary>
+          <p class="muted">Simulates one BTC position with a close trigger at 5% of the hypothetical balance and a ten-minute deadline. It cannot force a loss or guarantee the final percentage. Its result is separate from both comparison versions.</p>
+          <form id="paperLossForm" class="workspace-actions">
+            <label>Hypothetical balance (USDT)<input id="paperLossBalance" type="number" min="1" max="100000" step="0.01" value="40" required></label>
+            <button type="submit" id="startPaperLossExperiment" disabled>Run paper experiment</button>
+          </form>
+          <p id="paperLossStatus" role="status">Start the paper comparison to receive public market data first.</p>
+        </details>
+      </div>
+    </section>
+
     <div class="toolbar">
       <div class="context"><span id="symbolCount">—</span><span id="bookRate">—</span><span id="strategy">—</span></div>
       <div class="filters">
@@ -59,10 +115,10 @@
     </div>
 
     <details class="panel daily-hours" id="dailyHoursPanel">
-      <summary>Daily trading schedule <span id="dailyHoursSaved" class="muted"></span></summary>
+      <summary>Alternative daily schedule <span id="dailyHoursSaved" class="muted"></span></summary>
       <p class="muted">Active: 2 hours on, 1 off. Semi-active: 1 hour on, 2 off. Inactive: no new entries. Each cycle starts at its range's start.</p>
       <form id="dailyHoursForm">
-        <label>Timezone <select id="dailyHoursZone"><option value="UTC">UTC</option><option value="America/Toronto">America/Toronto</option></select></label>
+        <label>Timezone <select id="dailyHoursZone"><option value="UTC">UTC</option><option value="Asia/Tokyo">Asia/Tokyo</option><option value="America/Toronto">America/Toronto</option></select></label>
         <div id="dailyHoursRanges"></div>
         <button type="button" id="addDailyRange">Add time range</button>
         <p class="muted">Ranges can cross midnight. Matching start and end means 24 hours. Unassigned times are inactive. Open positions continue to be managed.</p>
@@ -70,7 +126,7 @@
         <p id="dailyHoursIntervals" class="muted"></p>
         <p id="dailyHoursMessage" role="status"></p>
         <div class="entry-hours"><button type="submit" id="saveDailyHours" disabled>Save schedule &amp; follow</button><button type="button" id="resetDailyHours">Discard edits</button></div>
-        <p class="muted">Saving replaces the daily schedule and clears manual Active/Idle overrides. It does not start the bot. Hours follow the selected local clock, including daylight-saving changes.</p>
+        <p class="muted">Saving selects this daily schedule instead of randomized hours and clears manual Active/Idle overrides. It does not start the bot. Hours follow the selected local clock, including daylight-saving changes.</p>
       </form>
     </details>
 
@@ -92,7 +148,7 @@
     </section>
 
     <section class="metrics" aria-label="Performance summary">
-      <article class="metric"><span>LBank margin balance</span><strong id="lbankMarginBalance">—</strong><small id="lbankMarginReadAt">No recorded balance</small></article>
+      <article class="metric"><span>LBank futures margin balance</span><strong id="lbankMarginBalance">—</strong><small id="lbankMarginReadAt">No recorded balance</small></article>
       <article class="metric"><span>Signals</span><strong id="signals">—</strong><small id="signalDetail">Recorded by the runner</small></article>
       <article class="metric"><span>Median captured gap (est.)</span><strong id="captured">—</strong><small id="captureDetail">Before fees</small></article>
       <article class="metric"><span>Signal → dispatch</span><strong id="dispatch">—</strong><small id="dispatchDetail">Latest timing format</small></article>

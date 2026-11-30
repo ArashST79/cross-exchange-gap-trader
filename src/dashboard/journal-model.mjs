@@ -1,7 +1,21 @@
 import { timelineEvent } from './order-timeline.mjs';
+import { sanitizeVenueMessage } from '../live/venue-restrictions.mjs';
 
 const numeric = value => Number.isFinite(value) ? value : null;
 const wall = at => numeric(at?.wallMs) ?? numeric(at);
+
+function applyEntryPermission(session, permission, observedAt) {
+  if (!permission || typeof permission.blocked !== 'boolean') return;
+  const updatedAt = numeric(permission.updatedAt) ?? numeric(permission.clearedAt) ?? observedAt;
+  if (updatedAt === null || updatedAt < (session.entryPermission?.updatedAt ?? -Infinity)) return;
+  session.entryPermission = {
+    blocked: permission.blocked,
+    reason: permission.blocked && typeof permission.reason === 'string' && /^[a-z_]{1,80}$/.test(permission.reason)
+      ? permission.reason : permission.blocked ? 'venue_account_restricted' : null,
+    message: permission.blocked ? sanitizeVenueMessage(permission.details?.message) : null,
+    updatedAt,
+  };
+}
 
 export function journalModel(files) {
   const sessions = [], signals = [], attempts = [];
@@ -19,6 +33,10 @@ export function journalModel(files) {
     const latestCandidate = new Map();
     let active = null;
     for (const row of file.rows) {
+      if (typeof row.accountKey === 'string' && /^[a-f0-9]{64}$/.test(row.accountKey)) {
+        if (session.accountKey && session.accountKey !== row.accountKey) session.mixedAccounts = true;
+        if (!session.mixedAccounts) session.accountKey = row.accountKey;
+      }
       const at = wall(row.at);
       const linked = byClientOrder.get(row.clientOrderId)
         ?? (row.signalId != null ? trackedOrders.get(row.signalId + '/' + (row.basket ?? '')) : undefined);
@@ -59,6 +77,21 @@ export function journalModel(files) {
       }
       if (at !== null) session.lastAt = at;
       switch (row.event) {
+        case 'account_safety_started':
+          applyEntryPermission(session, row.permission, at);
+          break;
+        case 'venue_entry_restriction':
+          applyEntryPermission(session, { ...row, blocked: true }, at);
+          break;
+        case 'venue_entry_restriction_reviewed':
+        case 'venue_entry_restriction_cleared':
+          applyEntryPermission(session, { ...row.permission, blocked: false,
+            updatedAt: numeric(row.clearedAt) ?? numeric(row.updatedAt) ?? at }, at);
+          break;
+        case 'feed_health':
+          applyEntryPermission(session, row.venuePermission, at);
+          if (at !== null) session.heartbeat = { ...session.heartbeat, at };
+          break;
         case 'margin_balance_refreshed':
           if (lbankMulti && at !== null && numeric(row.balance) !== null && row.balance >= 0 &&
               at >= (session.marginBalance?.at ?? 0)) {

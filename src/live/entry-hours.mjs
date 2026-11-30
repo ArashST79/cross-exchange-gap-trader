@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { dailyMinuteStates, defaultDailySchedule, validateDailySchedule } from './daily-entry-schedule.mjs';
+import { randomEntriesActive, randomEntryHoursStatus } from './random-entry-hours.mjs';
 
 export const entryTimeZone = 'America/Toronto';
 export const entryOverrideFile = 'entry-hours-override.json';
@@ -26,16 +27,26 @@ function scheduledState(at, schedule) {
   }
   return p.current;
 }
-const overrideApplies = (at, override, schedule) => Boolean(override && at < override.until &&
-  override.scheduleRevision === schedule?.revision);
+// The fourth argument is opt-in: other venues retain the existing daily hours.
+// Explicit null means LBank's new random plan has not been started yet.
+const usesRandom = randomSchedule => randomSchedule !== undefined && randomSchedule?.enabled !== false;
+const overrideApplies = (at, override, schedule, randomSchedule) => Boolean(override && at < override.until &&
+  (usesRandom(randomSchedule)
+    ? typeof randomSchedule?.revision === 'string' && override.scheduleRevision === randomSchedule.revision
+    : override.scheduleRevision === schedule?.revision));
 
-export function entriesActive(at = Date.now(), override = null, schedule = null) {
-  return overrideApplies(at, override, schedule) ? override.active : scheduledState(at, schedule).active;
+export function entriesActive(at = Date.now(), override = null, schedule = null, randomSchedule = undefined) {
+  return overrideApplies(at, override, schedule, randomSchedule) ? override.active :
+    usesRandom(randomSchedule) ? randomEntriesActive(at, randomSchedule) : scheduledState(at, schedule).active;
 }
 
-export function entryScheduleStatus(at = Date.now(), override = null, schedule = null) {
-  const overridden = overrideApplies(at, override, schedule);
-  const active = entriesActive(at, override, schedule);
+export function entryScheduleStatus(at = Date.now(), override = null, schedule = null, randomSchedule = undefined) {
+  const overridden = overrideApplies(at, override, schedule, randomSchedule);
+  const active = entriesActive(at, override, schedule, randomSchedule);
+  if (usesRandom(randomSchedule)) {
+    const status = randomEntryHoursStatus(at, randomSchedule);
+    return { ...status, active, overridden, nextAt: overridden ? override.until : status.nextAt };
+  }
   const p = plan(schedule), minute = Math.floor(at / minuteMs);
   let nextAt = overridden ? override.until : null;
   if (!overridden) {
@@ -52,12 +63,14 @@ export function entryScheduleStatus(at = Date.now(), override = null, schedule =
   return { active, nextAt, timeZone: schedule?.timeZone ?? entryTimeZone, overridden };
 }
 
-export function makeEntryOverride(active, at = Date.now(), dailySchedule = null) {
-  const status = entryScheduleStatus(at, null, dailySchedule);
+export function makeEntryOverride(active, at = Date.now(), dailySchedule = null, randomSchedule = undefined) {
+  if (usesRandom(randomSchedule) && randomSchedule?.startedAt == null) return null;
+  const status = entryScheduleStatus(at, null, dailySchedule, randomSchedule);
   if (active === status.active) return null;
-  const matchingBlock = status.nextAt === null ? null : entryScheduleStatus(status.nextAt, null, dailySchedule);
+  const matchingBlock = status.nextAt === null ? null : entryScheduleStatus(status.nextAt, null, dailySchedule, randomSchedule);
+  const revision = usesRandom(randomSchedule) ? randomSchedule?.revision : dailySchedule?.revision;
   return { active, until: matchingBlock?.nextAt ?? at + 24 * hourMs,
-    ...(dailySchedule?.revision ? { scheduleRevision: dailySchedule.revision } : {}) };
+    ...(revision ? { scheduleRevision: revision } : {}) };
 }
 
 export async function readEntrySchedule(path) {

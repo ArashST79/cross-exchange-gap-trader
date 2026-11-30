@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { confirmedJumpPolicy, jumpThresholdFile, readJumpThreshold, validJumpThreshold } from './live/confirmed-jump-signals.mjs';
 import { entriesActive, entryOverrideFile, entryScheduleFile, entryScheduleStatus, readEntryOverride, readEntrySchedule } from './live/entry-hours.mjs';
+import { randomEntryHoursFile, prepareRandomEntryHours, readRandomEntryHours, saveRandomEntryHours } from './live/random-entry-hours.mjs';
 import { validateDailySchedule } from './live/daily-entry-schedule.mjs';
 // Supervised multi-symbol live run. The execution gate is intentionally removed
 // at the owner's explicit instruction. Trading is continuous: after each verified
@@ -23,20 +24,27 @@ import { MinuteVolatility, prefillMinuteVolatility } from './live/minute-volatil
 import { DurableJournal } from './live/journal.mjs';
 import { acquireLock } from './live/lock.mjs';
 import { LbankFuturesBroker } from './live/lbank-broker.mjs';
+import { attachAccountSafety } from './live/account-safety.mjs';
 
 let operatorDrain = false;
+let shutdownRequested = false;
+const requestShutdown = () => { shutdownRequested = true; };
 let entryOverride = null;
 let dailyEntrySchedule = null;
+let randomEntryHours = null;
 let receivedEntryOverride = false;
 let changingControls = false;
 process.on('message', message => {
-  if (message === 'drain') operatorDrain = true;
+  if (message === 'drain') { operatorDrain = true; requestShutdown(); }
   if (message?.type === 'entry-override') {
     entryOverride = message.override;
     receivedEntryOverride = true;
   }
   if (message?.type === 'lbank-controls') void changeControls(message);
 });
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => { operatorDrain = true; requestShutdown(); });
+}
 process.channel?.unref();
 
 if(process.env.LBANK_ENABLE_LIVE!=='1'){console.error('Set LBANK_ENABLE_LIVE=1 to explicitly enable the LBank cycle runner.');process.exit(1);}
@@ -53,6 +61,7 @@ const maxSeconds = Number(process.argv[2] ?? 0); // 0 = no deadline
 // Legacy constructor field; live signals use the 80 bps LBank-cycle policy below.
 const moveThresholdBps = Number(process.env.LIVE_MOVE_BPS ?? 100);
 const started = Date.now();
+const deadline = maxSeconds > 0 ? started + maxSeconds * 1000 : Infinity;
 const stamp = new Date().toISOString().replace(/[:.]/g, '-');
 const journalPath = 'live-multi-orders-' + stamp + '.jsonl';
 const resultPath = 'live-multi-result-' + stamp + '.json';
@@ -107,7 +116,7 @@ const stop = new AbortController();
 const volatility = new MinuteVolatility();
 void prefillMinuteVolatility(volatility, [...movers, ...pairs], stop.signal);
 const sockets = new Set();
-const timers = new Set();
+const socketTimers = new Set();
 const pending = new Set();
 let success = false, failure = null, entrySeen = false, submitted = false, haltedReason = null;
 let completedTrades = 0, lastFlatAt = null, haltToken = 0;
@@ -118,12 +127,37 @@ let exposureUnknown = false;
 // declared inside the startup try block, throwing ReferenceError and killing the
 // process ~12s after any halt while exposure was still being managed.
 let strategyRef = null;
+let accountSafety = null;
 let fillRow = null, flatRow = null;
 let balance = null;
 let rotationPending = false;
 let majorEntryCycle;
 let checkingSchedule = false;
 let cycleWrites = Promise.resolve();
+
+function shutdownPending() {
+  return shutdownRequested || operatorDrain || stop.signal.aborted || Date.now() >= deadline;
+}
+
+function assertEntryBeforeSend() {
+  const reason = shutdownPending() ? 'runner_shutting_down' :
+    !entriesActive(Date.now(), entryOverride, dailyEntrySchedule, randomEntryHours) ? 'entry_hours_idle' : null;
+  if (reason === null) return;
+  const error = new Error(reason);
+  error.code = reason;
+  error.entryNotSent = true;
+  error.definitive = true;
+  throw error;
+}
+
+function trackActiveWork(work) {
+  pending.add(work);
+  void work.catch(() => {
+    failure = failure ?? 'dispatch_error';
+    requestShutdown();
+  }).finally(() => pending.delete(work));
+  return work;
+}
 
 function updateMajorCycle(update) {
   const work = cycleWrites.then(async () => {
@@ -139,7 +173,8 @@ function updateMajorCycle(update) {
 
 async function changeControls({ id, action, threshold, leverage, schedule }) {
   const reply = status => process.connected && process.send({ type: 'lbank-controls-result', id, status }, () => {});
-  if (!strategyRef || operatorDrain || changingControls || (action !== 'set-gap' && checkingSchedule)) {
+  if (!strategyRef || shutdownPending() || changingControls ||
+      (['set-major', 'defer-major'].includes(action) && checkingSchedule)) {
     reply('The runner is busy with another change or a major entry. Try again shortly.');
     return;
   }
@@ -152,8 +187,20 @@ async function changeControls({ id, action, threshold, leverage, schedule }) {
       await updateMajorCycle(deferMajorEntry);
     } else if (action === 'set-entry-schedule') {
       const next = validateDailySchedule(schedule);
+      const randomDisabled = prepareRandomEntryHours(randomEntryHours, Date.now(), { enabled: false });
       await saveSchedule(entryScheduleFile, next);
+      await saveRandomEntryHours(randomEntryHoursFile, randomDisabled);
+      await saveSchedule(entryOverrideFile, null);
       dailyEntrySchedule = next;
+      randomEntryHours = randomDisabled;
+      entryOverride = null;
+    } else if (['random-hours-enable', 'random-hours-boost', 'random-hours-disable'].includes(action)) {
+      const next = prepareRandomEntryHours(randomEntryHours, Date.now(), {
+        enabled: action !== 'random-hours-disable', activate: true, boost: action === 'random-hours-boost',
+      });
+      await saveRandomEntryHours(randomEntryHoursFile, next);
+      await saveSchedule(entryOverrideFile, null);
+      randomEntryHours = next;
       entryOverride = null;
     } else if (action === 'set-major' && validMajorSettings(threshold, leverage)) {
       await updateMajorCycle(state => setMajorSettings(state, threshold, leverage));
@@ -161,6 +208,9 @@ async function changeControls({ id, action, threshold, leverage, schedule }) {
       reply('Invalid control setting');
       return;
     }
+    accountSafety?.diagnostics.updateSettings({ jumpThresholdBps: strategyRef.signals.thresholdBps,
+      ordersPerMajor: majorEntryCycle?.ordersPerMajor, majorLeverage: majorEntryCycle?.majorLeverage ?? 20,
+      dailySchedule: dailyEntrySchedule });
     reply(null);
   } catch {
     reply('Could not save the change');
@@ -200,6 +250,10 @@ const unsyncedDiagnostics = new Set([
 ]);
 
 async function tap(row) {
+  if (accountSafety) {
+    row = { ...row, accountKey: accountSafety.runtime.accountKey };
+    accountSafety.diagnostics.observeJournal(row);
+  }
   priceWindows.event(row);
   if (row.event === 'signal') row = { ...row, feedDiagnostics: feedDiagnostics(row.signal.symbol) };
   if (row.event === 'flat_verified' || (row.event === 'flat_verified_recovery' && row.hadExposure === true)) {
@@ -247,7 +301,7 @@ async function tap(row) {
     const check = (attempt) => {
       setTimeout(() => {
         try {
-          if (token !== haltToken || stop.signal.aborted || failure !== null) return;
+          if (token !== haltToken || shutdownPending() || failure !== null) return;
           if (exposureUnknown === true) return;   // position may exist: never abort
           if (strategyRef?.managing === true) {
             // No cap: stopping the process here is what leaves a position with no
@@ -258,7 +312,7 @@ async function tap(row) {
           }
           failure = haltedReason;
           console.error('halt unresolved; stopping');
-          stop.abort();
+          requestShutdown();
         } catch (error) {
           // A bug in this watchdog must never kill a run that may hold a position.
           console.error('halt watchdog error: ' + String(error?.message ?? error));
@@ -296,17 +350,86 @@ let broker;
 let capture;
 let ruleRefreshTimer;
 let ruleRefresh;
+let randomTimer;
+let heartbeat;
+let shutdownAccountVerified = false;
+
+async function drainActiveWork() {
+  requestShutdown();
+  clearInterval(randomTimer);
+  clearInterval(rotationTimer);
+  clearInterval(ruleRefreshTimer);
+  console.error('live-multi: draining active position management before shutdown');
+  // Keep quote feeds, the transport and account ownership until every position
+  // manager (including a major entry's leverage restoration) has settled.
+  while (pending.size || rotationWork || ruleRefresh || checkingSchedule ||
+      changingControls || strategyRef?.busy || strategyRef?.managing) {
+    const work = [...pending, rotationWork, ruleRefresh].filter(Boolean);
+    if (work.length) await Promise.allSettled(work);
+    else await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  try { await cycleWrites; }
+  catch {
+    failure = failure ?? 'schedule_write_failed_during_shutdown';
+    console.error('live-multi: schedule write failed while draining; checking final account before cleanup');
+  }
+}
+
+async function verifyFinalAccount() {
+  let account = null;
+  for (let attempt = 0; attempt < 4 && account === null; attempt++) {
+    try { account = await broker.account(pairs[0].symbol); }
+    catch { if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 600 * (attempt + 1))); }
+  }
+  // A cancel and the open-order list can disagree briefly.
+  for (let attempt = 0; attempt < 3 && account && account.openOrderCount !== 0; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 800));
+    try { account = await broker.account(pairs[0].symbol); } catch { account = null; }
+  }
+  // An unresolved incident must retain its owner. Once this run attempted an
+  // order, unknown/nonflat exposure cannot be turned into an ordinary exit.
+  let nextNoticeAt = 0;
+  while ((submitted || exposureUnknown || operatorDrain) &&
+      (account?.flat !== true || account.openOrderCount !== 0)) {
+    if (Date.now() >= nextNoticeAt) {
+      console.error('live-multi: shutdown waiting for verified flat account; retaining account lock');
+      nextNoticeAt = Date.now() + 30_000;
+      await durable.append({ event: 'shutdown_waiting_for_flat',
+        reason: account === null ? 'account_unavailable' : 'exposure_present',
+        flat: account?.flat ?? null, openOrderCount: account?.openOrderCount ?? null,
+        at: Date.now() }).catch(() => console.error('live-multi: shutdown status journal unavailable'));
+    }
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    try { account = await broker.account(pairs[0].symbol); } catch { account = null; }
+  }
+  shutdownAccountVerified = account?.flat === true && account.openOrderCount === 0;
+  return account;
+}
+
+function stopFeedResources() {
+  stop.abort();
+  clearInterval(heartbeat);
+  loopDelay.disable();
+  for (const timer of socketTimers) clearTimeout(timer);
+  socketTimers.clear();
+  for (const ws of sockets) { try { ws.close(); } catch {} }
+}
 try {
   await transport.warm();
   console.error('live-multi: transport warm');
+  accountSafety = await attachAccountSafety({ transport,
+    journal: row => durable.append(row, { sync: row.event === 'venue_entry_restriction' }),
+    runtimeOptions: { breakStale: process.env.LBANK_BREAK_STALE_ACCOUNT_LOCK === '1' } });
   broker = new LbankFuturesBroker({ transport, journal: tap, authorization,
     volumeMultiple: 1, entryFillGraceMs: 800, ruleTtlMs: 30 * 60_000,
-    venueSymbols: new Map(pairs.map(pair => [pair.symbol, pair.lbank.symbol])) });
+    venueSymbols: new Map(pairs.map(pair => [pair.symbol, pair.lbank.symbol])),
+    entryGuard: accountSafety.guard, beforeEntrySend: assertEntryBeforeSend });
   console.error('live-multi: broker ready');
   const startup = await broker.account(pairs[0].symbol);
   if (startup.flat !== true || startup.openOrderCount !== 0) {
     throw new Error('account_not_flat_at_startup');
   }
+  accountSafety.guard.assertCanOpen();
   console.error('live-multi: startup flat verified');
   if (!await refreshMargin('startup')) throw new Error('margin_balance_unavailable');
   const previousMajorCycle = await readMajorEntryCycle(majorEntryCycleFile);
@@ -320,8 +443,10 @@ try {
   const leverageReady = new Set();
   const orderReady = symbol => leverageReady.has(symbol) &&
     broker.rulesCache.get(symbol)?.rules.contractMultiplier === 1;
+  const leverageSnapshot = await broker.positions();
   for (const pair of pairs) {
-    try { await broker.setLeverage(pair.symbol, 20); leverageReady.add(pair.symbol); }
+    accountSafety.guard.assertCanOpen();
+    try { await broker.ensureLeverage(pair.symbol, 20, { positions: leverageSnapshot }); leverageReady.add(pair.symbol); }
     catch { console.error('live-multi: leverage_set_failed ' + pair.symbol); }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
@@ -353,15 +478,21 @@ try {
   const marginPlan = () => entryMarginPlan(balance);
   const persistedEntryOverride = await readEntryOverride(entryOverrideFile);
   dailyEntrySchedule = await readEntrySchedule(entryScheduleFile);
+  const previousRandomHours = await readRandomEntryHours(randomEntryHoursFile);
+  randomEntryHours = prepareRandomEntryHours(previousRandomHours, Date.now(), {
+    enabled: previousRandomHours?.enabled !== false, activate: false,
+  });
+  if (randomEntryHours !== previousRandomHours) await saveRandomEntryHours(randomEntryHoursFile, randomEntryHours);
   const jumpThreshold = await readJumpThreshold(jumpThresholdFile);
   if (!receivedEntryOverride) entryOverride = persistedEntryOverride;
-  const allowNewEntries = (at = Date.now()) => entriesActive(at, entryOverride, dailyEntrySchedule);
+  const allowNewEntries = (at = Date.now()) => !shutdownPending() && entriesActive(at, entryOverride, dailyEntrySchedule, randomEntryHours);
   strategyRef = null;
   const strategy = new Strategy({ market, broker, journal: tap, now: clock,
+    entryGuard: accountSafety.guard,
     moveThresholdBps, globalCooldownMs: 60000, pairCooldownMs: 60000, minAttemptGapMs: 20000,
     cooldownJitter: 0.3,
     readyMaxAgeMs: 15_000,
-    canEnter: signal => !operatorDrain && !rotationPending && !checkingSchedule &&
+    canEnter: signal => !shutdownPending() && !rotationPending && !checkingSchedule &&
       !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
       balance > 0 && orderReady(signal.symbol),
     risk: { maxNotionalUsdt: 100000, marginPlan,
@@ -379,12 +510,22 @@ try {
       requireDepth: true } });
   strategy.signals.setThreshold(jumpThreshold);
   strategyRef = strategy;
+  accountSafety.diagnostics.updateSettings({
+    jumpThresholdBps: jumpThreshold, jumpWindowMs: 300, jumpConfirmations: 1,
+    minGapBps: 30, entryReferenceShare: 0.40, gapEntryOrderKind: 'ioc',
+    globalCooldownMs: 60000, pairCooldownMs: 60000, minAttemptGapMs: 20000, cooldownJitter: 0.3,
+    marginMinFraction: 0.60, marginMaxFraction: 0.90, marginCapUsdt: 500, leverage: 20,
+    exitGapMode: 'random', maxHoldMinMs: 300000, maxHoldMaxMs: 1200000,
+    lateExitMinHoldMs: 10000, lateExitMaxHoldMs: 60000,
+    ordersPerMajor: majorEntryCycle.ordersPerMajor, majorLeverage: majorEntryCycle.majorLeverage ?? 20,
+    queryMinGapMs: Number(process.env.LIVE_QUERY_MIN_GAP_MS ?? 130), dailySchedule: dailyEntrySchedule,
+  });
+  await accountSafety.flush();
   function checkConfirmedJump(symbol, at) {
+    if (shutdownPending()) return;
     const signal = strategy.takeConfirmedJump(symbol, at);
     if (!signal) return;
-    const work = strategy.onSignal(signal);
-    pending.add(work);
-    work.catch(() => { failure = 'dispatch_error'; stop.abort(); }).finally(() => pending.delete(work));
+    trackActiveWork(strategy.onSignal(signal));
   }
   // The startup check just proved flat with zero open orders: that is the only
   // point at which local exposure knowledge may be seeded from the venue.
@@ -395,7 +536,6 @@ try {
   capture = await createMarketCapture('market-capture',
     error => console.error('market capture write failed ' + (error.code ?? error.name)));
 
-  const socketTimers = new Set();
   function connection(url, label, onFrame, onDown, onOpen, delay = 0, captureOnly = false) {
     let failures = 0;
     let disposed = false;
@@ -484,9 +624,9 @@ try {
     if (Math.abs(at.wallMs - d.T) <= 500) volatility.observe(symbol, price, d.T);
     feeds[symbol].binanceWireLagMs = at.wallMs - d.E;
     priceWindows.push({venue: 'binance',symbol,kind: 'trade',receiptMs: at.wallMs,exchangeMs:d.T,eventMs:d.E,price,quantity:Number(d.q),aggregateId:d.a});
-    const work = strategy.trade(symbol, { at, price, exchangeMs: d.T, eventMs: d.E, id: d.a });
-    pending.add(work);
-    work.catch(error => { failure = 'dispatch_error'; stop.abort(); }).finally(() => pending.delete(work));
+    const trade = { at, price, exchangeMs: d.T, eventMs: d.E, id: d.a };
+    if (shutdownPending()) market.push(symbol, 'binance', trade);
+    else trackActiveWork(strategy.trade(symbol, trade));
     return true;
   }, () => {
     if (captureOnly) return;
@@ -602,7 +742,7 @@ try {
     tradingSymbols: symbols.filter(orderReady),
     movers: { symbols: movers.map(pair => pair.symbol) }, nextRotationAt });
   rotationTimer = setInterval(() => {
-    if (stop.signal.aborted || operatorDrain || rotationWork || checkingSchedule ||
+    if (shutdownPending() || rotationWork || checkingSchedule ||
         (Date.now() < nextRotationAt && !existsSync('live-rotation.request'))) return;
     rotationWork = (async () => {
       await unlink('live-rotation.request').catch(error => { if (error.code !== 'ENOENT') throw error; });
@@ -610,6 +750,7 @@ try {
       const nextPairs = eligiblePairs(latestUniverse);
       if (!nextPairs.length) throw Error('no_compatible_lbank_pairs');
       const freshMovers = await rankMovers(latestUniverse);
+      if (shutdownPending()) return;
       const before = new Set(symbols);
       const after = new Set(nextPairs.map(pair => pair.symbol));
       const same = before.size === after.size && [...before].every(symbol => after.has(symbol));
@@ -623,21 +764,23 @@ try {
       }
       rotationPending = true;
       await durable.append({ event: 'universe_rotation_waiting', nextSymbols: [...after], nextRotationAt });
-      while (!stop.signal.aborted && (strategy.busy || checkingSchedule)) {
+      while (!shutdownPending() && (strategy.busy || checkingSchedule)) {
         await new Promise(resolve => setTimeout(resolve, 500));
       }
-      if (stop.signal.aborted) return;
+      if (shutdownPending()) return;
       const account = await broker.account('BTCUSDT');
       if (account.flat !== true || account.openOrderCount !== 0) throw Error('rotation_account_not_flat');
       await ruleRefresh;
+      const addedLeverageSnapshot = nextPairs.some(pair => !before.has(pair.symbol)) ? await broker.positions() : [];
       for (const pair of nextPairs) {
+        if (shutdownPending()) return;
         if (!before.has(pair.symbol)) {
           authorization.scope.symbols.push(pair.symbol);
           broker.venueSymbols.set(pair.symbol, pair.lbank.symbol);
           feeds[pair.symbol] = { binance: 0, binanceBook: 0, lbank: 0,
             binanceAt: null, lbankAt: null, binanceExchangeMs: null, lbankExchangeMs: null, invalid: 0 };
           try {
-            await broker.setLeverage(pair.symbol, 20);
+            await broker.ensureLeverage(pair.symbol, 20, { positions: addedLeverageSnapshot });
             await broker.rules(pair.symbol, { refresh: true });
             leverageReady.add(pair.symbol);
           } catch (error) {
@@ -647,6 +790,7 @@ try {
           await new Promise(resolve => setTimeout(resolve, 220));
         }
       }
+      if (shutdownPending()) return;
       disposeFeeds();
       for (const symbol of new Set([...symbols, ...after])) {
         market.invalidate(symbol, 'binance');
@@ -683,7 +827,7 @@ try {
   let refreshIndex = 0;
   let nextExposureCheckAt = 0;
   ruleRefreshTimer = setInterval(() => {
-    if (stop.signal.aborted || operatorDrain || rotationPending || checkingSchedule || strategy.busy || ruleRefresh) return;
+    if (shutdownPending() || rotationPending || checkingSchedule || strategy.busy || ruleRefresh) return;
     const hasBalance = balance > 0;
     if (!hasBalance || Date.now() - lastMarginReadAt >= marginRefreshIntervalMs) {
       ruleRefresh = refreshMargin(hasBalance ? 'periodic_idle' : 'retry')
@@ -697,7 +841,7 @@ try {
       nextExposureCheckAt = now + 2500;
       const revision = strategy.exposureRevision;
       ruleRefresh = broker.account('BTCUSDT').then(account => {
-        if (strategy.busy || strategy.exposureRevision !== revision || operatorDrain) return;
+        if (strategy.busy || strategy.exposureRevision !== revision || shutdownPending()) return;
         if (account.flat === true && account.openOrderCount === 0) {
           strategy.markExposureReady('background_account_verified');
         } else {
@@ -725,11 +869,21 @@ try {
   // Occasional random position on a major pair, alongside the signal-driven run.
   // It obeys the same one-position-at-a-time rule: it only acts while the strategy
   // is ready and idle, and the signal path is blocked while it holds.
+  // The first continuous window starts after startup and feed setup, not while
+  // login, leverage/rule preparation, or browser warm-up is still in progress.
+  if (!shutdownPending() && randomEntryHours.enabled && randomEntryHours.startedAt === null) {
+    const activeHours = prepareRandomEntryHours(randomEntryHours, Date.now(), { activate: true });
+    await saveRandomEntryHours(randomEntryHoursFile, activeHours);
+    randomEntryHours = activeHours;
+    await durable.append({ event: 'entry_hours_started',
+      entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule, randomEntryHours) });
+  }
   let nextMajorAccountCheckAt = 0;
   let nextMajorEntryAttemptAt = 0;
-  const randomTimer = setInterval(async () => {
-    if (checkingSchedule || changingControls || stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
+  randomTimer = setInterval(() => {
+    if (checkingSchedule || changingControls || shutdownPending() || !allowNewEntries()) return;
     checkingSchedule = true;
+    trackActiveWork((async () => {
     try {
       const now = Date.now();
       const slot = majorEntryCycle.pending[0];
@@ -747,7 +901,7 @@ try {
         nextMajorAccountCheckAt = Date.now() + 5000;
         if (!verified) return;
         await durable.append({ event: 'major_entry_exposure_verified', symbol });
-        if (stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
+        if (!allowNewEntries()) return;
       }
       const orderKind = Math.random() < 0.5 ? 'market' : 'ioc';
       const queued = majorEntryCycle;
@@ -762,15 +916,14 @@ try {
         await broker.setLeverage(symbol, majorLeverage);
         await broker.rules(symbol, { refresh: true });
       }
-      if (stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
+      if (!allowNewEntries()) return;
       const claimed = { ...queued, pending: queued.pending.slice(1) };
       await saveSchedule(majorEntryCycleFile, claimed);
-      if (operatorDrain || !allowNewEntries()) {
+      if (!allowNewEntries()) {
         await saveSchedule(majorEntryCycleFile, queued);
         return;
       }
       majorEntryCycle = claimed;
-      if (stop.signal.aborted) return;
       console.error('random_entry ' + symbol + ' ' + orderKind);
       const result = await strategyRef.randomEntry({ symbol, orderKind, majorLeverage, holdMsMin: 300_000, holdMsMax: 900_000 });
       if (result.skipped && result.skipped !== 'unfilled') {
@@ -798,66 +951,40 @@ try {
     } finally {
       checkingSchedule = false;
     }
+    })());
   }, 1000);
-  const heartbeat = setInterval(() => {
+  heartbeat = setInterval(() => {
     const b = Object.values(feeds).reduce((sum, f) => sum + f.binance, 0);
     const l = Object.values(feeds).reduce((sum, f) => sum + f.lbank, 0);
     const bb = Object.values(feeds).reduce((sum, f) => sum + f.binanceBook, 0);
     console.error('hb binanceFrames=' + b + ' binanceBookFrames=' + bb + ' lbankFrames=' + l +
       ' elapsedMs=' + (Date.now() - started));
     void durable.append({ event: 'feed_health', signalStats: strategy.signals.stats,
-      entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
+      accountKey: accountSafety.runtime.accountKey, venuePermission: accountSafety.guard.snapshot(),
+      entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule, randomEntryHours),
       heapUsedBytes: process.memoryUsage().heapUsed,
       capture: { pairs: capturePairCount, ...capture.totals },
       symbols: Object.fromEntries(symbols.map(symbol => [symbol, feedDiagnostics(symbol)])) }, { sync: false })
       .catch(error => console.error('feed health journal failed ' + error.message));
+    void accountSafety.flush().catch(() => console.error('operational diagnostics save failed'));
     loopDelay.reset();
   }, 30000);
-  const deadline = maxSeconds > 0 ? started + maxSeconds * 1000 : Infinity;
-  if (!operatorDrain && process.connected) process.send('running');
-  let drainVerified = false;
-  while (!stop.signal.aborted && Date.now() < deadline) {
-    if (operatorDrain && !strategy.busy && !checkingSchedule && !rotationWork && pending.size === 0) {
-      const account = await broker.account(pairs[0].symbol).catch(() => null);
-      if (account?.flat === true && account.openOrderCount === 0) {
-        drainVerified = true;
-        break;
-      }
-      await new Promise(resolve => setTimeout(resolve, 2000));
-    } else {
-      await new Promise(resolve => setTimeout(resolve, 250));
-    }
+  if (!shutdownPending() && process.connected) process.send('running');
+  while (!shutdownPending()) {
+    await new Promise(resolve => setTimeout(resolve, 250));
   }
-  clearInterval(rotationTimer);
-  await rotationWork;
-  clearInterval(ruleRefreshTimer);
-  await ruleRefresh;
+  await drainActiveWork();
   await new Promise(r => setTimeout(r, 1500));
-  clearInterval(heartbeat);
-  loopDelay.disable();
-  clearInterval(randomTimer);
   // Verify the account is genuinely flat before claiming success. A dispatch
   // error must never be masked by an earlier completed trade.
-  let finalAccount = null;
-  for (let attempt = 0; attempt < 4 && finalAccount === null; attempt++) {
-    try { finalAccount = await broker.account(pairs[0].symbol); }
-    catch { if (attempt < 3) await new Promise(r => setTimeout(r, 600 * (attempt + 1))); }
-  }
-  // A cancel and the open-order list can disagree for a beat. Re-check a bounded
-  // number of times before declaring exposure at exit.
-  for (let attempt = 0; attempt < 3 && finalAccount && finalAccount.openOrderCount !== 0; attempt++) {
-    await new Promise(r => setTimeout(r, 800));
-    try { finalAccount = await broker.account(pairs[0].symbol); } catch { /* keep last reading */ }
-  }
+  const finalAccount = await verifyFinalAccount();
+  const drainVerified = operatorDrain && finalAccount?.flat === true && finalAccount.openOrderCount === 0;
   if (finalAccount === null) failure = failure ?? 'final_account_unverified';
   else if (finalAccount.flat !== true || finalAccount.openOrderCount !== 0) failure = 'exposure_at_exit';
   success = (completedTrades > 0 || drainVerified) && failure === null;
   if (!success && failure === null) failure = 'no_trade_before_deadline';
-  stop.abort();
-  for (const t of socketTimers) clearTimeout(t);
-  for (const ws of sockets) { try { ws.close(); } catch {} }
+  stopFeedResources();
   await capture.close();
-  await Promise.allSettled([...pending]);
   const summary = { mode: 'live_multi_supervised', gate: 'removed_by_owner', startedAt: started,
     finishedAt: Date.now(), elapsedMs: Date.now() - started, pairs: symbols.length,
     success, failure, haltedReason, entrySeen, fill: fillRow, moveThresholdBps,
@@ -875,23 +1002,24 @@ try {
   const { writeFile } = await import('node:fs/promises');
   await writeFile(resultPath, JSON.stringify(summary, null, 2) + '\n');
   console.log(JSON.stringify(summary, null, 2));
-  await lock.release();
   await transport.close();
+  await accountSafety.close();
+  await lock.release();
   process.exitCode = success ? 0 : 1;
   if (process.connected) process.disconnect();
 } catch (error) {
-  stop.abort();
+  requestShutdown();
+  console.error(JSON.stringify({ failed: true, reason: String(error?.message ?? error),
+    shutdown: 'draining_active_work' }));
+  await drainActiveWork();
+  if (broker && !shutdownAccountVerified && (submitted || exposureUnknown)) await verifyFinalAccount();
+  stopFeedResources();
   await capture?.close().catch(() => {});
-  loopDelay.disable();
-  clearInterval(rotationTimer);
-  await rotationWork;
-  clearInterval(ruleRefreshTimer);
-  await ruleRefresh;
-  console.error(JSON.stringify({ failed: true, reason: String(error?.message ?? error) }));
   clearInterval(keepAlive);
+  try { await transport.close(); } catch {}
+  try { await accountSafety?.close(); } catch {}
   try { await durable.close(); } catch {}
   try { await lock.release(); } catch {}
-  try { await transport.close(); } catch {}
   process.exitCode = 1;
   if (process.connected) process.disconnect();
 }

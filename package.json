@@ -1,6 +1,6 @@
 {
   "name": "cross-exchange-gap-trader",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,15 +8,18 @@
   },
   "scripts": {
     "start": "node scripts/start.mjs",
+    "account:login": "node scripts/start.mjs --new-account",
     "test": "node --test",
     "monitor": "node src/run-bitunix.mjs",
     "exchange": "node src/run-exchange.mjs",
     "monitor:lbank": "node src/run-shadow.mjs",
     "paper:lbank": "node src/run-paper.mjs",
+    "paper:compare": "node scripts/run-paper-comparison.mjs",
     "lbank:check": "node src/run-lbank-live.mjs check",
     "lbank:probe": "node src/run-lbank-live.mjs probe",
     "dashboard": "node --env-file-if-exists=.env src/dashboard/dashboard.mjs",
     "dashboard:bitbase": "node src/bitbase/dashboard.mjs",
-    "lbank:cycle": "node scripts/run-lbank-cycle.mjs"
+    "lbank:cycle": "node scripts/run-lbank-cycle.mjs",
+    "lbank:restriction": "node --env-file-if-exists=.env scripts/lbank-restriction.mjs"
   }
 }

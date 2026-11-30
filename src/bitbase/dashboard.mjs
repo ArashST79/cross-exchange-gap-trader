@@ -23,6 +23,7 @@ const html = template.replace('<body>', '<body data-trading-venue="Bitbase">')
 const assets = new Map(await Promise.all([
   ['/style.css', 'dashboard.css', 'text/css'],
   ['/app.js', 'dashboard.js', 'text/javascript'],
+  ['/workspace-controls.js', 'workspace-controls.js', 'text/javascript'],
   ['/daily-entry-schedule.js', '../live/daily-entry-schedule.mjs', 'text/javascript'],
   ['/position-timeline.js', 'position-timeline.js', 'text/javascript'],
   ['/position-stats.js', 'position-stats.js', 'text/javascript'],

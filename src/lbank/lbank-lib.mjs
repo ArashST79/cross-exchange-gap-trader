@@ -2,6 +2,19 @@ import { createSession } from "./session.mjs";
 import { NetworkTiming } from "./network-timing.mjs";
 
 const SECRET_B64 = process.env.LBANK_WEB_SIGNING_KEY_B64;
+let expectedAccountIdentity = null;
+
+export function pinAccountIdentity(uid) {
+  const value = typeof uid === 'string' ? uid.trim() : '';
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(value)) throw new Error('account_identity_unavailable');
+  if (expectedAccountIdentity !== null && expectedAccountIdentity !== value) {
+    const error = new Error('account_identity_changed_before_send');
+    error.entryNotSent = true;
+    error.definitive = true;
+    throw error;
+  }
+  expectedAccountIdentity = value;
+}
 
 // Runs INSIDE the page. Returns JSON string.
 export function pagePrelude() {
@@ -31,7 +44,11 @@ export function pagePrelude() {
   async function api(path, method, body, maxLen) {
     const pageStart = performance.now();
     const { token, uid, dev } = auth();
-    if (!token) throw new Error("no token - log in to LBank in this tab");
+    const expectedUid = ${JSON.stringify(expectedAccountIdentity)};
+    if (expectedUid !== null && String(uid ?? "") !== expectedUid) {
+      throw new Error("account_identity_changed_before_send");
+    }
+    if (!token) throw new Error("account_authentication_missing_before_send");
     const ts = String(Date.now());
     const vc = "20251120";
     const h = {
@@ -51,8 +68,14 @@ export function pagePrelude() {
     const headersAt = performance.now();
     const txt = await r.text();
     const bodyAt = performance.now();
+    // Only safe diagnostic headers leave the page. Never return cookies/auth headers.
+    const responseHeaders = {};
+    for (const name of ["retry-after", "x-request-id", "request-id", "x-trace-id"]) {
+      const value = r.headers?.get?.(name) ?? null;
+      if (value !== null) responseHeaders[name] = value;
+    }
     // Never truncate the response used for decisions. Truncate only a logging copy.
-    return JSON.stringify({ ms: Math.round(bodyAt - t0), status: r.status, body: txt, timing: { auth_sign_ms: t0-pageStart, fetch_started_wall_ms: performance.timeOrigin+t0, fetch_to_headers_ms: headersAt-t0, response_body_ms: bodyAt-headersAt, page_total_ms: bodyAt-pageStart } });
+    return JSON.stringify({ ms: Math.round(bodyAt - t0), status: r.status, headers: responseHeaders, body: txt, timing: { auth_sign_ms: t0-pageStart, fetch_started_wall_ms: performance.timeOrigin+t0, fetch_to_headers_ms: headersAt-t0, response_body_ms: bodyAt-headersAt, page_total_ms: bodyAt-pageStart } });
   }
   `;
 }
@@ -75,13 +98,31 @@ export async function pageRun(code) {
   });
 }
 
+// Internal account-lock identity. No token or device identifier is returned.
+export async function accountIdentity() {
+  return pageRun('return auth().uid ?? null;');
+}
+
 export async function pageApi(path, method = "POST", body = {}) {
   const started=performance.now();
   return withPage(async (cdp) => {
     const ready=performance.now();
-    const expr = `(async () => { ${pagePrelude()} return await api(${JSON.stringify(path)}, ${JSON.stringify(method)}, ${JSON.stringify(body)}); })()`;
+    const expr = `(async () => { ${pagePrelude()} try {
+      return await api(${JSON.stringify(path)}, ${JSON.stringify(method)}, ${JSON.stringify(body)});
+    } catch (error) {
+      if (['account_identity_changed_before_send', 'account_authentication_missing_before_send'].includes(error?.message)) {
+        return JSON.stringify({ localError: error.message });
+      }
+      throw error;
+    } })()`;
     const raw = await cdp.eval(expr);
     const result=JSON.parse(raw);
+    if (['account_identity_changed_before_send', 'account_authentication_missing_before_send'].includes(result.localError)) {
+      const error = new Error(result.localError);
+      error.entryNotSent = true;
+      error.definitive = true;
+      throw error;
+    }
     const finished=performance.now();
     result.timing={...result.timing, session_setup_ms:ready-started, evaluate_roundtrip_ms:finished-ready, node_total_ms:finished-started};
     return result;

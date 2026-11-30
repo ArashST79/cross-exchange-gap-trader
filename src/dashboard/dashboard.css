@@ -184,3 +184,74 @@ footer { padding: 9px 15px; min-height: 41px; }
 .attempt-overview-scroll{overflow:auto;margin:14px 0}.attempt-overview th{color:#91b9aa}.attempt-prices{padding-top:12px;margin-top:14px;border-top:1px solid #36564d}.attempt-prices h4{font-size:13px}
 
 .tape-baseline{background:#38341e!important}.baseline{color:#edcf82}
+
+/* LBank light theme: presentation only. Existing control behavior is unchanged. */
+:root:not(:has(body[data-trading-venue="Bitbase"])) {
+  color-scheme: light;
+  --page: #ffffff;
+  --panel: #ffffff;
+  --ink: #172033;
+  --muted: #5b677c;
+  --teal: #1d4ed8;
+  --amber: #9a3412;
+  --line: #dce3ed;
+  --chart-grid: #e2e8f0;
+}
+body:not([data-trading-venue="Bitbase"]) { background: #ffffff; }
+body:not([data-trading-venue="Bitbase"]) .mark { background: #1d4ed8; color: #ffffff; }
+body:not([data-trading-venue="Bitbase"]) :is(.context span, .metric > span, .reason, td, .detail, .detail-summary strong) { color: var(--ink); }
+body:not([data-trading-venue="Bitbase"]) button { background: #1d4ed8; border-color: #1d4ed8; color: #ffffff; font-weight: 600; }
+body:not([data-trading-venue="Bitbase"]) button:hover:not(:disabled) { background: #1e40af; border-color: #1e40af; }
+body:not([data-trading-venue="Bitbase"]) :is(#stopLbank, #cancelLbankStart, #hoursIdle, #stopPaperComparison, .daily-hours-row button) { background: #b91c1c; border-color: #b91c1c; color: #ffffff; }
+body:not([data-trading-venue="Bitbase"]) :is(#stopLbank, #cancelLbankStart, #hoursIdle, #stopPaperComparison, .daily-hours-row button):hover:not(:disabled) { background: #991b1b; border-color: #991b1b; }
+body:not([data-trading-venue="Bitbase"]) button:disabled { background: #e8edf5; border-color: #dce3ed; color: #6b7280; cursor: not-allowed; opacity: 1; }
+body:not([data-trading-venue="Bitbase"]) :is(input, select) { background: #ffffff; color: var(--ink); border: 1px solid #bdc9db; border-radius: 7px; padding: 7px 9px; font: inherit; }
+body:not([data-trading-venue="Bitbase"]) :is(input, select):disabled { background: #f1f5f9; color: #6b7280; }
+body:not([data-trading-venue="Bitbase"]) .badge { background: #fff7ed; color: #9a3412; }
+body:not([data-trading-venue="Bitbase"]) .badge.good { background: #eff6ff; color: #1d4ed8; }
+body:not([data-trading-venue="Bitbase"]) :is(.metric, .panel) { box-shadow: 0 2px 7px #17203306; }
+body:not([data-trading-venue="Bitbase"]) :is(th, .price-tape th) { background: #f5f7fb; color: #526176; border-color: var(--line); }
+body:not([data-trading-venue="Bitbase"]) td { border-color: var(--line); }
+body:not([data-trading-venue="Bitbase"]) tbody tr:hover { background: #eff6ff; }
+body:not([data-trading-venue="Bitbase"]) :is(.track, .detail, [data-price-panel], .detail-summary > div) { background: #f8fafc; border-color: var(--line); }
+body:not([data-trading-venue="Bitbase"]) .track span { background: #3b82f6; }
+body:not([data-trading-venue="Bitbase"]) :is(.tabs button[aria-pressed="true"], .position-timeline-controls button[aria-pressed="true"], .attempt-nav button[aria-pressed="true"]) { background: #dbeafe; border-color: #93c5fd; color: #1e40af; }
+body:not([data-trading-venue="Bitbase"]) :is(.tabs button, .position-timeline-controls button, .attempt-nav button) { background: #f1f5f9; border-color: #dce3ed; color: #334155; }
+body:not([data-trading-venue="Bitbase"]) :is(.buy, .positive, .price-up) { color: #15803d !important; }
+body:not([data-trading-venue="Bitbase"]) :is(.sell, .negative, .price-down, .cancel, .exit) { color: #b91c1c !important; }
+body:not([data-trading-venue="Bitbase"]) .price-flat { color: #526176 !important; }
+body:not([data-trading-venue="Bitbase"]) :is(.quote-aged, .fill, .baseline) { color: #92400e !important; }
+body:not([data-trading-venue="Bitbase"]) .signal { color: #7c3aed; }
+body:not([data-trading-venue="Bitbase"]) .dispatch { color: #1d4ed8; }
+body:not([data-trading-venue="Bitbase"]) .ack { color: #15803d; }
+body:not([data-trading-venue="Bitbase"]) :is(.tape-signal, .timeline .event-signal) { background: #f5f0ff !important; }
+body:not([data-trading-venue="Bitbase"]) :is(.tape-dispatch, .timeline .event-dispatch) { background: #eff6ff !important; }
+body:not([data-trading-venue="Bitbase"]) :is(.tape-ack, .timeline .event-ack) { background: #f0fdf4 !important; }
+body:not([data-trading-venue="Bitbase"]) :is(.tape-fill, .tape-baseline) { background: #fffbeb !important; }
+body:not([data-trading-venue="Bitbase"]) :is(.price-tape .tape-event td, .attempt-prices) { border-color: #cbd5e1; }
+body:not([data-trading-venue="Bitbase"]) .attempt-overview th { color: #526176; }
+body:not([data-trading-venue="Bitbase"]) a { color: #1d4ed8; }
+
+.workspace-panel { margin: 0 0 14px; }
+.workspace-body { padding: 0 17px 17px; display: grid; gap: 12px; }
+.workspace-body p { font-size: 13px; line-height: 1.5; }
+.workspace-actions { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; }
+.workspace-actions label { display: grid; gap: 6px; font-size: 12px; color: var(--muted); }
+.workspace-actions input { width: 155px; }
+.random-hours-preview { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 4px; }
+.random-hours-preview span { display: grid; place-items: center; min-height: 32px; border-radius: 4px; font-size: 11px; font-variant-numeric: tabular-nums; color: #ffffff; background: #1d4ed8; }
+.random-hours-preview span[data-active="false"] { background: #e2e8f0; color: #526176; }
+.random-hours-preview span[data-current="true"] { outline: 2px solid #172033; outline-offset: 2px; }
+.paper-results { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.paper-results article { display: grid; gap: 7px; padding: 14px; background: #f8fafc; border: 1px solid var(--line); border-radius: 9px; }
+.paper-results span, .paper-results small { color: var(--muted); font-size: 12px; }
+.paper-results strong { font-size: 22px; font-variant-numeric: tabular-nums; }
+.paper-experiment { border-top: 1px solid var(--line); padding-top: 13px; }
+.paper-experiment summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.paper-experiment p, .paper-experiment form { margin-top: 12px; }
+@media (max-width: 700px) {
+  .random-hours-preview { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  .paper-results { grid-template-columns: 1fr; }
+  .workspace-actions { align-items: stretch; }
+  .workspace-actions button { min-height: 38px; }
+}

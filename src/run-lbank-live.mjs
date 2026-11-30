@@ -23,6 +23,8 @@ import { createPublisher } from './live/snapshot-publisher.mjs';
 import { recoverLiveState } from './live/recovery.mjs';
 import { LiveSession, createLiveStrategy } from './live/runner.mjs';
 import { LbankFuturesBroker } from './live/lbank-broker.mjs';
+import { attachAccountSafety } from './live/account-safety.mjs';
+import { ShutdownCoordinator } from './live/shutdown-coordinator.mjs';
 
 const args = process.argv.slice(2);
 const mode = args[0] && !args[0].startsWith('--') ? args.shift() : 'check';
@@ -69,8 +71,10 @@ async function probeMode() {
   const { universe, row } = await btcUniverseRow();
   const { createLbankTransport } = await import('./live/lbank-transport.mjs');
   const transport = await createLbankTransport();
+  let accountSafety;
   try {
     await transport.warm();
+    accountSafety = await attachAccountSafety({ transport });
     const broker = new LbankFuturesBroker({ transport, journal: async () => {},
       volumeMultiple: row.lbank.volumeMultiple });
     const probe = await broker.probe('BTCUSDT');
@@ -79,7 +83,8 @@ async function probeMode() {
         volumeMultiple: row.lbank.volumeMultiple },
       probe });
   } finally {
-    await transport.close();
+    try { await transport.close(); }
+    finally { await accountSafety?.close(); }
   }
 }
 
@@ -139,10 +144,11 @@ async function runMode() {
   }
 
   let transport = null;
+  let accountSafety = null;
   let durable = null;
   let publisher = null;
   let session = null;
-  let finished = false;
+  let shutdownPromise = null;
   const abort = new AbortController();
   const sockets = new Set();
   const socketTimers = new Set();
@@ -150,28 +156,54 @@ async function runMode() {
   let lastFrameAt = 0;
   let accountBusy = false;
   let stopCheckBusy = false;
+  const signalHandlers = new Map();
 
-  const shutdown = async (code, reason) => {
-    if (finished) return;
-    finished = true;
-    abort.abort();
-    clearInterval(statusTimer);
-    for (const timer of socketTimers) clearTimeout(timer);
-    for (const ws of sockets) { try { ws.close(); } catch { /* already closed */ } }
-    if (session && publisher) publisher.offer({ ...session.snapshot(), state: code === 0 ? 'stopped' : 'halted',
-      haltReason: reason ?? session.haltReason });
-    await sleep(250);
-    await publisher?.close();
-    await transport?.close();
-    await durable?.close();
-    await lock.release();
-    print({ mode: 'run', finished: true, exitCode: code, reason,
-      authorization: authorization.approvalId,
-      state: session?.state ?? 'not_started',
-      orders: session ? session.snapshot().orders : [],
-      exposure: session?.account ?? null,
-      pnl: session ? session.pnl() : null });
-    process.exitCode = code;
+  const lifecycle = new ShutdownCoordinator({
+    stop: async ({ reason }) => {
+      clearInterval(statusTimer);
+      if (session) await session.stop(reason ?? 'shutdown');
+    },
+    cleanup: [
+      // Existing position management still needs the live books while it
+      // finishes. Feeds close only after tracked strategy/refresh work drains.
+      { name: 'feeds', run: () => {
+        abort.abort();
+        for (const timer of socketTimers) clearTimeout(timer);
+        for (const ws of sockets) { try { ws.close(); } catch { /* already closed */ } }
+      } },
+      { name: 'publisher', run: async ({ code, reason }) => {
+        try {
+          if (session && publisher) publisher.offer({ ...session.snapshot(), state: code === 0 ? 'stopped' : 'halted',
+            haltReason: reason ?? session.haltReason });
+          await sleep(250);
+        } finally { await publisher?.close(); }
+      } },
+      { name: 'transport', run: () => transport?.close() },
+      { name: 'account_safety', run: () => accountSafety?.close() },
+      { name: 'journal', run: () => durable?.close() },
+      { name: 'runtime_lock', run: () => lock.release() },
+      { name: 'signals', run: () => {
+        for (const [signal, handler] of signalHandlers) process.off(signal, handler);
+      } },
+    ],
+  });
+  const shutdown = (code, reason) => {
+    if (!shutdownPromise) shutdownPromise = lifecycle.shutdown({ code, reason }).then(result => {
+      print({ mode: 'run', finished: true, exitCode: result.code, reason: result.reason,
+        cleanupErrors: result.failures.map(({ phase, error }) => ({ phase, ...safeError(error) })),
+        authorization: authorization.approvalId,
+        state: session?.state ?? 'not_started',
+        orders: session ? session.snapshot().orders : [],
+        exposure: session?.account ?? null,
+        pnl: session ? session.pnl() : null });
+      process.exitCode = result.code;
+      return result.code;
+    });
+    return shutdownPromise;
+  };
+  const requestStop = reason => {
+    if (lifecycle.stopping) return;
+    lifecycle.track(session.stop(reason)).catch(error => shutdown(1, safeError(error).code));
   };
 
   try {
@@ -184,11 +216,25 @@ async function runMode() {
 
     durable = new DurableJournal(journalPath);
     await durable.open();
-    const append = rowEvent => durable.append({ ...rowEvent, at: rowEvent.at ?? rowEvent.observed ?? clock() });
+    const append = rowEvent => {
+      accountSafety?.diagnostics.observeJournal(rowEvent);
+      return durable.append({ ...rowEvent, accountKey: accountSafety?.runtime.accountKey ?? null,
+        at: rowEvent.at ?? rowEvent.observed ?? clock() });
+    };
+    accountSafety = await attachAccountSafety({ transport, journal: append,
+      runtimeOptions: { breakStale: options.breakStaleLock === true || process.env.LBANK_BREAK_STALE_ACCOUNT_LOCK === '1' } });
     await append({ event: 'startup', venue: 'LBank', referenceVenue: 'Binance', mode: 'live',
       symbols: [PLAN.symbol], moveThresholdBps: PLAN.moveThresholdBps, minGapBps: PLAN.minGapBps });
     const broker = new LbankFuturesBroker({ transport, journal: append,
-      authorization, volumeMultiple: row.lbank.volumeMultiple });
+      authorization, volumeMultiple: row.lbank.volumeMultiple, entryGuard: accountSafety.guard,
+      beforeEntrySend: () => {
+        if (lifecycle.stopping || session?.stopping) {
+          const error = new GateError('entry_disabled_during_shutdown');
+          error.definitive = true;
+          error.entryNotSent = true;
+          throw error;
+        }
+      } });
 
     const recovery = await recoverLiveState({ journalPath, journal: durable, broker,
       symbol: PLAN.symbol, now: Date.now });
@@ -200,8 +246,7 @@ async function runMode() {
         account: recovery.account });
       print({ mode: 'run', refused: true, reason: recovery.reason, recovery,
         note: 'No submission was replayed. Resolve account/order state before running.' });
-      await shutdown(4, recovery.reason);
-      return 4;
+      return await shutdown(4, recovery.reason);
     }
 
     const probe = await broker.probe(PLAN.symbol);
@@ -214,8 +259,7 @@ async function runMode() {
       print({ mode: 'run', refused: true, reason: 'capability_blockers',
         blockers: probe.blockers, capabilities: probe.capabilities,
         note: 'These venue semantics are unverified. No order was submitted.' });
-      await shutdown(5, 'capability_blockers');
-      return 5;
+      return await shutdown(5, 'capability_blockers');
     }
 
     const preflight = await broker.account(PLAN.symbol);
@@ -223,9 +267,9 @@ async function runMode() {
       await writeBlockedStatus(statusPath, { state: 'blocked', updatedAt: clock().wallMs,
         entriesBlocked: true, blockReason: 'account_not_flat', account: preflight });
       print({ mode: 'run', refused: true, reason: 'account_not_flat', account: preflight });
-      await shutdown(4, 'account_not_flat');
-      return 4;
+      return await shutdown(4, 'account_not_flat');
     }
+    accountSafety.guard.assertCanOpen();
     if (authorization.scope.leveragePolicy !== 'accept_current' &&
         (preflight.leverage !== authorization.scope.leverage || preflight.marginMode !== 'isolated')) {
       await writeBlockedStatus(statusPath, { state: 'blocked', updatedAt: clock().wallMs,
@@ -237,8 +281,7 @@ async function runMode() {
         reason: preflight.leverage === null || preflight.marginMode === null
           ? 'leverage_or_margin_unverified' : 'leverage_or_margin_mismatch',
         account: preflight, note: 'Leverage is never changed automatically.' });
-      await shutdown(5, 'leverage_or_margin_mismatch');
-      return 5;
+      return await shutdown(5, 'leverage_or_margin_mismatch');
     }
 
     const market = new Market();
@@ -247,7 +290,7 @@ async function runMode() {
     const tap = rowEvent => baseSession.record(rowEvent);
     broker.journal = tap;
     const strategy = createLiveStrategy({ market, broker, journal: tap,
-      authorization, now: clock });
+      authorization, now: clock, entryGuard: accountSafety.guard });
     baseSession.strategy = strategy;
     baseSession.setAccount(preflight);
     baseSession.state = 'running';
@@ -276,28 +319,32 @@ async function runMode() {
     });
 
     wireFeeds({ market, session, strategy, abort, sockets, socketTimers,
-      row, onFrame: () => { lastFrameAt = clock().wallMs; } });
+      row, onFrame: () => { lastFrameAt = clock().wallMs; }, trackWork: work => lifecycle.track(work) });
 
-    const refreshAccount = async ({ force = false } = {}) => {
-      if (accountBusy) return false;
-      if (!force && (strategy.busy || clock().wallMs - lastFrameAt < 1500)) return false;
+    const refreshAccount = ({ force = false } = {}) => {
+      if (lifecycle.stopping || accountBusy) return Promise.resolve(false);
+      if (!force && (strategy.busy || clock().wallMs - lastFrameAt < 1500)) return Promise.resolve(false);
       accountBusy = true;
-      try {
-        session.setAccount(await broker.account(PLAN.symbol));
-        return true;
-      } catch {
-        session.setAccountUnknown();
-        return false;
-      } finally { accountBusy = false; }
+      return lifecycle.track((async () => {
+        try {
+          session.setAccount(await broker.account(PLAN.symbol));
+          return true;
+        } catch {
+          session.setAccountUnknown();
+          return false;
+        } finally { accountBusy = false; }
+      })());
     };
 
     statusTimer = setInterval(() => {
-      if (finished) return;
-      if (existsSync(stopPath)) session.stop('stop_file');
+      if (lifecycle.stopping) return;
+      if (existsSync(stopPath)) requestStop('stop_file');
       if (session.stopping && session.state !== 'halted') session.state = 'stopping';
       if (publisher) publisher.offer({ ...session.snapshot(), publisher: publisher.stats,
         latency: session.latencies });
-      refreshAccount();
+      // Do not occupy accountBusy with a background refresh immediately before
+      // the fresh stop-flat check, which would starve that check on every tick.
+      if (!session.stopping) refreshAccount();
       if (session.stopping && !strategy.busy && !stopCheckBusy) {
         // Exit only after a fresh, successful account read proving flat and zero
         // open orders. A failed refresh or a cached snapshot keeps us alive.
@@ -305,32 +352,34 @@ async function runMode() {
         refreshAccount({ force: true })
           .then(ok => {
             if (ok && session.accountIsVerifiedFlat({ maxAgeMs: 5000 })) {
-              shutdown(0, 'verified_flat_after_stop');
+              return shutdown(0, 'verified_flat_after_stop');
             }
           })
+          .catch(error => shutdown(1, safeError(error).code))
           .finally(() => { stopCheckBusy = false; });
       }
       if (options.seconds && clock().wallMs - startedAt > options.seconds * 1000) {
-        session.stop('duration_elapsed');
+        requestStop('duration_elapsed');
       }
     }, 1000);
 
     const startedAt = clock().wallMs;
     for (const signal of ['SIGINT', 'SIGTERM']) {
-      process.on(signal, () => { session.stop(signal.toLowerCase()); });
+      const handler = () => { requestStop(signal.toLowerCase()); };
+      signalHandlers.set(signal, handler);
+      process.on(signal, handler);
     }
     // Keep the process alive until shutdown resolves.
-    while (!finished) await sleep(500);
-    return 0;
+    while (!lifecycle.finished) await sleep(500);
+    return await shutdownPromise;
   } catch (error) {
     const reason = safeError(error).code;
     print({ mode: 'run', failed: true, reason, note: 'No automatic retry was attempted.' });
-    await shutdown(1, reason);
-    return 1;
+    return await shutdown(1, reason);
   }
 }
 
-function wireFeeds({ market, session, strategy, abort, sockets, socketTimers, row, onFrame }) {
+function wireFeeds({ market, session, strategy, abort, sockets, socketTimers, row, onFrame, trackWork }) {
   const symbol = PLAN.symbol;
   const exchangeSymbol = row.lbank.symbol;
   const multiple = Number(row.lbank.volumeMultiple);
@@ -378,7 +427,7 @@ function wireFeeds({ market, session, strategy, abort, sockets, socketTimers, ro
         throw new Error('invalid binance trade');
       }
       session.updateFeed(symbol, 'binance', clock(), { exchangeMs: d.T });
-      strategy.trade(symbol, { at: clock(), price, exchangeMs: d.T, eventMs: d.E, id: d.a })
+      trackWork(strategy.trade(symbol, { at: clock(), price, exchangeMs: d.T, eventMs: d.E, id: d.a }))
         .catch(() => {});
       return true;
     },

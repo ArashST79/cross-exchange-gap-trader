@@ -19,10 +19,12 @@ function alive(pid) {
 }
 
 export async function acquireLock(path, { pid = process.pid, now = Date.now(),
-  breakStale = false, token = randomUUID() } = {}) {
-  const body = JSON.stringify({ pid, token, startedAt: now });
+  breakStale = false, token = randomUUID(), metadata = null } = {}) {
+  // Extra non-secret owner metadata is used by the account-scoped lock. Core
+  // ownership fields cannot be overridden by callers' metadata.
+  const body = JSON.stringify({ ...metadata, pid, token, startedAt: now });
   const create = async () => {
-    const handle = await open(path, 'wx');
+    const handle = await open(path, 'wx', 0o600);
     try {
       await handle.writeFile(body);
       await handle.sync();

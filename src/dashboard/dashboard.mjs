@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { journalModel } from './journal-model.mjs';
@@ -11,6 +11,11 @@ import { entryOverrideFile, entryScheduleFile, entryScheduleStatus, makeEntryOve
 import { defaultDailySchedule, validateDailySchedule } from '../live/daily-entry-schedule.mjs';
 import { saveSchedule } from '../live/random-schedule.mjs';
 import { jumpThresholdFile, readJumpThreshold, validJumpThreshold } from '../live/confirmed-jump-signals.mjs';
+import { accountSwitchFile, openAccountSwitch } from '../live/account-switch.mjs';
+import { runAccountSwitchHelper } from '../live/account-switch-worker.mjs';
+import { randomEntryHoursFile, readRandomEntryHours, prepareRandomEntryHours,
+  saveRandomEntryHours, randomEntryHoursStatus } from '../live/random-entry-hours.mjs';
+import { createPaperController } from './paper-controller.mjs';
 
 const assetRoot = new URL('./', import.meta.url);
 const roots = process.env.DASHBOARD_JOURNAL_DIR
@@ -26,6 +31,8 @@ const overridePath = join(runtimeDirectory, entryOverrideFile);
 let entryOverride = await readEntryOverride(overridePath);
 const dailySchedulePath = join(runtimeDirectory, entryScheduleFile);
 let dailyEntrySchedule = await readEntrySchedule(dailySchedulePath);
+const randomHoursPath = join(runtimeDirectory, randomEntryHoursFile);
+let randomEntryHours = await readRandomEntryHours(randomHoursPath);
 let savingEntryOverride = false;
 const runnerConfigured = process.env.DASHBOARD_ALLOW_LBANK_START === '1' &&
   Boolean(process.env.LBANK_WEB_SIGNING_KEY_B64);
@@ -59,7 +66,8 @@ function sendRunnerControl(child, action, threshold, leverage, schedule) {
 function startLbankRunner() {
   const child = spawn(process.execPath, [fileURLToPath(new URL('../../scripts/run-lbank-cycle.mjs', assetRoot))], {
     cwd: fileURLToPath(new URL('../../', assetRoot)),
-    env: { ...process.env, LBANK_ENABLE_LIVE: '1' },
+    env: { ...process.env, LBANK_ENABLE_LIVE: '1',
+      LBANK_EXPECTED_ACCOUNT_KEY: accountSwitch.expectedAccountKey() ?? '' },
     stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
     windowsHide: true,
   });
@@ -81,8 +89,9 @@ function startLbankRunner() {
   child.once('exit', code => {
     const action = drainAction;
     runner = null;
+    runnerReady = false;
     drainAction = null;
-    if (action === 'restart-live' && code === 0) {
+    if (action === 'restart-live' && code === 0 && accountSwitch.allowsStart()) {
       startLbankRunner();
       return;
     }
@@ -90,6 +99,36 @@ function startLbankRunner() {
       'Live runner exited (code ' + (code ?? 'unknown') + ')';
   });
 }
+
+async function drainForAccountSwitch() {
+  if (!runner) return;
+  const child = runner;
+  if (!child.connected) throw Error('old_runner_did_not_stop_cleanly');
+  drainAction = 'switch-account';
+  runnerStatus = 'Stopping before switching accounts. Waiting for a flat account.';
+  await new Promise((resolve, reject) => {
+    const onExit = code => code === 0 ? resolve() : reject(Error('old_runner_did_not_stop_cleanly'));
+    child.once('exit', onExit);
+    child.send('drain', error => {
+      if (error) { child.off('exit', onExit); reject(Error('old_runner_did_not_stop_cleanly')); }
+    });
+  });
+}
+const accountSwitch = await openAccountSwitch({ path: join(runtimeDirectory, accountSwitchFile),
+  drainRunner: drainForAccountSwitch,
+  runHelper: async (mode, options) => {
+    const result = await runAccountSwitchHelper(mode, { ...options, runtimeDirectory });
+    if (mode === 'confirm') {
+      // A newly confirmed account gets its requested initial three active
+      // hours at the next actual Start, not while the login window is open.
+      randomEntryHours = prepareRandomEntryHours(await readRandomEntryHours(randomHoursPath), Date.now(),
+        { enabled: true, boost: true, activate: false });
+      await saveRandomEntryHours(randomHoursPath, randomEntryHours);
+      await saveSchedule(overridePath, null); entryOverride = null;
+    }
+    return result;
+  } });
+const paperComparison = await createPaperController({ directory: join(runtimeDirectory, 'paper-comparison') });
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_INITIAL_BYTES = 16 * 1024 * 1024;
 const MAX_ROWS = 3000;
@@ -98,6 +137,7 @@ const ASSETS = new Map(await Promise.all([
   ['/', 'dashboard.html', 'text/html'],
   ['/style.css', 'dashboard.css', 'text/css'],
   ['/app.js', 'dashboard.js', 'text/javascript'],
+  ['/workspace-controls.js', 'workspace-controls.js', 'text/javascript'],
   ['/daily-entry-schedule.js', '../live/daily-entry-schedule.mjs', 'text/javascript'],
   ['/position-timeline.js', 'position-timeline.js', 'text/javascript'],
   ['/position-stats.js', 'position-stats.js', 'text/javascript'],
@@ -240,6 +280,39 @@ async function poll() {
 await poll();
 createServer(async (req, res) => {
   const path = new URL(req.url, 'http://127.0.0.1').pathname;
+  if (path === '/api/paper-comparison' || path === '/api/paper-comparison/report') {
+    const reply = (status, body, headers = {}) => res.writeHead(status, {
+      'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers,
+    }).end(JSON.stringify(body));
+    if (req.headers.host !== localHost) return reply(403, { message: 'Open ' + localOrigin });
+    if (req.method === 'GET') {
+      if (path.endsWith('/report')) {
+        const report = await paperComparison.report();
+        return report ? reply(200, report, { 'Content-Disposition': 'attachment; filename="paper-comparison-report.json"' }) : reply(404, { message: 'No completed paper report yet.' });
+      }
+      return reply(200, await paperComparison.snapshot());
+    }
+    if (req.method !== 'POST' || path.endsWith('/report')) return reply(405, { message: 'Method not allowed' });
+    if (req.headers.origin !== localOrigin) return reply(403, { message: 'Use the local dashboard.' });
+    let text = '';
+    for await (const chunk of req) {
+      text += chunk.toString();
+      if (text.length > 4096) return reply(413, { message: 'Request is too large.' });
+    }
+    let body;
+    try { body = JSON.parse(text); } catch { return reply(400, { message: 'Invalid JSON.' }); }
+    if (!body || typeof body !== 'object' || !['start', 'stop', 'loss-experiment'].includes(body.action) ||
+        req.headers['x-lbank-action'] !== 'paper-' + body.action) return reply(400, { message: 'Unknown paper action.' });
+    try {
+      if (body.action === 'start') {
+        const jumpThresholdBps = await readJumpThreshold(join(runtimeDirectory, jumpThresholdFile));
+        const major = await readMajorEntryCycle(join(runtimeDirectory, majorEntryCycleFile));
+        return reply(202, await paperComparison.start(body, { jumpThresholdBps, ordersPerMajor: major?.ordersPerMajor ?? 10 }));
+      }
+      if (body.action === 'stop') return reply(202, paperComparison.stop());
+      return reply(202, await paperComparison.experiment(body));
+    } catch (error) { return reply(409, { message: String(error?.message ?? 'Paper request failed').slice(0, 180) }); }
+  }
   if (path === '/api/lbank-runner') {
     const reply = (status, body) => res.writeHead(status, {
       'Content-Type': 'application/json', 'Cache-Control': 'no-store',
@@ -247,11 +320,13 @@ createServer(async (req, res) => {
     if (req.headers.host !== localHost) return reply(403, { status: 'Open ' + localOrigin });
     if (req.method === 'GET') {
       // Reconcile a runner save even if its acknowledgement arrived after the request timed out.
-      try { dailyEntrySchedule = await readEntrySchedule(dailySchedulePath); }
+      try { dailyEntrySchedule = await readEntrySchedule(dailySchedulePath);
+        randomEntryHours = await readRandomEntryHours(randomHoursPath); }
       catch { return reply(500, { status: 'Could not read the saved daily schedule.' }); }
-      return reply(200, { canStart: runnerConfigured && !runner,
+      return reply(200, { canStart: runnerConfigured && !runner && accountSwitch.allowsStart(),
       canStop: Boolean(runnerReady && runner?.connected && !drainAction), status: runnerStatus,
-      canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
+      canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule, randomEntryHours),
+      randomEntryHours: randomEntryHoursStatus(Date.now(), randomEntryHours), accountSwitch: accountSwitch.snapshot(),
       dailyEntrySchedule: dailyEntrySchedule ?? defaultDailySchedule(),
       customEntrySchedule: Boolean(dailyEntrySchedule),
       canChangeControls: Boolean(runnerReady && runner?.connected && !drainAction),
@@ -264,6 +339,15 @@ createServer(async (req, res) => {
       return reply(403, { status: 'Start from the local dashboard' });
     }
     if (!runnerConfigured) return reply(409, { status: runnerStatus });
+    if (['switch-account', 'confirm-account-login'].includes(action)) {
+      try {
+        const state = action === 'switch-account' ? await accountSwitch.begin() : await accountSwitch.confirm();
+        return reply(202, { status: state.status, accountSwitch: state });
+      } catch { return reply(409, { status: 'Account switch is busy or needs review.', accountSwitch: accountSwitch.snapshot() }); }
+    }
+    if (['start-live', 'restart-live'].includes(action) && !accountSwitch.allowsStart()) {
+      return reply(409, { status: accountSwitch.snapshot().status, accountSwitch: accountSwitch.snapshot() });
+    }
     if (savingEntryOverride && ['start-live', 'restart-live'].includes(action)) return reply(409, { status: 'Wait for the schedule change to finish.' });
     if (action === 'set-entry-schedule') {
       if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending' });
@@ -284,11 +368,35 @@ createServer(async (req, res) => {
         } else {
           await mkdir(runtimeDirectory, { recursive: true });
           await saveSchedule(dailySchedulePath, schedule);
+          randomEntryHours = prepareRandomEntryHours(await readRandomEntryHours(randomHoursPath), Date.now(), { enabled: false });
+          await saveRandomEntryHours(randomHoursPath, randomEntryHours);
+          await saveSchedule(overridePath, null);
         }
         dailyEntrySchedule = schedule;
         entryOverride = null;
         return reply(200, { status: 'Daily schedule saved. Following schedule.', dailyEntrySchedule: schedule });
       } catch { return reply(500, { status: 'Could not save the daily schedule.' }); }
+      finally { savingEntryOverride = false; }
+    }
+    if (['random-hours-enable', 'random-hours-boost', 'random-hours-disable'].includes(action)) {
+      if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending' });
+      if (runner && (!runnerReady || !runner.connected || drainAction)) return reply(409, { status: 'Wait until the runner is ready or stopped.' });
+      savingEntryOverride = true;
+      try {
+        if (runner) {
+          const error = await sendRunnerControl(runner, action);
+          if (error) return reply(409, { status: error });
+          randomEntryHours = await readRandomEntryHours(randomHoursPath);
+        } else {
+          randomEntryHours = prepareRandomEntryHours(await readRandomEntryHours(randomHoursPath), Date.now(),
+            { enabled: action !== 'random-hours-disable', activate: false, boost: action === 'random-hours-boost' });
+          await saveRandomEntryHours(randomHoursPath, randomEntryHours);
+          await saveSchedule(overridePath, null);
+        }
+        entryOverride = null;
+        return reply(200, { status: 'Entry hours saved.', randomEntryHours: randomEntryHoursStatus(Date.now(), randomEntryHours),
+          entrySchedule: entryScheduleStatus(Date.now(), null, dailyEntrySchedule, randomEntryHours) });
+      } catch { return reply(500, { status: 'Could not save randomized entry hours.' }); }
       finally { savingEntryOverride = false; }
     }
     if (['set-gap', 'defer-major', 'set-major'].includes(action)) {
@@ -307,12 +415,12 @@ createServer(async (req, res) => {
       if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending' });
       savingEntryOverride = true;
       try {
-        const override = action === 'hours-scheduled' ? null : makeEntryOverride(action === 'hours-active', Date.now(), dailyEntrySchedule);
+        const override = action === 'hours-scheduled' ? null : makeEntryOverride(action === 'hours-active', Date.now(), dailyEntrySchedule, randomEntryHours);
         await mkdir(runtimeDirectory, { recursive: true });
         await saveSchedule(overridePath, override);
         entryOverride = override;
         if (runner?.connected) runner.send({ type: 'entry-override', override }, () => {});
-        return reply(200, { entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule) });
+        return reply(200, { entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule, randomEntryHours) });
       } catch (error) {
         console.error('Dashboard schedule change:', error.code ?? error.name);
         return reply(500, { status: 'Could not save the schedule change' });
@@ -341,6 +449,13 @@ createServer(async (req, res) => {
     return reply(202, { status: runnerStatus });
   }
   if (req.method !== 'GET') { res.writeHead(405).end(); return; }
+  if (path === '/style.css') {
+    try {
+      const body = await readFile(new URL('dashboard.css', assetRoot), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }).end(body);
+    } catch { res.writeHead(500).end(); }
+    return;
+  }
   if(path.startsWith('/api/price-window/')) {
     const id=path.slice('/api/price-window/'.length);
     if(!priceWindowIdPattern.test(id)){res.writeHead(400).end();return;}

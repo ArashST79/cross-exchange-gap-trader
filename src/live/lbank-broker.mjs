@@ -10,11 +10,18 @@
 import { randomUUID } from 'node:crypto';
 import { GateError } from './authorization.mjs';
 import { clock } from '../strategy.mjs';
+import { classifyVenueResponse, sanitizeVenueMessage } from './venue-restrictions.mjs';
 
 const EPS = 1e-12;
 const num = value => Number.isFinite(Number(value)) ? Number(value) : null;
+const quantityNumber = value =>
+  (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) ? num(value) : null;
 const positive = value => Number.isFinite(value) && value > 0;
 const list = data => Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : null;
+// Production transport includes HTTP status. Older injected fixtures may omit
+// it, but an explicit HTTP refusal must never establish a successful read.
+const successful = response => response?.code === 200 &&
+  (response.status == null || response.status === 200);
 
 const RULES = symbol => '/cfd/instrment/v1/tradeRuleDetail?productGroup=SwapU&instrument=' + encodeURIComponent(symbol.toLowerCase());
 const POSITIONS = '/cfd/query/v1.0/Position?ProductGroup=SwapU';
@@ -30,8 +37,8 @@ const SCHEDULED_ORDER_TYPES = new Map([
 const ACTION = '/cfd/action/v1.0/SendOrderAction';
 
 function positionRows(row) {
-  const value = num(row?.Position ?? row?.Volume ?? row?.position);
-  return value === null ? null : value;
+  const raw = row?.Position ?? row?.Volume ?? row?.position;
+  return quantityNumber(raw);
 }
 
 function rowSide(row) {
@@ -75,18 +82,20 @@ function orderIdOf(row) {
 }
 
 function orderRemain(row) {
-  const remain = num(row?.VolumeRemain ?? row?.RemainVolume ?? row?.remainVolume);
-  if (remain !== null) return remain;
-  const volume = num(row?.Volume);
-  const filled = num(row?.FilledVolume ?? row?.Filled ?? row?.TradeVolume);
-  if (volume !== null && filled !== null) return Math.max(0, volume - filled);
+  const remain = quantityNumber(row?.VolumeRemain ?? row?.RemainVolume ?? row?.remainVolume);
+  if (remain !== null && remain >= 0) return remain;
+  const volume = quantityNumber(row?.Volume);
+  const filled = quantityNumber(row?.FilledVolume ?? row?.Filled ?? row?.TradeVolume);
+  if (volume !== null && volume >= 0 && filled !== null && filled >= 0 && filled <= volume + EPS) {
+    return Math.max(0, volume - filled);
+  }
   return null; // unknown, counted as open
 }
 
 function orderFilled(row) {
-  const filled = num(row?.FilledVolume ?? row?.Filled ?? row?.TradeVolume);
-  if (filled !== null) return filled;
-  const volume = num(row?.Volume);
+  const filled = quantityNumber(row?.FilledVolume ?? row?.Filled ?? row?.TradeVolume);
+  if (filled !== null && filled >= 0) return filled;
+  const volume = quantityNumber(row?.Volume);
   const remain = orderRemain(row);
   if (volume !== null && remain !== null) return Math.max(0, volume - remain);
   return null;
@@ -117,14 +126,18 @@ export class LbankFuturesBroker {
     now = clock, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
     pollMs = 250, reconcileTimeoutMs = 5000, cancelTimeoutMs = 3000,
     entryFillGraceMs = 0, flatConfirmMs = 400, closeFillGraceMs = 350, capabilities = null,
-    ruleTtlMs = 300000, venueSymbols = new Map() } = {}) {
+    ruleTtlMs = 300000, venueSymbols = new Map(), entryGuard = null,
+    beforeEntrySend = null } = {}) {
     if (!transport || typeof transport.request !== 'function') throw new Error('transport_required');
     if (!journal || typeof journal !== 'function') throw new Error('journal_required');
+    if (beforeEntrySend !== null && typeof beforeEntrySend !== 'function') throw new Error('invalid_before_entry_send');
     this.transport = transport;
     this.journal = journal;
     this.authorization = authorization;
     this.volumeMultiple = volumeMultiple;
     this.venueSymbols = venueSymbols;
+    this.entryGuard = entryGuard;
+    this.beforeEntrySend = beforeEntrySend;
     this.now = now;
     this.sleep = sleep;
     this.pollMs = pollMs;
@@ -149,6 +162,10 @@ export class LbankFuturesBroker {
     this.seen = new Map();
     this.cancelAttempted = new Set();
     this.partialReported = new Map();
+    this.mutationRevision = 0;
+    this.ruleReads = new Map();
+    this.fillReads = new Map();
+    this.fillLedger = new Map();
   }
 
   get timeInForce() {
@@ -168,8 +185,18 @@ export class LbankFuturesBroker {
   async rules(symbol, { refresh = false } = {}) {
     const cached = refresh ? null : this.cachedRules(symbol);
     if (cached) return cached;
-    const response = await this.transport.request({ path: RULES(this.venueSymbols.get(symbol) ?? symbol), method: 'GET' });
-    const data = response?.code === 200 ? response.data : null;
+    const revision = this.mutationRevision;
+    const key = `${revision}:${symbol}`;
+    if (this.ruleReads.has(key)) return this.ruleReads.get(key);
+    const work = this.#readRules(symbol, revision);
+    this.ruleReads.set(key, work);
+    try { return await work; }
+    finally { if (this.ruleReads.get(key) === work) this.ruleReads.delete(key); }
+  }
+
+  async #readRules(symbol, revision) {
+    const response = await this.transport.request({ path: RULES(this.venueSymbols.get(symbol) ?? symbol), method: 'GET', priority: 'background' });
+    const data = successful(response) ? response.data : null;
     if (!data || typeof data !== 'object') throw new Error('rules_unavailable');
     const priceTick = num(data.priceTick);
     const volumeTick = num(data.volumeTick);
@@ -180,13 +207,14 @@ export class LbankFuturesBroker {
     const rules = { priceTick, volumeTick, minVolume, contractMultiplier: multiple,
       maxVolume: num(data.maxOrderVolume), riskLimit: num(data.availAmtRiskLimit),
       minNotional: num(data.minOrderCost) };
-    this.rulesCache.set(symbol, { at: this.now().wallMs, rules });
+    // A rule read begun before a mutation must not overwrite newer readiness.
+    if (revision === this.mutationRevision) this.rulesCache.set(symbol, { at: this.now().wallMs, rules });
     return rules;
   }
 
   async positions({ gapMs = null } = {}) {
-    const response = await this.transport.request({ path: POSITIONS, method: 'GET', gapMs });
-    const rows = response?.code === 200 ? list(response.data) : null;
+    const response = await this.transport.request({ path: POSITIONS, method: 'GET', gapMs, priority: 'critical' });
+    const rows = successful(response) ? list(response.data) : null;
     if (!rows) {
       const error = new Error('positions_unavailable');
       error.venueCode = response?.code ?? null;
@@ -204,19 +232,35 @@ export class LbankFuturesBroker {
   // and duplicate rows would inflate both quantity and fees.
   async fillsForOrder(orderId, { symbol = null, maxPages = TRADE_MAX_PAGES } = {}) {
     if (typeof orderId !== 'string' || orderId.length === 0) return { fills: [], complete: false };
-    const byTradeId = new Map();
+    const key = JSON.stringify([this.mutationRevision, orderId, symbol, maxPages]);
+    if (this.fillReads.has(key)) return this.fillReads.get(key);
+    const work = this.#readFills(orderId, { symbol, maxPages });
+    this.fillReads.set(key, work);
+    try { return await work; }
+    finally { if (this.fillReads.get(key) === work) this.fillReads.delete(key); }
+  }
+
+  async #readFills(orderId, { symbol, maxPages }) {
+    const ledgerKey = JSON.stringify([orderId, symbol]);
+    let byTradeId = this.fillLedger.get(ledgerKey);
+    if (!byTradeId) {
+      byTradeId = new Map();
+      this.fillLedger.set(ledgerKey, byTradeId);
+      // The journal is the durable history; keep the in-memory lookup bounded.
+      if (this.fillLedger.size > 2000) this.fillLedger.delete(this.fillLedger.keys().next().value);
+    }
     let complete = false;
     for (let page = 1; page <= maxPages; page++) {
       let response = null;
-      try { response = await this.transport.request({ path: TRADES(page, TRADE_PAGE_SIZE), method: 'GET' }); }
+      try { response = await this.transport.request({ path: TRADES(page, TRADE_PAGE_SIZE), method: 'GET', priority: 'critical' }); }
       catch { return { fills: [...byTradeId.values()], complete: false, reason: 'trade_history_unavailable' }; }
-      const rows = response?.code === 200 ? list(response.data) : null;
+      const rows = successful(response) ? list(response.data) : null;
       if (!rows) return { fills: [...byTradeId.values()], complete: false, reason: 'trade_history_unavailable' };
       for (const row of rows) {
         if (String(row?.OrderSysID ?? '') !== orderId) continue;
         if (symbol && String(row?.InstrumentID ?? '').toUpperCase() !== String(this.venueSymbols.get(symbol) ?? symbol).toUpperCase()) continue;
         const tradeId = String(row?.TradeID ?? row?.BusinessNo ?? '');
-        if (tradeId.length === 0 || byTradeId.has(tradeId)) continue;
+        if (tradeId.length === 0) continue;
         const quantity = num(row?.Volume);
         const price = num(row?.Price);
         if (!positive(quantity) || !positive(price)) continue;
@@ -231,8 +275,8 @@ export class LbankFuturesBroker {
   }
 
   async openOrders({ gapMs = null } = {}) {
-    const response = await this.transport.request({ path: ORDERS, method: 'GET', gapMs });
-    const rows = response?.code === 200 ? list(response.data) : null;
+    const response = await this.transport.request({ path: ORDERS, method: 'GET', gapMs, priority: 'critical' });
+    const rows = successful(response) ? list(response.data) : null;
     if (!rows) {
       const error = new Error('orders_unavailable');
       error.venueCode = response?.code ?? null;
@@ -242,18 +286,20 @@ export class LbankFuturesBroker {
     return rows.map(row => ({
       orderId: orderIdOf(row), instrument: row?.InstrumentID ?? row?.InstrumentId ?? null,
       side: rowSide(row), reduceOnlyFlag: row?.OffsetFlag === '1' || row?.OffsetFlag === 1,
-      volume: num(row?.Volume), remaining: orderRemain(row), filled: orderFilled(row),
+      volume: quantityNumber(row?.Volume), remaining: orderRemain(row), filled: orderFilled(row),
       fillPrice: orderFillPrice(row), raw: row,
     })); // Keep rows without an ID: they still count as open exposure.
   }
 
   async account(symbol) {
-    // The pair is issued together on purpose: exposure and open orders must be
-    // read at the same instant, and serialising them by the rate-limit gap added
-    // ~130 ms to every entry.
+    // Both facts are required. The shared transport scheduler accounts for both
+    // requests; concurrency does not bypass the configured query budget.
     const [positions, orders] = await Promise.all([
-      this.positions({ gapMs: 0 }), this.openOrders({ gapMs: 0 }),
+      this.positions(), this.openOrders(),
     ]);
+    if (positions.some(row => positionRows(row) === null)) {
+      throw new Error('position_quantity_unverified');
+    }
     const active = positions.filter(row => {
       const quantity = positionRows(row);
       return quantity !== null && Math.abs(quantity) > EPS;
@@ -303,6 +349,10 @@ export class LbankFuturesBroker {
     const auth = this.#approved();
     if (auth.grants.submitOrders !== true) throw new GateError('authorization_submit_not_granted');
     const { clientOrderId, symbol, side, price, quantity, reduceOnly = false, orderKind } = request;
+    if (!reduceOnly) {
+      this.entryGuard?.assertCanOpen();
+      this.beforeEntrySend?.();
+    }
     if (typeof clientOrderId !== 'string' || !/^[\w-]{1,120}$/.test(clientOrderId)) throw new GateError('client_order_id_invalid');
     if (side !== 'buy' && side !== 'sell') throw new GateError('order_side_invalid');
     if (typeof reduceOnly !== 'boolean') throw new GateError('reduce_only_flag_invalid');
@@ -342,13 +392,33 @@ export class LbankFuturesBroker {
     const started = this.now();
     let response;
     try {
-      response = await this.transport.request({ path: SEND, method: 'POST', body });
+      // Recheck after the journal await: a concurrent account read may have
+      // discovered an explicit restriction while the intent was being saved.
+      if (!reduceOnly) {
+        this.entryGuard?.assertCanOpen();
+        this.beforeEntrySend?.();
+      }
+      this.mutationRevision++;
+      response = await this.transport.request({ path: SEND, method: 'POST', body,
+        priority: reduceOnly ? 'critical' : 'normal' });
+      await this.entryGuard?.observe(response, { path: SEND, method: 'POST' });
     } catch (error) {
+      if (error?.entryNotSent === true) {
+        error.definitive = true;
+        await this.journal({ event: 'order_send_returned', clientOrderId, ok: false,
+          reason: error.code ?? 'request_not_sent', entryNotSent: true,
+          durationMs: this.now().monoMs - started.monoMs });
+        throw error;
+      }
       await this.journal({ event: 'order_send_returned', clientOrderId, ok: false,
         reason: 'transport_outcome_unknown', durationMs: this.now().monoMs - started.monoMs });
       const gateError = new GateError('order_transport_outcome_unknown');
       gateError.definitive = false;
       throw gateError;
+    } finally {
+      // Reads begun while the mutation was pending cannot be reused by the
+      // first reconciliation after its acknowledgement (or uncertain outcome).
+      this.mutationRevision++;
     }
     const returned = this.now();
     const timing = timingOf(response, started, returned);
@@ -371,13 +441,18 @@ export class LbankFuturesBroker {
       const estimate = browserStart + browserToSend - request.dispatch.wallMs;
       if (estimate >= 0) timing.wire.dispatchToSendMs = estimate;
     }
-    const accepted = response?.code === 200;
+    const accepted = successful(response);
+    const evidence = classifyVenueResponse(response);
     const orderId = orderIdOf(response?.data) ?? orderIdOf(response?.data?.data);
     await this.journal({ event: 'order_send_returned', clientOrderId, ok: accepted && Boolean(orderId),
       code: response?.code ?? null, httpStatus: response?.status ?? null, orderId, timing,
+      venueCategory: evidence.category, venueMessage: evidence.message,
+      requestId: response?.requestId ?? null, retryAfterMs: response?.retryAfterMs ?? null,
       durationMs: returned.monoMs - started.monoMs });
     if (!accepted) return { accepted: false, orderId, timing, wire: timing.wire,
-      timeInForce, reason: 'venue_rejected' };
+      timeInForce, reason: evidence.blocksEntries ? evidence.reason : 'venue_rejected',
+      venueCode: response?.code ?? null, httpStatus: response?.status ?? null,
+      venueMessage: evidence.message, venueCategory: evidence.category };
     if (!orderId) {
       const data = response?.data;
       const keys = data && typeof data === 'object' && !Array.isArray(data)
@@ -405,17 +480,31 @@ export class LbankFuturesBroker {
     const started = this.now();
     let response;
     try {
+      this.mutationRevision++;
       response = await this.transport.request({ path: ACTION, method: 'POST',
-        body: { ActionFlag: '1', OrderSysID: orderId } });
-    } catch {
+        body: { ActionFlag: '1', OrderSysID: orderId }, priority: 'critical' });
+    } catch (error) {
+      if (error?.entryNotSent === true) {
+        // Nothing reached the venue. Keep a later, verified resting-order
+        // reconciliation eligible to make its normal cancellation decision.
+        this.cancelAttempted.delete(orderId);
+        const reason = error.code ?? 'cancel_request_not_sent';
+        await this.journal({ event: 'order_cancel_result', clientOrderId, orderId,
+          state: 'not_sent', reason, entryNotSent: true,
+          durationMs: this.now().monoMs - started.monoMs });
+        return { state: 'not_sent', orderId, reason, entryNotSent: true };
+      }
       await this.journal({ event: 'order_cancel_result', clientOrderId, orderId, state: 'unknown',
         reason: 'cancel_transport_unknown', durationMs: this.now().monoMs - started.monoMs });
       return { state: 'unknown', orderId };
+    } finally {
+      this.mutationRevision++;
     }
     const returned = this.now();
-    const accepted = response?.code === 200;
+    const accepted = successful(response);
     await this.journal({ event: 'order_cancel_ack', clientOrderId, orderId, accepted, code: response?.code ?? null,
-      httpStatus: response?.status ?? null, timing: timingOf(response, started, returned) });
+      httpStatus: response?.status ?? null, venueMessage: sanitizeVenueMessage(response?.message),
+      timing: timingOf(response, started, returned) });
     // A rejected cancel is not finality: the order may have filled first.
     return { state: accepted ? 'accepted' : 'rejected', orderId, code: response?.code ?? null };
   }
@@ -788,8 +877,31 @@ export class LbankFuturesBroker {
       ready: blockers.length === 0 };
   }
 
-  // Leverage change is never automatic. Kept for an explicitly approved action.
-  async setLeverage(symbol, leverage) {
+  // Reuse one current position snapshot during startup. Skip a write only when
+  // the venue explicitly reports BOTH configured directions at the target.
+  // A single position's leverage does not establish the opposite-side setting.
+  async ensureLeverage(symbol, leverage, { positions = null } = {}) {
+    this.entryGuard?.assertCanOpen();
+    this.#assertLeverageAllowed(symbol, leverage);
+    const rows = positions ?? await this.positions();
+    const instrument = String(this.venueSymbols.get(symbol) ?? symbol).toUpperCase();
+    const matching = rows.filter(row => String(row?.InstrumentID ?? row?.InstrumentId ?? '').toUpperCase() === instrument);
+    const explicit = matching.some(row =>
+      num(row?.longLeverage ?? row?.LongLeverage) === leverage &&
+      num(row?.shortLeverage ?? row?.ShortLeverage) === leverage);
+    const long = matching.filter(row => String(row?.PosiDirection) === '0');
+    const short = matching.filter(row => String(row?.PosiDirection) === '1');
+    const bothSides = long.length > 0 && short.length > 0 &&
+      [...long, ...short].every(row => rowLeverage(row) === leverage);
+    if (explicit || bothSides) {
+      await this.journal({ event: 'leverage_change_skipped', symbol, leverage,
+        reason: 'both_directions_already_verified', at: this.now() });
+      return { leverage, changed: false, at: this.now() };
+    }
+    return { ...await this.setLeverage(symbol, leverage), changed: true };
+  }
+
+  #assertLeverageAllowed(symbol, leverage) {
     const auth = this.#approved();
     if (auth.grants.setLeverage !== true) throw new GateError('authorization_leverage_change_not_granted');
     const allowed = Array.isArray(auth.scope?.symbols) ? auth.scope.symbols : [auth.scope?.symbol];
@@ -801,12 +913,30 @@ export class LbankFuturesBroker {
     } else if (leverage !== auth.scope.leverage) {
       throw new GateError('authorization_leverage_mismatch');
     }
+  }
+
+  // Leverage mutation still requires the existing explicit local grant.
+  async setLeverage(symbol, leverage) {
+    this.entryGuard?.assertCanOpen();
+    this.#assertLeverageAllowed(symbol, leverage);
     await this.journal({ event: 'leverage_change_request', symbol, leverage, at: this.now() });
-    const response = await this.transport.request({ path: '/cfd/position/v1/setMultiLeverage', method: 'POST',
-      body: { instrumentID: this.venueSymbols.get(symbol) ?? symbol, longLeverage: leverage, shortLeverage: leverage } });
-    const accepted = response?.code === 200;
+    this.entryGuard?.assertCanOpen();
+    this.rulesCache.delete(symbol);
+    this.mutationRevision++;
+    let response;
+    try {
+      response = await this.transport.request({ path: '/cfd/position/v1/setMultiLeverage', method: 'POST',
+        body: { instrumentID: this.venueSymbols.get(symbol) ?? symbol, longLeverage: leverage, shortLeverage: leverage },
+        priority: 'background' });
+      await this.entryGuard?.observe(response, { path: '/cfd/position/v1/setMultiLeverage', method: 'POST' });
+    } finally {
+      this.mutationRevision++;
+      // Also remove a rule result that finished during the pending write.
+      this.rulesCache.delete(symbol);
+    }
+    const accepted = successful(response);
     await this.journal({ event: 'leverage_change_result', symbol, leverage, accepted,
-      code: response?.code ?? null, at: this.now() });
+      code: response?.code ?? null, venueMessage: sanitizeVenueMessage(response?.message), at: this.now() });
     if (!accepted) throw new Error('leverage_change_rejected');
     return { leverage, at: this.now() };
   }

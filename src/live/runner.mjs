@@ -5,10 +5,10 @@ import { deriveOrders, STATES } from './journal.mjs';
 
 const positive = value => Number.isFinite(value) && value > 0;
 
-export function createLiveStrategy({ market, broker, journal, authorization, now, sleep, riskOverrides = {} }) {
+export function createLiveStrategy({ market, broker, journal, authorization, now, sleep, riskOverrides = {}, entryGuard = null }) {
   if (!authorization?.approved) throw new Error('authorization_not_approved');
   return new Strategy({
-    market, broker, journal, now, sleep,
+    market, broker, journal, now, sleep, entryGuard,
     risk: {
       maxNotionalUsdt: authorization.scope.maxOrderNotionalUsdt,
       maxBaseQuantity: authorization.scope.maxBaseQuantity,

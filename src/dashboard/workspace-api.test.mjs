@@ -1,0 +1,56 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
+
+test('workspace API persists pending hours, preserves login gate, and rejects unsafe or invalid actions without live calls', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'workspace-api-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(join(directory, 'account-switch.json'), JSON.stringify({ schema: 1,
+    phase: 'awaiting_login', oldAccountKey: 'a'.repeat(64), accountKey: null,
+    loginReady: true, updatedAt: Date.now() }));
+  const socket = createServer(); socket.listen(0, '127.0.0.1'); await once(socket, 'listening');
+  const port = socket.address().port; await new Promise(resolve => socket.close(resolve));
+  const origin = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./dashboard.mjs', import.meta.url)), String(port)], {
+    env: { ...process.env, DASHBOARD_ALLOW_LBANK_START: '1', LBANK_WEB_SIGNING_KEY_B64: 'offline-fixture',
+      LBANK_RUNTIME_DIR: directory, DASHBOARD_JOURNAL_DIR: directory }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(async () => { if (child.exitCode === null) { const end = once(child, 'exit'); child.kill(); await end; } });
+  await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => { throw Error('server exited'); }),
+    new Promise((_, reject) => setTimeout(() => reject(Error('startup timeout')), 10000).unref())]);
+  const get = () => fetch(origin + '/api/lbank-runner').then(response => response.json());
+  const post = (path, action, body, headers = {}) => fetch(origin + path, {
+    method: 'POST', headers: { Origin: origin, 'X-LBank-Action': action, 'Content-Type': 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let state = await get();
+  assert.equal(state.canStart, false);
+  assert.equal(state.accountSwitch.canConfirm, true);
+  assert.equal(state.randomEntryHours.state, 'pending_start');
+  assert.equal((await post('/api/lbank-runner', 'start-live')).status, 409);
+  assert.equal((await post('/api/lbank-runner', 'random-hours-boost')).status, 200);
+  state = await get();
+  assert.equal(state.randomEntryHours.state, 'pending_start');
+  assert.equal(state.randomEntryHours.started, false);
+  assert.equal(state.randomEntryHours.activeHours, 20);
+  assert.equal(state.randomEntryHours.idleHours, 4);
+  assert.ok(!JSON.stringify(state).includes('seed'));
+  assert.ok((await readFile(join(directory, 'random-entry-hours.json'), 'utf8')).length > 0);
+  assert.equal((await post('/api/lbank-runner', 'random-hours-disable')).status, 200);
+  assert.equal((await get()).randomEntryHours.enabled, false);
+  assert.equal((await fetch(origin + '/workspace-controls.js')).status, 200);
+  assert.equal((await fetch(origin + '/api/paper-comparison/report')).status, 404);
+  assert.equal((await post('/api/paper-comparison', 'paper-start', { action: 'start' }, { Origin: 'https://untrusted.example' })).status, 403);
+  assert.equal((await post('/api/paper-comparison', 'paper-start', { action: 'start', durationHours: -1 })).status, 409);
+  assert.equal((await post('/api/paper-comparison', 'paper-stop', { action: 'stop' })).status, 409);
+  const paper = await fetch(origin + '/api/paper-comparison').then(response => response.json());
+  assert.equal(paper.running, false);
+  assert.equal(paper.status, null);
+  assert.equal((await get()).canStart, false);
+});

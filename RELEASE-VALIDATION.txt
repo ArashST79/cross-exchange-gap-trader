@@ -1,0 +1,69 @@
+Cross-Exchange Gap Trader 1.2.0
+
+Source and contents
+-------------------
+Based on the supplied project and the version 1.1.1 reliability update.
+Later dashboard/schedule/account/paper features were implemented from the supplied
+conversation because its later VPS source files were not available here.
+The complete project, launchers, tests, documentation and existing sanitized
+historical research archive are included. Live credentials, browser profiles,
+current account state, runtime journals and downloaded dependencies are excluded.
+
+Offline validation
+------------------
+Runtime: Node.js v24.22.3 on Linux.
+Original project baseline: 234 tests passed.
+Version 1.1.1 baseline: 325 tests passed.
+Version 1.2.0 full suite: node --test -- 383 passed, 0 failed, 0 skipped.
+Syntax: node --check passed for all 140 JavaScript/module files.
+Paper CLI help and restriction CLI help completed without exchange access.
+
+The final ZIP was checked for CRC integrity, extracted to a separate directory,
+and tested again: 383 passed, 0 failed, 0 skipped.
+
+Release coverage
+----------------
+- Persisted initial three-hour period and exact 20-active/4-idle hourly draws.
+- Restart persistence, manual override priority and last-moment entry gating.
+- Graceful account-switch stop, flatness checks and local account/runtime locks.
+- Previous identity rejection and expected-account enforcement before trading.
+- Interrupted/corrupt switch states and concurrent operation reservations.
+- No automatic live Start from login or account confirmation.
+- New-account balance display does not reuse the previous account's reading.
+- Dashboard random-hours and paper endpoints, validation and local origins.
+- Equal-size paper arms receiving shared observations and policy draws.
+- Assumed fees on actual simulated filled notional, including partial fills.
+- Duplicate depth cannot replenish previously consumed exit liquidity.
+- Missing quotes, partial coverage and processing failures cannot name a winner.
+- Startup Stop/abort intent survives asynchronous paper initialization.
+- Incomplete persisted paper status cannot appear to keep collecting after exit.
+- Public-only paper import graph and isolated child-process environment.
+- Existing transport, restrictions, shutdown and strategy regression suites.
+- Read dispatch remains paced during event-loop stalls, callback failures do
+  not stop queued work, and immediate writes retain their dispatch priority.
+
+Preserved live behavior
+-----------------------
+No retuning of jump/gap thresholds, price-cap formulas, margin sizing, leverage
+targets, stop/exit rules, hold windows, cooldowns or scheduled major-trade logic.
+The requested entry-hours plan controls when new entries are eligible. It can
+change trade counts and opportunities. Existing position management continues
+through idle windows. No live strategy is changed by starting a paper comparison.
+
+The loss-threshold experiment is paper only. There is no live deliberate-loss
+button. Paper results exclude funding and actual exchange execution behavior.
+
+Validation limits
+-----------------
+No real exchange orders, withdrawals or remote account login changes were made.
+No three-hour public-market comparison was run to create this release.
+Windows/VPS execution and actual LBank logout/login controls were not validated
+against a signed-in session. Browser visual validation was unavailable here.
+Offline checks do not establish future profitability.
+
+Review
+------
+Parallel implementation and independent review covered scheduling, account
+switching, paper simulation, accounting and integration. Concrete review findings
+were corrected and regression-tested before delivery.
+See docs/version-1.2-guide.md for upgrade and new-account instructions.

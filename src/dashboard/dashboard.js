@@ -1,6 +1,7 @@
 function detailTimeline(row){const section=document.createElement('section');section.append(positionTimeline(row.timeline));if(row.venue?.toLowerCase()==='bitunix'&&row.flatConfirmed&&row.fillPriceVerified&&row.positionId)section.append(positionTimelinePanel(row));return section;}
 import { positionTimelinePanel } from './position-timeline.js';
 import { validateDailySchedule, dailyMinuteStates } from './daily-entry-schedule.js';
+import { latestMarginReading, mountWorkspaceControls, renderWorkspaceControls, workspaceControlsUnavailable } from './workspace-controls.js';
 import { closeReasonLabel, filterPositions, positionClosed, positionOpened, positionStats, renderPositionStats } from './position-stats.js';
 function groupEntryAttempts(rows) {
  const groups=new Map();
@@ -110,6 +111,15 @@ const labels = {
   cycle_advanced_before_send: 'A new LBank book cycle began before dispatch',
   cycle_timer_late: 'Cycle dispatch timer ran too late',
   schedule_idle: 'New entries paused during idle hours',
+  venue_account_restricted: 'Account restriction requires review',
+  venue_authentication_required: 'Sign-in requires review',
+  venue_account_identity_changed: 'Account session changed',
+  venue_access_denied: 'Exchange access requires review',
+  venue_permission_denied: 'Trading permission requires review',
+  venue_restriction_storage_unreadable: 'Saved restriction state requires review',
+  venue_restriction_storage_failed: 'Restriction state could not be saved',
+  venue_restriction_account_mismatch: 'Saved restriction belongs to another account',
+  venue_entry_guard_unavailable: 'Entry permission could not be verified',
   manual_close: 'Manually closed',
   close_source_unverified: 'Close source unverified',
   attempt_gap: 'Minimum time between attempts', global_cooldown: 'Global cooldown',
@@ -122,6 +132,8 @@ const labels = {
 const reason = key => labels[key] ?? String(key).replaceAll('_', ' ');
 const set = (id,text) => { $(id).textContent = text; };
 let snapshot = null;
+let selectedAccountKey = null;
+let accountSwitchPending = false;
 let tab = 'signals';
 let limit = 20;
 let filtered = [];
@@ -138,13 +150,19 @@ function status(latest) {
     (latest.mode ? ' · ' + latest.mode.toUpperCase() + ' MODE' : '') : 'Cross-exchange');
   const age = latest?.heartbeat?.at == null ? Infinity : Date.now() - latest.heartbeat.at;
   const live = !disconnected && !latest?.fatal && !latest?.ended && age < 40000;
+  const entryPaused = latest?.entryPermission?.blocked === true;
   const label = disconnected ? 'Reconnecting' : latest?.fatal ? String(latest.fatal) :
+    !latest?.ended && entryPaused ? 'New entries paused' :
     live && latest?.heartbeat?.state === 'managing' ? 'Managing order or position' :
     latest?.ended ? 'Session ended' : live ? (latest?.mode === 'live' ? 'Live feed active' : 'Feed active') :
       latest && Date.now() - latest.lastAt < 95000 ? 'Awaiting heartbeat' : 'Feed heartbeat unavailable';
-  $('health').classList.toggle('good', live);
+  $('health').classList.toggle('good', live && !entryPaused);
   $('health').lastChild.nodeValue = label;
-  set('updated', snapshot?.updatedAt ? 'Local · ' + date(snapshot.updatedAt) + ' UTC' : 'Local · Read-only');
+  $('health').title = entryPaused ? latest.entryPermission.message ?? reason(latest.entryPermission.reason) : '';
+  const updated = snapshot?.updatedAt ? 'Local · ' + date(snapshot.updatedAt) + ' UTC' : 'Local · Read-only';
+  set('updated', entryPaused && !latest?.ended
+    ? reason(latest.entryPermission.reason) + (live ? ' · Position management remains active' : ' · ' + updated)
+    : updated);
   set('symbolCount', latest?.symbols.length ? latest.symbols.length + ' monitored pairs' +
     (latest.tradingSymbols.length !== latest.symbols.length ? ' · ' + latest.tradingSymbols.length + ' enabled' : '') : 'Pairs unavailable');
   $('symbolCount').title = [
@@ -603,14 +621,17 @@ function renderSchedule(slot) {
   set('scheduleDetail', description.join(' · '));
 }
 
-function render() {
-  const balance = snapshot.sessions.reduce((latest, session) => {
-    const reading = session.marginBalance;
-    return reading && (!latest || reading.at > latest.at) ? reading : latest;
-  }, null);
+function renderMarginBalance() {
+  const balance = latestMarginReading(snapshot?.sessions, { accountKey: selectedAccountKey, switching: accountSwitchPending });
   set('lbankMarginBalance', balance ? format(balance.usdt, ' USDT', 4) : '—');
-  set('lbankMarginReadAt', balance ? 'Last read ' + utcClock(balance.at) + ' UTC' : 'No recorded balance');
+  set('lbankMarginReadAt', accountSwitchPending ? 'Account switch in progress' :
+    balance ? 'Futures margin · last read ' + utcClock(balance.at) + ' UTC' :
+    selectedAccountKey ? 'Awaiting a balance for the selected account' : 'No recorded balance');
+}
+
+function render() {
   if (!snapshot) { status(null); return; }
+  renderMarginBalance();
   const venueFilter = $('filterVenue');
   const venueName = venueFilter.value;
   const venues = [...new Set(snapshot.sessions.map(session => session.venue))].filter(Boolean).sort();
@@ -779,7 +800,7 @@ function renderEntryHours(schedule, canSetHours = false) {
   const next = document.querySelector('#entryHoursNext');
   const known = typeof schedule?.active === 'boolean';
   mode.classList.toggle('good', known && schedule.active);
-  mode.textContent = !known ? 'Trading hours unavailable' :
+  mode.textContent = schedule?.state === 'pending_start' ? 'Hours ready for Start' : !known ? 'Trading hours unavailable' :
     (schedule.overridden ? 'Manual' : 'Schedule') + (schedule.active ? ' active' : ' idle');
   next.textContent = !known ? '' : schedule.nextAt === null ? 'No scheduled change · ' + schedule.timeZone :
     (schedule.active ? 'Idle' : 'Active') + ' at ' + new Intl.DateTimeFormat('en-CA', {
@@ -803,6 +824,10 @@ async function refreshLbankRunner() {
   try {
     const response = await fetch(runnerEndpoint);
     const state = await response.json();
+    selectedAccountKey = state.accountSwitch?.phase === 'confirmed' &&
+      /^[a-f0-9]{64}$/.test(state.accountSwitch.accountKey ?? '') ? state.accountSwitch.accountKey : null;
+    accountSwitchPending = Boolean(state.accountSwitch && !['idle', 'confirmed'].includes(state.accountSwitch.phase));
+    renderMarginBalance();
     currentLbankGap = state.gapThreshold;
     const gapInput = $('lbankGap');
     if (!gapInput.value && Number.isFinite(currentLbankGap)) gapInput.value = currentLbankGap;
@@ -816,6 +841,7 @@ async function refreshLbankRunner() {
         (state.majorSettings.majorLeverage ?? 20) + '× currently applied');
     }
     renderEntryHours(state.entrySchedule, state.canSetHours);
+    renderWorkspaceControls(state, { pending: lbankStartPending });
     refreshDailyHours(state);
     startLbankButton.disabled = lbankStartPending || !state.canStart;
     stopLbankButton.disabled = lbankStartPending || !state.canStop;
@@ -825,6 +851,7 @@ async function refreshLbankRunner() {
       lbankRunnerStatus.textContent = lbankStartError || state.status;
     }
   } catch {
+    workspaceControlsUnavailable();
     renderEntryHours(null);
     startLbankButton.disabled = true;
     stopLbankButton.disabled = true;
@@ -838,6 +865,7 @@ async function sendLbankAction(action, threshold, leverage) {
   lbankStartError = '';
   resetLbankConfirmation();
   lbankStartPending = true;
+  workspaceControlsUnavailable();
   startLbankButton.disabled = true;
   stopLbankButton.disabled = true;
   restartLbankButton.disabled = true;
@@ -897,6 +925,8 @@ cancelLbankStart.addEventListener('click', () => {
   resetLbankConfirmation();
   void refreshLbankRunner();
 });
+
+if (!isBitbase) mountWorkspaceControls({ sendAction: sendLbankAction });
 
 let savedDailyHours = null;
 let dailyHoursDirty = false;
