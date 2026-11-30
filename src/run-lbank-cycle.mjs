@@ -195,13 +195,26 @@ async function tap(row) {
   if (row.event === 'flat_verified' || (row.event === 'flat_verified_recovery' && row.hadExposure === true)) {
     row = { ...row, nextEntryAt: strategyRef?.globalCooldownUntil };
   }
-  // The broker fsyncs order_send_attempt before Chrome sends, flushing these
-  // earlier records as part of the same durable order boundary.
-  await durable.append(row, { sync: row.event !== 'exposure_state' && row.event !== 'order_intent' });
+  // Entry attempts flush durably BEFORE the submission leaves; every other row
+  // keeps the broker fsync policy while preserving the 26001 sizing signal.
+  if (row.event === 'order_intent' && row.phase === 'open' && !row.reduceOnly) {
+    row = { ...row, sendMayPrecedeFlush: true };
+  }
+  if (row.event === 'order_send_attempt' && row.phase === 'open' && row.reduceOnly === false) {
+    const { written, flushed } = durable.appendBeforeSend(row);
+    void flushed.catch(error => {
+      // Continue managing any order already sent and drain before another entry.
+      operatorDrain = true;
+      console.error('Entry journal flush failed:', error.code ?? error.name);
+    });
+    await written;
+  } else {
+    await durable.append(row, { sync: row.event !== 'exposure_state' && row.event !== 'order_intent' });
+  }
   if (row.event === 'order_send_returned' && row.reduceOnly === false && row.code === 26001) {
     conservativeSizing.add(row.symbol);
   }
-  if (majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
+  if (!experimentProfile.enabled && majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
       row.status === 'accepted' && row.orderId) {
     await updateMajorCycle(state => countGapOrder(state, row));
   }
@@ -281,6 +294,12 @@ async function refreshMargin(reason) {
   return true;
 }
 console.error('live-multi: transport created');
+await durable.append({ event: 'startup_env_snapshot', cwd: process.cwd(),
+  directOrders: process.env.LBANK_DIRECT_ORDERS ?? null,
+  directH2: process.env.LBANK_DIRECT_H2 ?? null,
+  directAfterEntries: process.env.LBANK_DIRECT_AFTER_ENTRIES ?? null,
+  signingKeyPresent: Boolean(process.env.LBANK_WEB_SIGNING_KEY_B64),
+  cdpPort: process.env.CDP_PORT ?? null });
 let broker;
 let capture;
 let ruleRefreshTimer;

@@ -29,6 +29,26 @@ test('signed request stays inside the configured browser transport',async()=>{
  assert.equal(JSON.parse(b.request.opts.body).Price,123);
  assert.ok(b.value.timing.fetch_to_headers_ms>=0);assert.ok(b.value.timing.auth_sign_ms>=0);
 });
+test('a warm helper imports one non-exportable key and reads the current login and time for every request',async()=>{
+ let imports=0, token='fixture-A', now=1700000000000;
+ const observed=[];
+ const context={TextEncoder,atob,btoa,performance,navigator:{userAgent:'offline-test'},Date:{now:()=>now},
+  crypto:{subtle:{
+   importKey(...args){imports++;assert.equal(args[3],false);return webcrypto.subtle.importKey(...args);},
+   sign:(...args)=>webcrypto.subtle.sign(...args),
+  }},
+  localStorage:{getItem:key=>key==='persist:root'?JSON.stringify({state:{auth:{token}}}):null},
+  fetch:async(url,opts)=>{observed.push(opts.headers);return {status:200,text:async()=>'{}'};},
+ };
+ const api=await vm.runInNewContext(`(async()=>{${optimized()} await prepareSigningKey(); return api;})()`,context);
+ await api('/fixture','POST',{});
+ token='fixture-B';now++;
+ await api('/fixture','POST',{});
+ assert.equal(imports,1);
+ assert.deepEqual(observed.map(h=>h['ex-token']),['fixture-A','fixture-B']);
+ assert.deepEqual(observed.map(h=>h['ex-timestamp']),['1700000000000','1700000000001']);
+ assert.notEqual(observed[0]['ex-signature'],observed[1]['ex-signature']);
+});
 test('network diagnostics retain timing but strip credentials, query and body',()=>{
  const handlers={};const n=new NetworkTiming();n.attach({on:(k,fn)=>handlers[k]=fn});
  handlers['Network.requestWillBeSent']({requestId:'1',timestamp:1,wallTime:1,type:'Fetch',request:{url:'https://uuapi.rerrkvifj.com/example?secret=HIDDEN',method:'POST',headers:{token:'HIDDEN'},postData:'HIDDEN'}});

@@ -5,10 +5,37 @@
 // sets them before dynamically importing this module.
 const LIB = '../lbank/lbank-lib.mjs';
 
+import { createDirectH2, CHROME_ACCEPT_ENCODING } from './lbank-direct-h2.mjs';
+
 const REQUEST_TIMEOUT_MS = Number(process.env.LIVE_REQUEST_TIMEOUT_MS ?? 8000);
 const ORDER_ACK_TIMEOUT_MS = 36_000;
 const ORDER_INSERT = '/cfd/cff/v1/SendOrderInsert';
 const ORDER_URL = 'https://uuapi.rerrkvifj.com' + ORDER_INSERT;
+
+// Chrome adds fetch-metadata and client-hint headers after the script-set ones.
+// Only when the session cannot report them (older fixtures) are guesses omitted.
+export function directRequestHeaders(signed) {
+  const out = {};
+  const add = (name, value) => { if (value !== undefined) out[name] = value; };
+  // Script-set headers first, in the page's own order.
+  for (const [name, value] of Object.entries(signed.headers)) out[name.toLowerCase()] = value;
+  add('accept', '*/*');
+  add('accept-encoding', CHROME_ACCEPT_ENCODING);
+  add('origin', signed.origin);
+  add('priority', 'u=1, i');
+  add('referer', signed.referer);
+  const uaData = signed.uaData;
+  if (Array.isArray(uaData?.brands) && uaData.brands.length) {
+    add('sec-ch-ua', uaData.brands.map(brand => `"${brand.brand}";v="${brand.version}"`).join(', '));
+    add('sec-ch-ua-mobile', uaData.mobile ? '?1' : '?0');
+    if (uaData.platform) add('sec-ch-ua-platform', `"${uaData.platform}"`);
+  }
+  add('sec-fetch-dest', 'empty');
+  add('sec-fetch-mode', 'cors');
+  add('sec-fetch-site', 'cross-site');
+  add('user-agent', signed.userAgent);
+  return out;
+}
 const SESSION_REFRESH_MS = 2_000;
 const SESSION_MAX_AGE_MS = 5_000;
 // LBank rate-limits its query endpoints; a 250 ms reconcile poll alone is enough
@@ -18,13 +45,24 @@ let lastQueryAt = 0;
 
 export async function createLbankTransport({
   library, requestTimeoutMs = REQUEST_TIMEOUT_MS, orderAckTimeoutMs = ORDER_ACK_TIMEOUT_MS,
-  directOrders = process.env.LBANK_DIRECT_ORDERS === '1', fetchOrder = fetch,
+  directOrders = process.env.LBANK_DIRECT_ORDERS === '1',
+  directH2 = process.env.LBANK_DIRECT_H2 === '1',
+  fetchOrder = fetch, h2Client,
+  directAfterEntries = Math.max(0, Number(process.env.LBANK_DIRECT_AFTER_ENTRIES ?? 0) | 0),
 } = {}) {
   const lib = library ?? await import(new URL(LIB, import.meta.url).href);
   let signingSession;
   let sessionReadAt = -Infinity;
   let sessionRefresh;
   let refreshTimer;
+  const direct = directOrders && directH2
+    ? h2Client ?? createDirectH2()
+    : null;
+  // Session warm-up: the first N order submissions of a runner session travel
+  // through the signed-in browser so the venue sees established client traffic
+  // before any node-direct submissions appear under the same token.
+  const warmupEntries = directAfterEntries;
+  let browserRoutedSubmissions = 0;
 
   async function refreshSigningSession() {
     if (!sessionRefresh) {
@@ -45,10 +83,27 @@ export async function createLbankTransport({
       await refreshSigningSession();
     }
     signal.throwIfAborted();
-    const { headers, userAgent, origin } = lib.signSessionRequest(signingSession, ORDER_INSERT, 'POST');
+    const signed = lib.signSessionRequest(signingSession, ORDER_INSERT, 'POST');
+    const headers = directRequestHeaders(signed);
     const sending = performance.now();
+    if (direct) {
+      const response = await direct.post({
+        path: ORDER_INSERT, headers, body: JSON.stringify(body), signal,
+      });
+      const finished = performance.now();
+      const bodyMs = Number(response.timing?.response_body_ms);
+      return { status: response.status, body: response.body,
+        protocol: response.protocol, timing: {
+        auth_sign_ms: sending - started,
+        fetch_started_wall_ms: performance.timeOrigin + sending,
+        fetch_to_headers_ms: Number.isFinite(bodyMs) ? finished - sending - bodyMs : finished - sending,
+        response_body_ms: bodyMs,
+        node_total_ms: finished - started,
+        direct_h2: true,
+      } };
+    }
     const response = await fetchOrder(ORDER_URL, {
-      method: 'POST', headers: { ...headers, 'User-Agent': userAgent, Origin: origin },
+      method: 'POST', headers,
       body: JSON.stringify(body), signal, redirect: 'error',
     });
     const headersAt = performance.now();
@@ -67,6 +122,7 @@ export async function createLbankTransport({
     async warm() {
       await lib.warmPage();
       if (!directOrders || refreshTimer) return;
+      if (direct) await direct.warm();
       try { await refreshSigningSession(); } catch { /* a later refresh can recover */ }
       refreshTimer = setInterval(() => { void refreshSigningSession().catch(() => {}); }, SESSION_REFRESH_MS);
       refreshTimer.unref();
@@ -75,6 +131,7 @@ export async function createLbankTransport({
       clearInterval(refreshTimer);
       refreshTimer = undefined;
       signingSession = undefined;
+      try { await direct?.close(); } catch { /* closing is best effort */ }
       try { await lib.closePage(); } catch { /* closing is best effort */ }
     },
     async marginBalance() {
@@ -97,7 +154,16 @@ export async function createLbankTransport({
       // Keep the original submission alive through the CDP command deadline.
       // Without its reply, there is no verified venue ID to cancel.
       const isOrder = method === 'POST' && path === ORDER_INSERT;
-      const useDirect = directOrders && isOrder;
+      // Warm-up routing: count browser-routed submissions; once the threshold
+      // is met, later submissions leave through the node-direct transport.
+      let useDirect = directOrders && isOrder;
+      if (useDirect && warmupEntries > 0) {
+        if (browserRoutedSubmissions < warmupEntries) useDirect = false;
+      }
+      if (isOrder && directOrders) {
+        if (!useDirect) browserRoutedSubmissions++;
+        else browserRoutedSubmissions = Math.max(browserRoutedSubmissions, warmupEntries);
+      }
       const timeoutMs = isOrder ? orderAckTimeoutMs : requestTimeoutMs;
       // Read-only queries retry; a submitted order never does, because a retry
       // could duplicate an order whose first attempt actually reached the venue.

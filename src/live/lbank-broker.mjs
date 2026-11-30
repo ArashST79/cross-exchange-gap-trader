@@ -844,6 +844,8 @@ function timingOf(response, started, returned) {
       send_end_to_first_headers_ms: network.phases?.send_end_to_first_headers_ms ?? null,
       dns_ms: network.phases?.dns_ms ?? null,
       connect_including_tls_ms: network.phases?.connect_including_tls_ms ?? null,
+      preflight_max_age_status: network.preflight_max_age_status ?? null,
+      preflight_max_age_seconds: network.preflight_max_age_seconds ?? null,
     } : null,
   };
 }

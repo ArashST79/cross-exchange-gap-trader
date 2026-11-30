@@ -7,14 +7,14 @@ export async function targets() {
   return r.json();
 }
 export async function findPage(match='lbank') {
-  return (await targets()).find(t=>{
-    if(t.type!=='page')return false;
-    try {
-      const url=new URL(t.url);
-      return match==='lbank'&&url.protocol==='https:'&&
-        ['www.lbank.com','lbank.com','www.lbank.info','lbank.info'].includes(url.hostname);
-    }catch{return false;}
-  });
+  return (await targets()).find(t=>t.type==='page' && match==='lbank' && isLbankPage(t.url));
+}
+export function isLbankPage(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' &&
+      ['www.lbank.com','lbank.com','www.lbank.info','lbank.info'].includes(url.hostname);
+  } catch { return false; }
 }
 export class CDP {
   constructor(url) { this.wsUrl=url;this.id=0;this.pending=new Map();this.handlers=new Map(); }

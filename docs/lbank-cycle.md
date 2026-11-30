@@ -47,6 +47,8 @@ Use Node 22.18+. No npm dependencies are required. Supply `CDP_HOST`, `CDP_PORT`
 
 `node --env-file=.env scripts/run-lbank-cycle.mjs` requires `LBANK_ENABLE_LIVE=1`, creates the runtime directory and imports the cycle runner. Startup verifies no positions/open orders, refreshes balance, validates the supported universe, and warms instrument rules before receiving signals. It grants submission/cancellation/leverage actions for that run; the older authorization-file micro-test is a different entry point. Never use the example file as a claim that the strategy is safe or profitable.
 
+Optionally set `LBANK_DIRECT_ORDERS=1` so order submissions leave directly from Node with a signing session refreshed from the signed-in browser; `LBANK_DIRECT_H2=1` additionally routes them over node:http2 with Chrome-derived TLS options, client-hint and fetch-metadata headers, and a persistent pre-warmed connection. Queries keep using the browser either way. Test each mode with small orders and watch for new rejection codes or session invalidation before relying on it.
+
 A `lbank-live.pause` file in the runtime directory blocks **startup only**; creating it is not a runtime emergency close. A `live-rotation.request` file requests a refresh. Do not force-kill the only process managing an open position. Changing a strategy file does not reload the running process: deploy/restart only after verifying flat exposure and no open orders.
 
 ## Dashboard and recordings

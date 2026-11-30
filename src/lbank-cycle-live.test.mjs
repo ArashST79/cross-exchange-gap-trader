@@ -123,6 +123,54 @@ test('durable journal preserves sequence after a torn tail and reports truncatio
   assert.equal(result.truncatedTail, false);
 });
 
+test('entry dispatch waits for the write while later records wait for the flush', async t => {
+  const { path } = await temp('entry.jsonl');
+  const journal = await new DurableJournal(path).open();
+  const release = Promise.withResolvers();
+  t.after(async () => { release.resolve(); await journal.close(); });
+  t.mock.method(journal.handle, 'sync', () => release.promise, { times: 1 });
+
+  const attempt = journal.appendBeforeSend({ event: 'order_send_attempt', clientOrderId: 'entry' });
+  const outcome = journal.append({ event: 'order_send_returned', clientOrderId: 'entry', ok: true });
+  await attempt.written;
+  assert.deepEqual((await readJournal(path)).events.map(row => row.event), ['order_send_attempt']);
+  release.resolve();
+  await attempt.flushed;
+  await outcome;
+  assert.deepEqual((await readJournal(path)).events.map(row => row.seq), [1, 2]);
+});
+
+test('entry journal separates a failed write from a failed post-write flush', async t => {
+  const { path } = await temp('entry-errors.jsonl');
+  const journal = await new DurableJournal(path).open();
+  t.after(() => journal.close());
+  t.mock.method(journal.handle, 'writeFile', async () => { throw Error('write_failed'); }, { times: 1 });
+  const failedWrite = journal.appendBeforeSend({ event: 'order_send_attempt' });
+  await Promise.all([assert.rejects(failedWrite.written, /write_failed/),
+    assert.rejects(failedWrite.flushed, /write_failed/)]);
+
+  t.mock.method(journal.handle, 'sync', async () => { throw Error('flush_failed'); }, { times: 1 });
+  const failedFlush = journal.appendBeforeSend({ event: 'order_send_attempt' });
+  const observeFailure = assert.rejects(failedFlush.flushed, /flush_failed/);
+  await failedFlush.written;
+  await observeFailure;
+  await journal.append({ event: 'order_send_returned', ok: false });
+  assert.deepEqual((await readJournal(path)).events.map(row => row.event),
+    ['order_send_attempt', 'order_send_returned']);
+});
+
+test('an entry intent surviving without its buffered send record remains unresolved', () => {
+  const orders = deriveOrders([
+    { event: 'order_intent', clientOrderId: 'old' },
+    { event: 'order_intent', clientOrderId: 'uncertain', sendMayPrecedeFlush: true },
+    { event: 'order_intent', clientOrderId: 'skipped', sendMayPrecedeFlush: true },
+    { event: 'order_abandoned', clientOrderId: 'skipped' },
+  ]);
+  assert.equal(orders.get('old').state, STATES.INTENT);
+  assert.equal(orders.get('uncertain').state, STATES.UNKNOWN);
+  assert.equal(orders.get('skipped').state, STATES.CANCELED);
+});
+
 
 function brokerSetup({ exchange, auth = authorizationFixture(), clock = fakeClock(),
   capabilities = { timeInForceVerified: true, fillLookupVerified: true,

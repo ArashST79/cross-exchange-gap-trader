@@ -1,5 +1,5 @@
 // Durable append-only client-order journal.
-// Order actions are fsynced. Diagnostic callers may opt out of per-line sync.
+// Order actions are fsynced. Entry dispatch can overlap the flush with the network request.
 import { open, readFile, truncate } from 'node:fs/promises';
 
 export const STATES = Object.freeze({
@@ -46,13 +46,22 @@ export class DurableJournal {
     const write = async () => {
       if (this.closed) throw new Error('journal_closed');
       const record = { seq: ++this.seq, at: Date.now(), ...row };
-      await this.handle.write(JSON.stringify(record) + '\n');
+      await this.handle.writeFile(JSON.stringify(record) + '\n');
       if (sync) await this.handle.sync();
       return record;
     };
     // Serialize appends so sequence order matches disk order.
     this.chain = this.chain.then(write, write);
     return this.chain;
+  }
+
+  appendBeforeSend(row) {
+    // The caller must observe both promises. A failed write prevents sending.
+    // Queue the flush immediately so later records and close() wait for it.
+    const written = this.append(row, { sync: false });
+    const flushed = written.then(() => this.handle.sync());
+    this.chain = flushed;
+    return { written, flushed };
   }
 
   async close() {
@@ -98,7 +107,8 @@ export function deriveOrders(events) {
         order.reduceOnly = event.reduceOnly === true;
         order.price = Number(event.price ?? order.price);
         order.requestedQuantity = Number(event.quantity ?? order.requestedQuantity);
-        order.state = STATES.INTENT;
+        // A power loss can preserve this intent but lose its buffered send record.
+        order.state = event.sendMayPrecedeFlush === true ? STATES.UNKNOWN : STATES.INTENT;
         order.createdAt = event.at ?? order.createdAt;
         break;
       case 'order_send_attempt':

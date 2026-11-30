@@ -66,3 +66,94 @@ test('a late signature cannot send after the submission deadline', async () => {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(sends, 0);
 });
+
+test('warm-up routes the first submissions through the browser before switching to node', async () => {
+  const calls = [];
+  const library = {
+    warmPage: async () => {}, closePage: async () => {},
+    readSigningSession: async () => ({ headers: { 'ex-token': 'fixture' }, userAgent: 'ua',
+      origin: 'https://www.lbank.com' }),
+    signSessionRequest: session => session,
+    pageApi: async (path, method) => {
+      calls.push(['browser', path]);
+      return { status: 200, body: JSON.stringify({ code: 200, data: { OrderSysId: '9' } }) };
+    },
+    takeNetworkTiming: () => null,
+  };
+  const transport = await createLbankTransport({
+    directOrders: true, directAfterEntries: 2, library,
+    fetchOrder: async (url, request) => {
+      calls.push(['node', new URL(url).pathname]);
+      return new Response(JSON.stringify({ code: 200, data: { OrderID: '10' } }));
+    },
+  });
+  // First two order submissions ride the browser; queries never count.
+  await transport.request({ path: SEND, method: 'POST', body: {} });
+  await transport.request({ path: ORDERS, gapMs: 0 });
+  await transport.request({ path: SEND, method: 'POST', body: {} });
+  assert.deepEqual(calls, [['browser', SEND], ['browser', ORDERS], ['browser', SEND]]);
+  // The third submission leaves through node fetch from then on.
+  await transport.request({ path: SEND, method: 'POST', body: {} });
+  assert.equal(calls.at(-1)[0], 'node');
+});
+
+test('with direct h2, only orders leave through node and queries keep using the browser', async () => {
+  const calls = [];
+  let sessionReads = 0;
+  const signedSession = {
+    headers: { 'Content-Type': 'application/json', 'Accept-language': 'fa',
+      'ex-token': 'fixture', 'ex-device-id': 'd1', 'ex-client-version-code': '20251120',
+      'ex-client-source': 'WEB', 'ex-client-type': 'WEB' },
+    userAgent: 'Mozilla/5.0 fixture', origin: 'https://www.lbank.com',
+    referer: 'https://www.lbank.com/futures/',
+    uaData: { brands: [{ brand: 'Google Chrome', version: '157' }], mobile: false, platform: 'Windows' },
+  };
+  const library = {
+    warmPage: async () => {},
+    closePage: async () => {},
+    readSigningSession: async () => { sessionReads++; return signedSession; },
+    signSessionRequest: session => session,
+    pageApi: async (path, method) => {
+      calls.push(['browser', path, method]);
+      return { status: 200, body: JSON.stringify({ code: 200, data: [] }) };
+    },
+    takeNetworkTiming: () => null,
+  };
+  const h2Calls = [];
+  const h2Client = {
+    warm: async () => {},
+    close: async () => {},
+    post: async ({ path, headers, body }) => {
+      calls.push(['h2', path, headers]);
+      h2Calls.push(headers);
+      assert.equal(JSON.parse(body).InstrumentID, 'BTCUSDT');
+      return { status: 200, body: JSON.stringify({ code: 200, data: { OrderID: 'h2' } }), protocol: 'h2',
+        timing: { response_body_ms: 1 } };
+    },
+  };
+  const transport = await createLbankTransport({
+    directOrders: true, directH2: true, library, h2Client,
+  });
+  await transport.warm();
+  assert.equal((await transport.request({ path: SEND, method: 'POST', body: { InstrumentID: 'BTCUSDT', Volume: 0.01 } })).data.OrderID, 'h2');
+  assert.equal((await transport.request({ path: ORDERS, gapMs: 0 })).code, 200);
+  assert.deepEqual(calls.map(call => [call[0], call[1]]),
+    [['h2', SEND], ['browser', ORDERS]], 'order submissions leave through h2, queries through the browser');
+  // Chrome-lookalike header block in a stable order.
+  const keys = Object.keys(h2Calls[0]);
+  assert.equal(keys[0], 'content-type');
+  assert.ok(keys.includes('sec-ch-ua'));
+  assert.equal(h2Calls[0]['sec-ch-ua'], '"Google Chrome";v="157"');
+  assert.equal(h2Calls[0]['sec-ch-ua-mobile'], '?0');
+  assert.equal(h2Calls[0]['sec-ch-ua-platform'], '"Windows"');
+  assert.equal(h2Calls[0]['sec-fetch-site'], 'cross-site');
+  assert.equal(keys.at(-1), 'user-agent');
+  for (const key of keys) assert.equal(key, key.toLowerCase());
+  // Timing keeps the broker's expected field names.
+  const timed = await transport.request({ path: SEND, method: 'POST', body: { InstrumentID: 'BTCUSDT', Volume: 0.01 } });
+  for (const key of ['auth_sign_ms', 'fetch_started_wall_ms', 'fetch_to_headers_ms', 'response_body_ms', 'node_total_ms']) {
+    assert.equal(typeof timed.timing[key], 'number');
+  }
+  assert.equal(timed.timing.direct_h2, true);
+  await transport.close();
+});

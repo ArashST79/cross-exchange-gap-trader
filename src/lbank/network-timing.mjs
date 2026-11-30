@@ -1,4 +1,15 @@
 // Only timing metadata is retained: no headers, tokens, query parameters or bodies.
+function parsePreflightMaxAge(headers) {
+  const matches = Object.entries(headers).filter(([name]) => name.toLowerCase() === 'access-control-max-age');
+  if (!matches.length) return { status: 'absent', seconds: null };
+  const value = matches[0][1];
+  if (matches.length === 1 && typeof value === 'string' && /^[ \t]*[0-9]+[ \t]*$/.test(value)) {
+    const seconds = Number(value);
+    if (Number.isSafeInteger(seconds)) return { status: 'valid', seconds };
+  }
+  return { status: 'invalid', seconds: null };
+}
+
 export class NetworkTiming {
  constructor(){this.active=new Map();this.finished=[];}
  attach(c){
@@ -11,8 +22,9 @@ export class NetworkTiming {
   });
   c.on('Network.responseReceived',p=>{
    const r=this.active.get(p.requestId);if(!r)return;
-   const headers=p.response.headers||{};
-   r.cors_max_age=Object.entries(headers).find(([k])=>k.toLowerCase()==='access-control-max-age')?.[1]??null;
+   if(r.method==='OPTIONS' && r.preflightFor && p.response.headers) {
+    r.preflightMaxAge=parsePreflightMaxAge(p.response.headers);
+   }
    const t=p.response.timing;
    const phase=(a,b)=>t && t[a]>=0 && t[b]>=t[a] ? t[b]-t[a] : null;
    r.phases={dns_ms:phase('dnsStart','dnsEnd'),connect_including_tls_ms:phase('connectStart','connectEnd'),tls_ms:phase('sslStart','sslEnd'),send_ms:phase('sendStart','sendEnd'),send_end_to_first_headers_ms:phase('sendEnd','receiveHeadersStart'),request_event_to_send_ms:t && t.sendStart>=0 ? (t.requestTime-r.start)*1000+t.sendStart : null};
@@ -27,8 +39,12 @@ export class NetworkTiming {
     (!Number.isFinite(since)||row.wall_time_ms>=since-5));
   if(index<0)return null;
   const {requestId,preflightFor,...request}=this.finished.splice(index,1)[0];
-  const preflightIndex=this.finished.findLastIndex(row=>row.preflightFor===requestId&&row.method==='OPTIONS');
-  const preflight=preflightIndex<0?null:this.finished.splice(preflightIndex,1)[0];
-  return {...request,preflight_ms:preflight?.total_ms??null};
+  const matchesPreflight=row=>row.preflightFor===requestId&&row.method==='OPTIONS'&&row.path===request.path;
+  const preflightIndex=this.finished.findLastIndex(matchesPreflight);
+  const preflight=preflightIndex<0 ? [...this.active.values()].find(matchesPreflight) : this.finished.splice(preflightIndex,1)[0];
+  // No matching OPTIONS event only means this trace did not observe one.
+  return {...request,preflight_ms:preflight?.total_ms??null,
+    preflight_max_age_status:preflight ? preflight.preflightMaxAge?.status ?? 'response_unavailable' : 'no_match',
+    preflight_max_age_seconds:preflight?.preflightMaxAge?.seconds??null};
  }
 }

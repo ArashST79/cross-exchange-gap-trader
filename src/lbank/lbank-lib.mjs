@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { createSession } from "./session.mjs";
 import { NetworkTiming } from "./network-timing.mjs";
+import { createPageApi } from "./page-api.mjs";
 
 const SECRET_B64 = process.env.LBANK_WEB_SIGNING_KEY_B64;
 
@@ -10,9 +11,12 @@ export function pagePrelude() {
   return `
   const SECRET = atob(${JSON.stringify(SECRET_B64)});
   const enc = new TextEncoder();
-  async function hmac(key, msg) {
-    const k = await crypto.subtle.importKey("raw", enc.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    const s = await crypto.subtle.sign("HMAC", k, enc.encode(msg));
+  let signingKey;
+  function prepareSigningKey() {
+    return signingKey ??= crypto.subtle.importKey("raw", enc.encode(SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  }
+  async function hmac(msg) {
+    const s = await crypto.subtle.sign("HMAC", await prepareSigningKey(), enc.encode(msg));
     const hex = Array.from(new Uint8Array(s)).map(b => b.toString(16).padStart(2, "0")).join("");
     return btoa(String.fromCharCode(...enc.encode(hex)));
   }
@@ -50,7 +54,7 @@ export function pagePrelude() {
     const vc = h["ex-client-version-code"];
     const dev = h["ex-device-id"];
     h["ex-timestamp"] = ts;
-    h["ex-signature"] = await hmac(SECRET, method + path + ts + navigator.userAgent + vc + "WEB" + "WEB" + dev);
+    h["ex-signature"] = await hmac(method + path + ts + navigator.userAgent + vc + "WEB" + "WEB" + dev);
     return h;
   }
   async function api(path, method, body) {
@@ -70,11 +74,19 @@ export function pagePrelude() {
 }
 
 const networkTiming = new NetworkTiming();
+const pageApis = new WeakMap();
 const session = createSession({onConnect: async c => {
+  const { frameTree } = await c.send('Page.getFrameTree');
+  pageApis.set(c, createPageApi(c, frameTree.frame.id,
+    () => `(async () => { ${pagePrelude()} await prepareSigningKey(); return api; })()`));
   networkTiming.attach(c);
-  await c.send('Network.enable');
+  await Promise.all([c.send('Page.enable'), c.send('Runtime.enable'), c.send('Network.enable')]);
 }});
-export const warmPage = () => session.warm();
+export async function warmPage() {
+  const c = await session.warm();
+  if (SECRET_B64) await pageApis.get(c).prepare();
+  return c;
+}
 export const closePage = () => session.close();
 export const takeNetworkTimings = () => networkTiming.drain();
 export const takeNetworkTiming = (path, method, since) => networkTiming.take(path, method, since);
@@ -91,8 +103,7 @@ export async function pageApi(path, method = "POST", body = {}) {
   const started=performance.now();
   return withPage(async (cdp) => {
     const ready=performance.now();
-    const expr = `(async () => { ${pagePrelude()} return await api(${JSON.stringify(path)}, ${JSON.stringify(method)}, ${JSON.stringify(body)}); })()`;
-    const raw = await cdp.eval(expr);
+    const raw = await pageApis.get(cdp).request(path, method, body);
     const result=JSON.parse(raw);
     const finished=performance.now();
     result.timing={...result.timing, session_setup_ms:ready-started, evaluate_roundtrip_ms:finished-ready, node_total_ms:finished-started};
@@ -104,7 +115,13 @@ export async function pageApi(path, method = "POST", body = {}) {
 export function readSigningSession() {
   return pageRun(`return {
     headers: sessionHeaders(),
-    userAgent: navigator.userAgent, origin: location.origin
+    userAgent: navigator.userAgent, origin: location.origin,
+    referer: location.href,
+    uaData: navigator.userAgentData ? {
+      brands: navigator.userAgentData.brands,
+      mobile: navigator.userAgentData.mobile,
+      platform: navigator.userAgentData.platform,
+    } : null,
   };`);
 }
 
