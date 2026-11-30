@@ -857,7 +857,7 @@ export class Strategy {
             signalAgeMs: duration(signal.at, before) } });
         return;
       }
-      const marginPlan = typeof this.risk.marginPlan === 'function' ? this.risk.marginPlan() : null;
+      const marginPlan = typeof this.risk.marginPlan === 'function' ? this.risk.marginPlan(signal.symbol) : null;
       let sizeNotional, selectedMargin = null, sizingLeverage = null;
       if (marginPlan && positive(marginPlan.minUsdt) && positive(marginPlan.maxUsdt) &&
           marginPlan.maxUsdt >= marginPlan.minUsdt && positive(marginPlan.leverage)) {

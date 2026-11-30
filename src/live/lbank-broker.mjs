@@ -373,7 +373,8 @@ export class LbankFuturesBroker {
     }
     const accepted = response?.code === 200;
     const orderId = orderIdOf(response?.data) ?? orderIdOf(response?.data?.data);
-    await this.journal({ event: 'order_send_returned', clientOrderId, ok: accepted && Boolean(orderId),
+    await this.journal({ event: 'order_send_returned', clientOrderId, symbol, reduceOnly,
+      ok: accepted && Boolean(orderId),
       code: response?.code ?? null, httpStatus: response?.status ?? null, orderId, timing,
       durationMs: returned.monoMs - started.monoMs });
     if (!accepted) return { accepted: false, orderId, timing, wire: timing.wire,

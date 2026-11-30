@@ -773,22 +773,27 @@ let lbankRestartConfirmed = false;
 const hoursActive = document.querySelector('#hoursActive');
 const hoursIdle = document.querySelector('#hoursIdle');
 const hoursScheduled = document.querySelector('#hoursScheduled');
+const hoursAlways = document.querySelector('#hoursAlways');
 
 function renderEntryHours(schedule, canSetHours = false) {
   const mode = document.querySelector('#entryHoursMode');
   const next = document.querySelector('#entryHoursNext');
   const known = typeof schedule?.active === 'boolean';
   mode.classList.toggle('good', known && schedule.active);
-  mode.textContent = !known ? 'Trading hours unavailable' :
+  mode.textContent = schedule?.alwaysActive ? 'Always active' : !known ? 'Trading hours unavailable' :
     (schedule.overridden ? 'Manual' : 'Schedule') + (schedule.active ? ' active' : ' idle');
-  next.textContent = !known ? '' : schedule.nextAt === null ? 'No scheduled change · ' + schedule.timeZone :
+  next.textContent = schedule?.alwaysActive ? 'Until you select Follow schedule' : !known ? '' : schedule.nextAt === null ? 'No scheduled change · ' + schedule.timeZone :
     (schedule.active ? 'Idle' : 'Active') + ' at ' + new Intl.DateTimeFormat('en-CA', {
       timeZone: schedule.timeZone, weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
     }).format(schedule.nextAt) + ' · ' + schedule.timeZone;
   hoursActive.disabled = !known || !canSetHours || lbankStartPending || schedule.active;
-  hoursIdle.disabled = !known || !canSetHours || lbankStartPending || !schedule.active;
+  hoursIdle.disabled = !known || !canSetHours || lbankStartPending || !schedule.active || Boolean(schedule?.alwaysActive);
   hoursScheduled.hidden = !canSetHours || !schedule?.overridden;
   hoursScheduled.disabled = lbankStartPending;
+  if (hoursAlways) {
+    hoursAlways.hidden = isBitbase || !canSetHours;
+    hoursAlways.disabled = !known || !canSetHours || lbankStartPending || Boolean(schedule?.alwaysActive);
+  }
 }
 
 function resetLbankConfirmation() {
@@ -853,6 +858,7 @@ async function sendLbankAction(action, threshold, leverage) {
   hoursActive.disabled = true;
   hoursIdle.disabled = true;
   hoursScheduled.disabled = true;
+  if (hoursAlways) hoursAlways.disabled = true;
   for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'majorLeverage', 'applyMajorSettings']) $(id).disabled = true;
   $('lbankEntryPriceWeight').disabled = $('applyLbankEntryPrice').disabled = true;
   lbankRunnerStatus.textContent = 'Sending request…';
@@ -902,6 +908,7 @@ stopLbankButton.addEventListener('click', () => void sendLbankAction('stop-live'
 hoursActive.addEventListener('click', () => void sendLbankAction('hours-active'));
 hoursIdle.addEventListener('click', () => void sendLbankAction('hours-idle'));
 hoursScheduled.addEventListener('click', () => void sendLbankAction('hours-scheduled'));
+hoursAlways?.addEventListener('click', () => void sendLbankAction('hours-always'));
 restartLbankButton.addEventListener('click', () => {
   if (lbankRestartConfirmed) return void sendLbankAction('restart-live');
   lbankRestartConfirmed = true;
@@ -1021,9 +1028,11 @@ function renderExperiment(state) {
   set('hunterStatus', !p.enabled ? 'Existing manual schedule applies.' :
     `${p.tradingMode === 'C' ? 'Smart Selector live entries. ' : ''}${d ? (d.active ? 'Eligible' : 'Resting') + ' · ' + d.reason.replaceAll('_',' ') : 'Waiting for runner schedule evaluation.'}`);
   if (p.enabled) {
-    set('entryHoursMode', 'Opportunity Hunter ' + p.hunterVariation);
-    set('entryHoursNext', 'UTC · see account experiment status');
-    for (const id of ['hoursActive','hoursIdle','hoursScheduled','saveDailyHours']) if ($(id)) $(id).disabled = true;
+    if (!state.entrySchedule?.alwaysActive) {
+      set('entryHoursMode', 'Opportunity Hunter ' + p.hunterVariation);
+      set('entryHoursNext', 'UTC · see account experiment status');
+    }
+    for (const id of ['hoursActive','hoursIdle','saveDailyHours']) if ($(id)) $(id).disabled = true;
   }
 }
 $('experimentForm').addEventListener('submit', async event => {

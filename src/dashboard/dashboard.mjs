@@ -321,7 +321,7 @@ createServer(async (req, res) => {
       } catch { return reply(500, { status: 'Could not save the experiment profile.' }); }
       finally { savingEntryOverride = false; }
     }
-    if (['set-entry-schedule', 'hours-active', 'hours-idle', 'hours-scheduled'].includes(action) && readProfile(join(runtimeDirectory, profileFile)).enabled) return reply(409, { status: 'Opportunity Hunter controls hours. Disable the experiment while stopped to use manual hours.' });
+    if (['set-entry-schedule', 'hours-active', 'hours-idle'].includes(action) && readProfile(join(runtimeDirectory, profileFile)).enabled) return reply(409, { status: 'Opportunity Hunter controls hours. Use Always active to bypass the schedule.' });
     if (action === 'set-entry-schedule') {
       if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending' });
       if (runner && (!runnerReady || !runner.connected || drainAction)) return reply(409, { status: 'Wait until the runner is ready or stopped before saving hours.' });
@@ -343,8 +343,8 @@ createServer(async (req, res) => {
           await saveSchedule(dailySchedulePath, schedule);
         }
         dailyEntrySchedule = schedule;
-        entryOverride = null;
-        return reply(200, { status: 'Daily schedule saved. Following schedule.', dailyEntrySchedule: schedule });
+        if (!entryOverride?.alwaysActive) entryOverride = null;
+        return reply(200, { status: 'Daily schedule saved.', dailyEntrySchedule: schedule });
       } catch { return reply(500, { status: 'Could not save the daily schedule.' }); }
       finally { savingEntryOverride = false; }
     }
@@ -360,11 +360,12 @@ createServer(async (req, res) => {
       const error = await sendRunnerControl(runner, action, threshold || null, leverage || null);
       return error ? reply(409, { status: error }) : reply(200, { status: 'Applied' });
     }
-    if (['hours-active', 'hours-idle', 'hours-scheduled'].includes(action)) {
+    if (['hours-active', 'hours-idle', 'hours-scheduled', 'hours-always'].includes(action)) {
       if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending' });
       savingEntryOverride = true;
       try {
-        const override = action === 'hours-scheduled' ? null : makeEntryOverride(action === 'hours-active', Date.now(), dailyEntrySchedule);
+        const override = action === 'hours-always' ? { active: true, alwaysActive: true }
+          : action === 'hours-scheduled' ? null : makeEntryOverride(action === 'hours-active', Date.now(), dailyEntrySchedule);
         await mkdir(runtimeDirectory, { recursive: true });
         await saveSchedule(overridePath, override);
         entryOverride = override;

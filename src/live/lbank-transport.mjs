@@ -78,14 +78,14 @@ export async function createLbankTransport({
       try { await lib.closePage(); } catch { /* closing is best effort */ }
     },
     async marginBalance() {
-      // Read the margin balance from the page's own margin panel. No account
-      // mutation and no order endpoint. Returns null if the panel is absent.
+      // Size against spendable futures funds from the order panel.
       const raw = await lib.pageRun(`return (() => {
         const lines = (document.body.innerText || '').split(String.fromCharCode(10)).map(s => s.trim());
-        const i = lines.findIndex(line => line === 'موجودی مارجین' || line === 'Margin Balance');
+        const label = /^(?:available balance|available margin|موجودی قابل استفاده|موجودی در دسترس)\\s*[:：]?\\s*/i;
+        const i = lines.findIndex(line => label.test(line));
         if (i < 0) return null;
-        const next = lines[i + 1] || '';
-        const m = next.match(/([0-9,]+(?:[.][0-9]+)?)/);
+        const value = lines[i].replace(label, '') || lines[i + 1] || '';
+        const m = value.match(/^([0-9,]+(?:[.][0-9]+)?)/);
         return m ? m[1] : null;
       })()`);
       const value = Number(String(raw ?? '').replaceAll(',', ''));

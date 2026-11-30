@@ -26,8 +26,8 @@ function scheduledState(at, schedule) {
   }
   return p.current;
 }
-const overrideApplies = (at, override, schedule) => Boolean(override && at < override.until &&
-  override.scheduleRevision === schedule?.revision);
+const overrideApplies = (at, override, schedule) => Boolean(override && (override.alwaysActive === true ||
+  (at < override.until && override.scheduleRevision === schedule?.revision)));
 
 export function entriesActive(at = Date.now(), override = null, schedule = null) {
   return overrideApplies(at, override, schedule) ? override.active : scheduledState(at, schedule).active;
@@ -37,7 +37,7 @@ export function entryScheduleStatus(at = Date.now(), override = null, schedule =
   const overridden = overrideApplies(at, override, schedule);
   const active = entriesActive(at, override, schedule);
   const p = plan(schedule), minute = Math.floor(at / minuteMs);
-  let nextAt = overridden ? override.until : null;
+  let nextAt = overridden ? override.until ?? null : null;
   if (!overridden) {
     if (p.statusMinute !== minute) {
       p.nextAt = null;
@@ -49,7 +49,8 @@ export function entryScheduleStatus(at = Date.now(), override = null, schedule =
     }
     nextAt = p.nextAt;
   }
-  return { active, nextAt, timeZone: schedule?.timeZone ?? entryTimeZone, overridden };
+  return { active, nextAt, timeZone: schedule?.timeZone ?? entryTimeZone, overridden,
+    ...(override?.alwaysActive === true && { alwaysActive: true }) };
 }
 
 export function makeEntryOverride(active, at = Date.now(), dailySchedule = null) {
@@ -73,6 +74,7 @@ export async function readEntryOverride(path) {
     throw error;
   }
   if (override === null) return null;
+  if (override?.alwaysActive === true && override.active === true) return override;
   if (typeof override?.active !== 'boolean' || !Number.isSafeInteger(override.until)) {
     throw new Error('Invalid entry-hours override');
   }

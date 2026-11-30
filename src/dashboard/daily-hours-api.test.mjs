@@ -70,8 +70,13 @@ test('daily schedule API validates, persists, clears overrides and never starts 
     assert.equal((await get()).canStop,false);
     assert.equal((await post('hours-active')).status,409);
     assert.equal((await post('set-entry-schedule',schedule)).status,409);
+    assert.equal((await post('hours-always')).status,200);
+    assert.equal((await get()).entrySchedule.alwaysActive,true);
     await stop(); await start();
     assert.deepEqual((await get()).experimentProfile,profile);
+    assert.equal((await get()).entrySchedule.alwaysActive,true);
+    assert.equal((await post('hours-scheduled')).status,200);
+    assert.equal((await get()).entrySchedule.alwaysActive,undefined);
     assert.equal((await get()).canStop,false);
     assert.equal((await post('set-experiment-profile',{...profile,enabled:false})).status,200);
     assert.equal((await post('set-entry-schedule',schedule)).status,200);

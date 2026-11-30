@@ -125,6 +125,7 @@ let fillRow = null, flatRow = null;
 let balance = null;
 let rotationPending = false;
 let majorEntryCycle;
+const conservativeSizing = new Set();
 let checkingSchedule = false;
 let cycleWrites = Promise.resolve();
 
@@ -166,7 +167,7 @@ async function changeControls({ id, action, threshold, leverage, schedule }) {
       const next = validateDailySchedule(schedule);
       await saveSchedule(entryScheduleFile, next);
       dailyEntrySchedule = next;
-      entryOverride = null;
+      if (!entryOverride?.alwaysActive) entryOverride = null;
     } else if (action === 'set-major' && validMajorSettings(threshold, leverage)) {
       await updateMajorCycle(state => setMajorSettings(state, threshold, leverage));
     } else {
@@ -197,6 +198,9 @@ async function tap(row) {
   // The broker fsyncs order_send_attempt before Chrome sends, flushing these
   // earlier records as part of the same durable order boundary.
   await durable.append(row, { sync: row.event !== 'exposure_state' && row.event !== 'order_intent' });
+  if (row.event === 'order_send_returned' && row.reduceOnly === false && row.code === 26001) {
+    conservativeSizing.add(row.symbol);
+  }
   if (majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
       row.status === 'accepted' && row.orderId) {
     await updateMajorCycle(state => countGapOrder(state, row));
@@ -335,7 +339,9 @@ try {
   // Margin rule, in order of precedence:
   //   1. 60-90% of balance, but never more than 500 USDT per trade;
   //   2. if that band would start above 500, draw uniformly from 100-500 instead.
-  const marginPlan = () => entryMarginPlan(balance);
+  // An exchange margin rejection invalidates the normal 20x sizing assumption
+  // for this symbol. Future signals size conservatively without resubmitting.
+  const marginPlan = symbol => entryMarginPlan(balance, conservativeSizing.has(symbol) ? 10 : 20);
   const persistedEntryOverride = await readEntryOverride(entryOverrideFile);
   dailyEntrySchedule = await readEntrySchedule(entryScheduleFile);
   const jumpThreshold = await readJumpThreshold(jumpThresholdFile);
@@ -345,6 +351,7 @@ try {
   const allowNewEntries = (at = Date.now()) => {
     if (!experimentProfile.enabled) return entriesActive(at, entryOverride, dailyEntrySchedule);
     if (experimentError) return false;
+    if (entryOverride?.alwaysActive === true) return true;
     try { return experiment.active(at); }
     catch { experimentError = 'experiment_persistence_failed'; return false; }
   };

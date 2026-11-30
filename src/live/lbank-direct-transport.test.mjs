@@ -3,6 +3,18 @@ import assert from 'node:assert/strict';
 import { createLbankTransport } from './lbank-transport.mjs';
 import { SEND, ORDERS } from './lbank-broker.mjs';
 
+test('LBank sizing reads spendable futures balance from the order panel', async () => {
+  const library = { pageRun: async code => new Function('document', code)({
+    body: { innerText: 'Margin balance:\n77.63 USDT\nAvailable balance: 55.12 USDT' },
+  }) };
+  const transport = await createLbankTransport({ library });
+  assert.equal(await transport.marginBalance(), 55.12);
+  library.pageRun = async code => new Function('document', code)({
+    body: { innerText: 'Margin balance:\n77.63 USDT' },
+  });
+  assert.equal(await transport.marginBalance(), null);
+});
+
 test('only order submissions leave through Node in direct mode', async () => {
   const body = { InstrumentID: 'BTCUSDT', Volume: 0.01 };
   const calls = [];
