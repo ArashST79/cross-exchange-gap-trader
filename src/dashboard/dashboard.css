@@ -233,6 +233,12 @@ body:not([data-trading-venue="Bitbase"]) .attempt-overview th { color: #526176; 
 body:not([data-trading-venue="Bitbase"]) a { color: #1d4ed8; }
 
 .workspace-panel { margin: 0 0 14px; }
+.activity-scope { margin-top: 22px; }
+.activity-scope p { margin-top: 4px; }
+.activity-scope label { display: flex; gap: 8px; align-items: center; }
+@media (min-width: 900px) {
+  .activity-scope + .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 .workspace-body { padding: 0 17px 17px; display: grid; gap: 12px; }
 .workspace-body p { font-size: 13px; line-height: 1.5; }
 .workspace-actions { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; }

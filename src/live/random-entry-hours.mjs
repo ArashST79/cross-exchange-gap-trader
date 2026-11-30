@@ -12,7 +12,9 @@ export const initialActiveMs = 3 * randomHourMs;
 const schema = 'lbank-random-entry-hours/v1';
 const validated = new WeakSet();
 const draws = new WeakMap();
-const validTime = value => Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15;
+// Signal observations can have fractional milliseconds. Saved schedule boundaries use whole milliseconds.
+const validObservationTime = value => Number.isFinite(value) && value >= 0 && value <= 8.64e15;
+const validTime = value => Number.isSafeInteger(value) && validObservationTime(value);
 
 export function validateRandomEntryHours(raw) {
   if (raw && validated.has(raw)) return raw;
@@ -127,7 +129,7 @@ function activeAt(at, state) {
 }
 
 export function randomEntriesActive(at = Date.now(), state = null) {
-  if (!validTime(at)) throw new Error('invalid_random_entry_hours_time');
+  if (!validObservationTime(at)) throw new Error('invalid_random_entry_hours_time');
   return state === null ? false : activeAt(at, validateRandomEntryHours(state));
 }
 
@@ -144,7 +146,7 @@ function cycleWindows(start, slots) {
 
 // Public projection: never expose the private draw seed in HTTP or journals.
 export function randomEntryHoursStatus(at = Date.now(), state = null) {
-  if (!validTime(at)) throw new Error('invalid_random_entry_hours_time');
+  if (!validObservationTime(at)) throw new Error('invalid_random_entry_hours_time');
   if (state !== null) state = validateRandomEntryHours(state);
   const enabled = state?.enabled !== false;
   const started = state?.startedAt != null;

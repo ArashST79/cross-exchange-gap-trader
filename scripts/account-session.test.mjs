@@ -12,7 +12,7 @@ const script = (await readFile(new URL('./account-session.mjs', import.meta.url)
   .replace(/^const \{ createLbankTransport \} = await import\([^\n]+\);\n/m, '');
 const execute = new Function('deps', `const { mkdir, resolve, join, acquireLock, acquireAccountRuntime,
   accountRuntimePaths, openVenueRestrictionGuard, LbankFuturesBroker, findPage, CDP,
-  createLbankTransport, process, setTimeout } = deps; return (async () => { ${script} })();`);
+  createLbankTransport, bindConfirmedRunLimit, process, setTimeout } = deps; return (async () => { ${script} })();`);
 const oldKey = 'a'.repeat(64), newKey = 'b'.repeat(64);
 
 async function run({ mode = 'prepare', old = null, identities = [{ loggedIn: true, uid: 'old-uid' }, { loggedIn: false, uid: null }],
@@ -40,6 +40,7 @@ async function run({ mode = 'prepare', old = null, identities = [{ loggedIn: tru
     close() { this.connected = false; events.push('browser-close'); }
   }
   await execute({ mkdir: async () => {}, resolve, join,
+    bindConfirmedRunLimit: async () => events.push('bind-limit'),
     acquireLock: async () => { events.push('runtime-lock'); return { release: async () => events.push('runtime-release') }; },
     acquireAccountRuntime: async ({ accountIdentity }) => {
       events.push('account-lock'); if (lockError) throw Error(lockError);
@@ -91,6 +92,7 @@ test('new identity confirmation verifies flatness and preserves saved restrictio
       identities: [{ loggedIn: true, uid: 'new-uid' }], guardAllowed });
     assert.ok(events.includes('verify-flat'));
     assert.ok(!events.includes('logout'));
+    assert.equal(events.includes('bind-limit'), guardAllowed);
     if (guardAllowed) { assert.equal(exitCode, 0); assert.equal(messages.at(-1).result.accountKey, newKey); }
     else { assert.equal(exitCode, 1); assert.equal(messages.at(-1).reason, 'new_account_entries_restricted'); }
     assert.ok(!JSON.stringify(messages).includes('new-uid'));

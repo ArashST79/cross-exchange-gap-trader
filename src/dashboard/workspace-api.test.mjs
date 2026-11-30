@@ -8,6 +8,42 @@ import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
+test('today endpoint retains early activity past the archive limit and isolates the verified account', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dashboard-account-day-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const key = 'b'.repeat(64), previous = 'a'.repeat(64), now = Date.now();
+  const start = Math.floor((now + 9 * 3_600_000) / 86_400_000) * 86_400_000 - 9 * 3_600_000;
+  await writeFile(join(dir, 'account-switch.json'), JSON.stringify({ schema: 1, phase: 'confirmed',
+    oldAccountKey: previous, accountKey: key, loginReady: true, updatedAt: now }));
+  const signal = (at, symbol) => ({ event: 'signal', at, signal: { id: symbol, symbol, side: 'buy', at } });
+  const save = (name, rows) => writeFile(join(dir, 'live-multi-orders-' + name + '.jsonl'),
+    rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  await save('verified', [{ event: 'account_safety_started', accountKey: key, at: start - 20 },
+    signal(start - 1, 'YESTERDAY'), signal(start + 1, 'TODAY'), ...Array.from({ length: 3100 },
+      () => ({ event: 'feed_health', at: now }))]);
+  await save('old', [{ event: 'account_safety_started', accountKey: previous, at: start }, signal(now, 'OLD')]);
+  await save('legacy', [signal(now, 'UNKNOWN')]);
+  const socket = createServer(); socket.listen(0, '127.0.0.1'); await once(socket, 'listening');
+  const port = socket.address().port; await new Promise(resolve => socket.close(resolve));
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./dashboard.mjs', import.meta.url)), String(port)], {
+    env: { ...process.env, LBANK_RUNTIME_DIR: dir, DASHBOARD_JOURNAL_DIR: dir, DASHBOARD_ALLOW_LBANK_START: '0' },
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  t.after(async () => { if (child.exitCode === null) { const end = once(child, 'exit'); child.kill(); await end; } });
+  await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => { throw Error('fixture server exited'); })]);
+  const origin = 'http://127.0.0.1:' + port;
+  const view = await fetch(origin + '/api/snapshot/today').then(r => r.json());
+  assert.equal(view.accountKey, key);
+  assert.deepEqual(view.signals.map(row => row.symbol), ['TODAY']);
+  assert.equal(view.sessions.length, 1);
+  const previousTab = await fetch(origin + '/api/snapshot').then(r => r.json());
+  assert.deepEqual(previousTab.signals, view.signals);
+  const history = await fetch(origin + '/api/snapshot/history').then(r => r.json());
+  assert.deepEqual(history.signals.map(row => row.symbol).sort(), ['OLD', 'TODAY', 'UNKNOWN', 'YESTERDAY']);
+  const html = await fetch(origin).then(r => r.text());
+  assert.match(html, /<option value="today" selected>Today · Current account/);
+});
+
 test('workspace API persists pending hours, preserves login gate, and rejects unsafe or invalid actions without live calls', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'workspace-api-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

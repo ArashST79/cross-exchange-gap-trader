@@ -25,6 +25,7 @@ import { DurableJournal } from './live/journal.mjs';
 import { acquireLock } from './live/lock.mjs';
 import { LbankFuturesBroker } from './live/lbank-broker.mjs';
 import { attachAccountSafety } from './live/account-safety.mjs';
+import { openAccountRunLimit } from './live/account-run-limit.mjs';
 
 let operatorDrain = false;
 let shutdownRequested = false;
@@ -61,7 +62,15 @@ const maxSeconds = Number(process.argv[2] ?? 0); // 0 = no deadline
 // Legacy constructor field; live signals use the 80 bps LBank-cycle policy below.
 const moveThresholdBps = Number(process.env.LIVE_MOVE_BPS ?? 100);
 const started = Date.now();
-const deadline = maxSeconds > 0 ? started + maxSeconds * 1000 : Infinity;
+let deadline = maxSeconds > 0 ? started + maxSeconds * 1000 : Infinity;
+let runLimit = null;
+let limitTimer, limitRead;
+let limitStopReason = null;
+function stopForLimit(reason) {
+  limitStopReason ??= reason;
+  operatorDrain = true;
+  requestShutdown();
+}
 const stamp = new Date().toISOString().replace(/[:.]/g, '-');
 const journalPath = 'live-multi-orders-' + stamp + '.jsonl';
 const resultPath = 'live-multi-result-' + stamp + '.json';
@@ -136,11 +145,13 @@ let checkingSchedule = false;
 let cycleWrites = Promise.resolve();
 
 function shutdownPending() {
+  if (runLimit && Date.now() >= runLimit.deadline) stopForLimit('account_hour_elapsed');
   return shutdownRequested || operatorDrain || stop.signal.aborted || Date.now() >= deadline;
 }
 
 function assertEntryBeforeSend() {
   const reason = shutdownPending() ? 'runner_shutting_down' :
+    runLimit && !runLimit.readable() ? 'session_balance_unavailable' :
     !entriesActive(Date.now(), entryOverride, dailyEntrySchedule, randomEntryHours) ? 'entry_hours_idle' : null;
   if (reason === null) return;
   const error = new Error(reason);
@@ -275,13 +286,15 @@ async function tap(row) {
   if (row.event === 'flat_verified' || (row.event === 'flat_verified_recovery' && row.hadExposure === true)) {
     flatRow = row; completedTrades++; lastFlatAt = Date.now(); exposureUnknown = false;
     haltToken++;
+    haltedReason = null;
     console.error('trade_completed count=' + completedTrades + ' event=' + row.event);
     await refreshMargin('confirmed_close');
   }
-  if (row.event === 'flat_after_unfilled_entry') {
+  if (row.event === 'flat_after_unfilled_entry' || row.event === 'flat_check_cleared') {
     haltToken++;
+    exposureUnknown = false;
     haltedReason = null;
-    console.error('unfilled entry; continuing');
+    console.error(row.event + ' - account confirmed flat');
   }
   if (row.event === 'exposure_unknown') {
     // Never end the run while a position may exist: an unmanaged position is far
@@ -342,6 +355,7 @@ async function refreshMargin(reason) {
   }
   await durable.append({ event: 'margin_balance_refreshed', reason, previousBalance, balance: refreshed });
   balance = refreshed;
+  await runLimit?.observe(refreshed, () => stopForLimit('target_reached'));
   lastMarginReadAt = Date.now();
   return true;
 }
@@ -356,6 +370,8 @@ let shutdownAccountVerified = false;
 
 async function drainActiveWork() {
   requestShutdown();
+  clearInterval(limitTimer);
+  await limitRead;
   clearInterval(randomTimer);
   clearInterval(rotationTimer);
   clearInterval(ruleRefreshTimer);
@@ -432,6 +448,22 @@ try {
   accountSafety.guard.assertCanOpen();
   console.error('live-multi: startup flat verified');
   if (!await refreshMargin('startup')) throw new Error('margin_balance_unavailable');
+  runLimit = await openAccountRunLimit({ directory: process.cwd(),
+    accountKey: accountSafety.runtime.accountKey, balance, started });
+  if (runLimit) {
+    deadline = Math.min(deadline, runLimit.deadline);
+    await runLimit.observe(balance, () => stopForLimit('target_reached'));
+    // Read live margin even during a position. Sizing continues to use its own flat balance.
+  }
+  function monitorRunLimit() {
+    limitTimer = setInterval(() => {
+      if (shutdownPending() || limitRead) return;
+      limitRead = transport.marginBalance().catch(() => null)
+        .then(value => runLimit.observe(value, () => stopForLimit('target_reached')))
+        .catch(error => { failure = error.message; stopForLimit('limit_save_failed'); })
+        .finally(() => { limitRead = null; });
+    }, 1000);
+  }
   const previousMajorCycle = await readMajorEntryCycle(majorEntryCycleFile);
   majorEntryCycle = prepareMajorEntryCycle(previousMajorCycle,
     previousMajorCycle?.majorLeverage != null ? previousMajorCycle.ordersPerMajor : ordersPerMajor);
@@ -445,6 +477,7 @@ try {
     broker.rulesCache.get(symbol)?.rules.contractMultiplier === 1;
   const leverageSnapshot = await broker.positions();
   for (const pair of pairs) {
+    if (shutdownPending()) break;
     accountSafety.guard.assertCanOpen();
     try { await broker.ensureLeverage(pair.symbol, 20, { positions: leverageSnapshot }); leverageReady.add(pair.symbol); }
     catch { console.error('live-multi: leverage_set_failed ' + pair.symbol); }
@@ -501,6 +534,10 @@ try {
       maxHoldMinMs: 300000, maxHoldMaxMs: 1200000, lateExitMinHoldMs: 10_000, lateExitMaxHoldMs: 60_000,
       emergencySlippageBps: 30, feeRate: 0.0006,
       marketStopExit: true,
+      sessionExitReason: () => {
+        shutdownPending();
+        return limitStopReason;
+      },
       stopPolicyFor: (symbol, at) => volatility.plan(symbol, at),
       signalMode: 'confirmed_binance_jump', jumpConfirmations: 1,
       entryPricing: 'binance_jump', exitGapMode: 'random',
@@ -828,6 +865,16 @@ try {
   let nextExposureCheckAt = 0;
   ruleRefreshTimer = setInterval(() => {
     if (shutdownPending() || rotationPending || checkingSchedule || strategy.busy || ruleRefresh) return;
+    if (strategy.incident?.retryable && Date.now() >= strategy.incident.nextCheckAt &&
+        strategy.blockReason === 'awaiting_flat_confirmation') {
+      ruleRefresh = strategy.recheckFlatConfirmation(() => !shutdownPending() && !rotationPending && accountSafety.guard.canEnter())
+        .catch(error => {
+          // A venue read failure is handled by the checker. A journal failure needs review.
+          strategy.blockNewEntries('recovery_journal_failed');
+          console.error('live-multi: could not record recovery ' + error.message);
+        }).finally(() => { ruleRefresh = null; });
+      return;
+    }
     const hasBalance = balance > 0;
     if (!hasBalance || Date.now() - lastMarginReadAt >= marginRefreshIntervalMs) {
       ruleRefresh = refreshMargin(hasBalance ? 'periodic_idle' : 'retry')
@@ -959,7 +1006,7 @@ try {
     const bb = Object.values(feeds).reduce((sum, f) => sum + f.binanceBook, 0);
     console.error('hb binanceFrames=' + b + ' binanceBookFrames=' + bb + ' lbankFrames=' + l +
       ' elapsedMs=' + (Date.now() - started));
-    void durable.append({ event: 'feed_health', signalStats: strategy.signals.stats,
+    void durable.append({ event: 'feed_health', signalStats: strategy.signals.stats, entryGate: strategy.entryGate(),
       accountKey: accountSafety.runtime.accountKey, venuePermission: accountSafety.guard.snapshot(),
       entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule, randomEntryHours),
       heapUsedBytes: process.memoryUsage().heapUsed,
@@ -969,6 +1016,16 @@ try {
     void accountSafety.flush().catch(() => console.error('operational diagnostics save failed'));
     loopDelay.reset();
   }, 30000);
+  if (runLimit && !shutdownPending()) {
+    if (!await refreshMargin('ready')) throw Error('margin_balance_unavailable');
+    if (!shutdownPending()) {
+      await runLimit.activate();
+      deadline = Math.min(deadline, runLimit.deadline);
+      monitorRunLimit();
+      await durable.append({ event: 'session_countdown_started', accountKey: accountSafety.runtime.accountKey,
+        deadline, balance });
+    }
+  }
   if (!shutdownPending() && process.connected) process.send('running');
   while (!shutdownPending()) {
     await new Promise(resolve => setTimeout(resolve, 250));
@@ -988,7 +1045,7 @@ try {
   const summary = { mode: 'live_multi_supervised', gate: 'removed_by_owner', startedAt: started,
     finishedAt: Date.now(), elapsedMs: Date.now() - started, pairs: symbols.length,
     success, failure, haltedReason, entrySeen, fill: fillRow, moveThresholdBps,
-    completedTrades, lastFlatAt, balance,
+    completedTrades, lastFlatAt, balance, limitStopReason,
     marginRange: marginPlan(),
     leverageReady: leverageReady.size,
     flat: flatRow, finalAccount, journal: journalPath, authorization: { approvalId: authorization.approvalId,
@@ -1006,6 +1063,9 @@ try {
   await accountSafety.close();
   await lock.release();
   process.exitCode = success ? 0 : 1;
+  if (runLimit && limitStopReason && shutdownAccountVerified && process.connected) {
+    await new Promise(resolve => process.send({ type: 'account-limit-flat', reason: limitStopReason }, () => resolve()));
+  }
   if (process.connected) process.disconnect();
 } catch (error) {
   requestShutdown();

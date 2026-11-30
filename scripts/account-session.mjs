@@ -6,6 +6,7 @@ import { acquireLock } from '../src/live/lock.mjs';
 import { acquireAccountRuntime, accountRuntimePaths } from '../src/live/account-runtime.mjs';
 import { openVenueRestrictionGuard } from '../src/live/venue-restrictions.mjs';
 import { LbankFuturesBroker } from '../src/live/lbank-broker.mjs';
+import { bindConfirmedRunLimit } from '../src/live/account-run-limit.mjs';
 
 const mode = process.argv[2];
 if (!['prepare', 'confirm'].includes(mode)) throw Error('invalid_account_switch_mode');
@@ -105,6 +106,7 @@ try {
     const verified = await verifiedAccount();
     if (oldKey && verified.key === oldKey) throw Error('account_switch_same_account');
     if (!verified.guard.canEnter()) throw Error('new_account_entries_restricted');
+    await bindConfirmedRunLimit(directory, oldKey, verified.key);
     await emit({ type: 'account-switch-result', result: { phase: 'confirmed', accountKey: verified.key } });
   } else if (!current.loggedIn) {
     await clickOfficialControl('login');

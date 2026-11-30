@@ -1,8 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { hourlyPreview, latestMarginReading, paperStartPayload } from './workspace-controls.js';
-import { journalModel } from './journal-model.mjs';
+import { currentAccountDay, journalModel, tokyoDayStart } from './journal-model.mjs';
 import { prepareRandomEntryHours, randomEntryHoursStatus } from '../live/random-entry-hours.mjs';
+
+test('today shows only the verified account and rolls over at Tokyo midnight', () => {
+  const key = 'b'.repeat(64), old = 'a'.repeat(64);
+  const midnight = Date.parse('2026-11-28T15:00:00Z');
+  const now = midnight + 80_000;
+  const session = (id, accountKey, lastAt, props) => ({ id, accountKey, lastAt, venue: 'LBank', mode: 'live', ...props });
+  const sessions = [session('before', key, midnight - 1), session('other', old, now), session('unknown', null, now),
+    session('mixed', key, now, { mixedAccounts: true }), session('paper', key, now, { mode: 'paper' }),
+    session('overnight', key, midnight + 10), session('current', key, now)];
+  const signals = sessions.map(s => ({ session: s.id, at: s.lastAt }));
+  signals.push({ session: 'overnight', at: midnight - 1 });
+  const attempts = [...signals, { session: 'overnight', at: midnight - 10, timeline: [{ at: midnight + 25 }] }];
+  const data = { sessions, signals, attempts };
+  assert.equal(tokyoDayStart(midnight - 1), midnight - 86_400_000);
+  assert.equal(tokyoDayStart(now), midnight);
+  const view = currentAccountDay(data, key, now);
+  assert.deepEqual(view.sessions.map(s => s.id), ['current', 'overnight']);
+  assert.deepEqual(view.signals.map(s => s.at), [now, midnight + 10]);
+  assert.deepEqual(view.attempts.map(a => a.activityAt), [now, midnight + 25, midnight + 10]);
+  assert.equal(currentAccountDay(data, null, now).attempts.length, 0);
+  assert.equal(currentAccountDay(data, key, midnight + 86_400_000).sessions.length, 0);
+  assert.equal(currentAccountDay(data, old, now).sessions[0].id, 'other');
+  assert.equal(data.attempts.length, 9);
+});
 
 test('paper form uses the same fixed notional and converts the displayed percentage exactly once', () => {
   assert.deepEqual(paperStartPayload(100, 0.06), {

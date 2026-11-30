@@ -82,12 +82,15 @@ function orderIdOf(row) {
 }
 
 function orderRemain(row) {
-  const remain = quantityNumber(row?.VolumeRemain ?? row?.RemainVolume ?? row?.remainVolume);
-  if (remain !== null && remain >= 0) return remain;
+  const reported = row?.VolumeRemain ?? row?.RemainVolume ?? row?.remainVolume;
+  if (reported != null) {
+    const remain = quantityNumber(reported);
+    return remain !== null && remain >= 0 ? remain : null;
+  }
   const volume = quantityNumber(row?.Volume);
   const filled = quantityNumber(row?.FilledVolume ?? row?.Filled ?? row?.TradeVolume);
-  if (volume !== null && volume >= 0 && filled !== null && filled >= 0 && filled <= volume + EPS) {
-    return Math.max(0, volume - filled);
+  if (volume !== null && filled !== null && filled >= 0 && filled <= volume) {
+    return volume - filled;
   }
   return null; // unknown, counted as open
 }
@@ -300,15 +303,12 @@ export class LbankFuturesBroker {
     if (positions.some(row => positionRows(row) === null)) {
       throw new Error('position_quantity_unverified');
     }
-    const active = positions.filter(row => {
-      const quantity = positionRows(row);
-      return quantity !== null && Math.abs(quantity) > EPS;
-    });
+    const active = positions.filter(row => positionRows(row) !== 0);
     // Read leverage/margin fields from any row for the instrument, including a flat row.
     const row = positions.find(item => String(item?.InstrumentID ?? item?.InstrumentId ?? '').toUpperCase() === (this.venueSymbols.get(symbol) ?? symbol).toUpperCase()) ?? null;
     const quantity = row ? positionRows(row) ?? 0 : 0;
     const side = row ? rowSide(row) : null;
-    const openOrderCount = orders.filter(order => order.remaining === null || order.remaining > EPS).length;
+    const openOrderCount = orders.filter(order => order.remaining !== 0).length;
     const multiple = num(this.volumeMultiple);
     if (!positive(multiple)) throw new Error('contract_multiplier_unverified');
     return {

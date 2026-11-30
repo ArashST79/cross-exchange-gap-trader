@@ -82,10 +82,15 @@ function distributedPrices(data) {
 const $ = id => document.getElementById(id);
 const managedVenue = document.body.dataset.tradingVenue ?? 'LBank';
 const isBitbase = managedVenue === 'Bitbase';
+const activityScope = document.getElementById('activityScope');
+const todayView = () => activityScope?.value === 'today';
+const displayZone = activityScope ? 'JST' : 'UTC';
+const displayTimeZone = activityScope ? 'Asia/Tokyo' : 'UTC';
+const dayLabel = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: displayTimeZone });
 const runnerEndpoint = isBitbase ? '/api/bitbase-runner' : '/api/lbank-runner';
 const count = new Intl.NumberFormat('en-US');
 const time = new Intl.DateTimeFormat('en-GB', {
-  month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'UTC',
+  month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: displayTimeZone,
 });
 const format = (value, suffix = '', digits = 1) => Number.isFinite(value) ? value.toFixed(digits) + suffix : '—';
 const date = value => Number.isFinite(value) ? time.format(value) : '—';
@@ -150,7 +155,8 @@ function status(latest) {
     (latest.mode ? ' · ' + latest.mode.toUpperCase() + ' MODE' : '') : 'Cross-exchange');
   const age = latest?.heartbeat?.at == null ? Infinity : Date.now() - latest.heartbeat.at;
   const live = !disconnected && !latest?.fatal && !latest?.ended && age < 40000;
-  const entryPaused = latest?.entryPermission?.blocked === true;
+  const entryBlock = latest?.entryPermission?.blocked ? latest.entryPermission : latest?.entryGate;
+  const entryPaused = entryBlock?.blocked === true;
   const label = disconnected ? 'Reconnecting' : latest?.fatal ? String(latest.fatal) :
     !latest?.ended && entryPaused ? 'New entries paused' :
     live && latest?.heartbeat?.state === 'managing' ? 'Managing order or position' :
@@ -158,16 +164,16 @@ function status(latest) {
       latest && Date.now() - latest.lastAt < 95000 ? 'Awaiting heartbeat' : 'Feed heartbeat unavailable';
   $('health').classList.toggle('good', live && !entryPaused);
   $('health').lastChild.nodeValue = label;
-  $('health').title = entryPaused ? latest.entryPermission.message ?? reason(latest.entryPermission.reason) : '';
-  const updated = snapshot?.updatedAt ? 'Local · ' + date(snapshot.updatedAt) + ' UTC' : 'Local · Read-only';
+  $('health').title = entryPaused ? entryBlock.message ?? reason(entryBlock.reason) : '';
+  const updated = snapshot?.updatedAt ? 'Local · ' + date(snapshot.updatedAt) + ' ' + displayZone : 'Local · Read-only';
   set('updated', entryPaused && !latest?.ended
-    ? reason(latest.entryPermission.reason) + (live ? ' · Position management remains active' : ' · ' + updated)
+    ? reason(entryBlock.reason) + (live ? ' · Position management remains active' : ' · ' + updated)
     : updated);
   set('symbolCount', latest?.symbols.length ? latest.symbols.length + ' monitored pairs' +
     (latest.tradingSymbols.length !== latest.symbols.length ? ' · ' + latest.tradingSymbols.length + ' enabled' : '') : 'Pairs unavailable');
   $('symbolCount').title = [
-    latest?.nextFastRotationAt && 'Next 10-minute ranking at ' + date(latest.nextFastRotationAt) + ' UTC',
-    latest?.nextRotationAt && 'Next 24-hour ranking at ' + date(latest.nextRotationAt) + ' UTC',
+    latest?.nextFastRotationAt && 'Next 10-minute ranking at ' + date(latest.nextFastRotationAt) + ' ' + displayZone,
+    latest?.nextRotationAt && 'Next 24-hour ranking at ' + date(latest.nextRotationAt) + ' ' + displayZone,
   ].filter(Boolean).join(' · ');
   set('bookRate', Number.isFinite(latest?.heartbeat?.booksPerMin) ?
     count.format(latest.heartbeat.booksPerMin) + ' book updates/min' : 'Book rate unavailable');
@@ -372,7 +378,7 @@ function details(row) {
   const venue = row.venue ?? 'Execution venue';
   const header = document.createElement('h3');
   header.textContent = row.symbol + ' · ' + (row.side === 'sell' ? 'Short' : row.side === 'buy' ? 'Long' : 'Side unknown') +
-    ' · ' + date(row.at) + ' UTC · '+(row.attemptCount??1)+' attempt'+((row.attemptCount??1)===1?'':'s');
+    ' · ' + date(row.at) + ' ' + displayZone + ' · '+(row.attemptCount??1)+' attempt'+((row.attemptCount??1)===1?'':'s');
   const assessment = document.createElement('div');
   if (!Number.isFinite(row.tradeMoveBps)) {
     assessment.textContent = 'Trade return requires verified entry and exit fills.';
@@ -567,9 +573,9 @@ function loadAttemptPrices(prices,row,content) {
 function table(rows) {
   const orders = tab === 'attempts';
   const keys = orders
-    ? ['Time (UTC)','Pair','Side','Order status','Decision gap','Captured gap (est.)','Trade return',
+    ? ['Activity (' + displayZone + ')','Pair','Side','Order status','Decision gap','Captured gap (est.)','Trade return',
       'Signal → dispatch','HTTP round trip','Fill observed','Close reason','Entry source','Trigger','Attempts']
-    : ['Time (UTC)','Pair','Side','Reference move','Gap','Spread','Outcome','Trigger'];
+    : ['Time (' + displayZone + ')','Pair','Side','Reference move','Gap','Spread','Outcome','Trigger'];
   const head = document.createElement('tr');
   for (const key of keys) {
     const cell = document.createElement('th'); cell.scope = 'col';
@@ -582,7 +588,7 @@ function table(rows) {
     const side = row.side?.toUpperCase() ?? '—';
     const skipReason = row.status === 'skipped' ? row.reasons?.map(reason).join(', ') : '';
     const cells = orders
-      ? [date(row.at),row.symbol,side,skipReason ? 'Skipped · ' + skipReason : row.status,
+      ? [date(row.activityAt ?? row.at),row.symbol,side,skipReason ? 'Skipped · ' + skipReason : row.status,
         format(row.gapBps,' bps'),format(row.captureBps,' bps'),
         format(row.tradeMoveBps,' bps'),format(row.preSendMs,' ms',2),format(row.httpMs,' ms',0),
         format(row.fillObservedMs,' ms',0),closedPosition(row) ? reason(row.closeReason ?? 'reason_unavailable') : '—',
@@ -603,9 +609,12 @@ function table(rows) {
   });
   $('tableBody').replaceChildren(...nodes);
   $('tableEmpty').hidden = rows.length !== 0;
+  if (activityScope) set('tableEmpty', todayView() ?
+    (orders ? 'No orders or fills match today’s view for this account.' : 'No signals match today’s view for this account.') :
+    'No journal rows match these filters.');
   $('more').hidden = rows.length <= limit;
   set('rowCount',rows.length ? 'Showing ' + nodes.length + ' of ' + count.format(rows.length) : '');
-  set('journalHint',orders ? 'Click a row to inspect the fill and execution timing.' : 'Newest first · UTC');
+  set('journalHint',orders ? 'Click a row to inspect the fill and execution timing.' : 'Newest first · ' + displayZone);
 }
 
 function renderSchedule(slot) {
@@ -622,15 +631,21 @@ function renderSchedule(slot) {
 }
 
 function renderMarginBalance() {
-  const balance = latestMarginReading(snapshot?.sessions, { accountKey: selectedAccountKey, switching: accountSwitchPending });
+  const balance = latestMarginReading(snapshot?.sessions, { accountKey: selectedAccountKey,
+    switching: accountSwitchPending || Boolean(activityScope && !selectedAccountKey) });
   set('lbankMarginBalance', balance ? format(balance.usdt, ' USDT', 4) : '—');
   set('lbankMarginReadAt', accountSwitchPending ? 'Account switch in progress' :
-    balance ? 'Futures margin · last read ' + utcClock(balance.at) + ' UTC' :
+    balance ? 'Last read ' + date(balance.at) + ' ' + displayZone :
     selectedAccountKey ? 'Awaiting a balance for the selected account' : 'No recorded balance');
 }
 
 function render() {
   if (!snapshot) { status(null); return; }
+  if (activityScope) {
+    set('activityHeading', todayView() ? 'Today · Current LBank account' : 'Activity history · All accounts');
+    set('activityDate', todayView() ? dayLabel.format(Date.now()) + ' · Tokyo' +
+      (snapshot.accountKey ? ' · Verified account' : ' · Waiting for account verification') : 'Recent recorded sessions across accounts');
+  }
   renderMarginBalance();
   const venueFilter = $('filterVenue');
   const venueName = venueFilter.value;
@@ -681,10 +696,16 @@ function render() {
       : trigger === 'cycle' ? row.triggerMode === 'lbank_cycle'
       : !row.triggerMode && String(row.triggerWindowMs) === trigger)) &&
     (window === 'all' || (window === 'current' && row.session === latest?.id) ||
-      (window === 'hour' && row.at >= Date.now()-3600000));
+      (window === 'hour' && (row.activityAt ?? row.at) >= Date.now()-3600000));
   const signals = snapshot.signals.filter(include);
   const attempts = snapshot.attempts.filter(include);
   const fills = attempts.filter(positionOpened);
+  if (activityScope) {
+    const opened = groupEntryAttempts(fills).filter(row => !todayView() ||
+      row.at >= snapshot.dayStart || row.venueFills?.some(fill => fill.phase === 'entry' && fill.executionMs >= snapshot.dayStart));
+    set('openedCount', count.format(opened.length));
+    set('openedScope', todayView() ? 'Opened today on this account' : 'Opened in this view');
+  }
   set('signals',count.format(signals.length));
   set('signalDetail',count.format(attempts.length) + ' entry intents · ' + count.format(fills.length) + ' filled');
   metric('captured','captureDetail',attempts,'captureBps',' bps',1,samples => samples.length + ' fills in this view · before fees');
@@ -736,10 +757,11 @@ function render() {
   if (selectedAttempt) {
     const selected = groupedAttempts.find(row => attemptKey(row) === selectedAttempt);
     if (selected) details(selected);
+    else { selectedAttempt = null; $('detail').hidden = true; }
   }
 }
 
-function reset() { limit = 20; selectedAttempt = null; $('detail').hidden = true; render(); }
+function reset() { limit = 20; selectedAttempt = null; detailSignature = null; $('detail').hidden = true; render(); }
 $('filterTime').addEventListener('change',reset);
 $('filterVenue').addEventListener('change',reset);
 $('filterMode').addEventListener('change',reset);
@@ -771,17 +793,31 @@ $('chart').addEventListener('click',event => {
   if (near[0] <= 15) { details(groupEntryAttempts(snapshot.attempts).find(r=>r.session===near[1].session&&r.signalId===near[1].signalId)??near[1]); $('detail').scrollIntoView({ block:'nearest' }); }
 });
 new ResizeObserver(draw).observe($('chart'));
-const poll = async () => {
+let snapshotRequest = 0;
+const loadSnapshot = async () => {
+  const request = ++snapshotRequest;
   try {
-    const response = await fetch('/api/snapshot',{ signal: AbortSignal.timeout(3500) });
+    const path = activityScope ? (todayView() ? '/api/snapshot/today' : '/api/snapshot/history') : '/api/snapshot';
+    const response = await fetch(path,{ signal: AbortSignal.timeout(3500) });
     if (!response.ok) throw Error('snapshot unavailable');
-    snapshot = await response.json();
+    const next = await response.json();
+    if (request !== snapshotRequest) return;
+    snapshot = next;
     disconnected = false;
     render();
-  } catch { disconnected = true; status(snapshot?.sessions[0]); }
-  setTimeout(poll,4000);
+  } catch { if (request === snapshotRequest) { disconnected = true; status(snapshot?.sessions[0]); } }
 };
-poll();
+function clearActivity() {
+  snapshot = { sessions: [], signals: [], attempts: [], updatedAt: null };
+  reset();
+}
+activityScope?.addEventListener('change', () => {
+  for (const id of ['filterVenue','filterMode','filterTime','filterSymbol','filterStrategy','filterCloseReason','filterTrigger','filterOrders','filterEntrySource']) $(id).value = 'all';
+  clearActivity();
+  void loadSnapshot();
+});
+async function poll() { await loadSnapshot(); setTimeout(poll, 4000); }
+void poll();
 const startLbankButton = document.querySelector('#startLbank');
 const stopLbankButton = document.querySelector('#stopLbank');
 const restartLbankButton = document.querySelector('#restartLbank');
@@ -824,9 +860,15 @@ async function refreshLbankRunner() {
   try {
     const response = await fetch(runnerEndpoint);
     const state = await response.json();
+    const previousAccountKey = selectedAccountKey;
     selectedAccountKey = state.accountSwitch?.phase === 'confirmed' &&
       /^[a-f0-9]{64}$/.test(state.accountSwitch.accountKey ?? '') ? state.accountSwitch.accountKey : null;
     accountSwitchPending = Boolean(state.accountSwitch && !['idle', 'confirmed'].includes(state.accountSwitch.phase));
+    if (activityScope && previousAccountKey !== selectedAccountKey) {
+      activityScope.value = 'today';
+      clearActivity();
+      void loadSnapshot();
+    }
     renderMarginBalance();
     currentLbankGap = state.gapThreshold;
     const gapInput = $('lbankGap');
@@ -841,6 +883,19 @@ async function refreshLbankRunner() {
         (state.majorSettings.majorLeverage ?? 20) + '× currently applied');
     }
     renderEntryHours(state.entrySchedule, state.canSetHours);
+    if ($('sessionCountdown')) {
+      const timer = state.countdown;
+      let label = '';
+      if (timer) {
+        const seconds = Math.max(0, Math.ceil((timer.end - Date.now()) / 1000));
+        const remaining = Math.floor(seconds / 60) + 'm ' + String(seconds % 60).padStart(2, '0') + 's';
+        label = timer.reason === 'target_reached' ? 'Balance target reached' :
+          timer.reason === 'account_hour_elapsed' ? 'Session time limit reached' :
+          (timer.end === null ? timer.durationMinutes + ' minutes from live activation' : remaining + ' remaining') +
+            ' · Target ' + timer.target + ' USDT';
+      }
+      $('sessionCountdown').textContent = label;
+    }
     renderWorkspaceControls(state, { pending: lbankStartPending });
     refreshDailyHours(state);
     startLbankButton.disabled = lbankStartPending || !state.canStart;

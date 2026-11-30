@@ -28,6 +28,23 @@ test('saving a plan stays pending and first active three hours begin at the actu
   assert.equal(prepareRandomEntryHours(state, startAt + randomHourMs, { activate: true }), state);
 });
 
+test('the live signal clock can query the schedule between whole milliseconds', () => {
+  const state = started();
+  const idle = randomEntryHoursStatus(state.cycleAnchorAt, state).windows.find(window => !window.active);
+  for (const [at, expected] of [
+    [epoch - 0.25, false], [epoch + 0.25, true], [state.boostUntil - 0.25, true],
+    [idle.start - 0.25, true], [idle.start + 0.25, false],
+  ]) {
+    assert.equal(entriesActive(at, null, null, state), expected);
+    assert.equal(entryScheduleStatus(at, null, null, state).active, expected);
+  }
+  for (const at of [NaN, Infinity, -0.25, String(epoch)]) {
+    assert.throws(() => randomEntriesActive(at, state), /invalid_random_entry_hours_time/);
+    assert.throws(() => randomEntryHoursStatus(at, state), /invalid_random_entry_hours_time/);
+  }
+  assert.throws(() => started(epoch + 0.25), /invalid_random_entry_hours_time/);
+});
+
 test('every anchored 24-hour cycle has exactly twenty active and four idle hourly slots', () => {
   const state = started();
   const patterns = new Set();

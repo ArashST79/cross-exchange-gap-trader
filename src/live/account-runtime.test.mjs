@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, rm, lstat, symlink } from 'node:fs/promises';
 import { tmpdir, hostname } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { acquireAccountRuntime, accountRuntimePaths, defaultAccountStateDirectory } from './account-runtime.mjs';
@@ -20,7 +20,7 @@ test('account state paths are stable outside runtime directories and contain no 
   assert.deepEqual(first, second);
   assert.match(first.accountKey, /^[0-9a-f]{64}$/);
   assert.equal(JSON.stringify(first).includes(options.accountIdentity), false);
-  assert.equal(first.baseDirectory, '/example/home/.local/state/cross-exchange-gap-trader/lbank');
+  assert.equal(first.baseDirectory, resolve(options.homeDirectory, '.local', 'state', 'cross-exchange-gap-trader', 'lbank'));
   assert.notEqual(accountRuntimePaths({ ...options, accountIdentity: 'account-987' }).accountKey, first.accountKey);
 });
 

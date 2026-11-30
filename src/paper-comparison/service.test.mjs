@@ -134,7 +134,7 @@ test('CLI validates explicit configuration and has a no-network help path', () =
   assert.equal(parsed.durationMs, 10800000);
   assert.equal(parsed.notionalUsdt, 100);
   assert.equal(parsed.feeRate, 0.0006);
-  assert.equal(parsed.outputDirectory, '/tmp/paper');
+  assert.equal(parsed.outputDirectory, resolve('/tmp/paper'));
   assert.deepEqual(parsePaperArgs(['--help']), { help: true });
   assert.throws(() => parsePaperArgs(['--fee-rate', 'not-a-number']), /invalid_paper_argument/);
   assert.throws(() => parsePaperArgs(['--live']), /invalid_paper_argument/);

@@ -145,7 +145,13 @@ export class VenueRestrictionGuard {
         since: number(value.since), updatedAt: value.updatedAt, clearedAt: number(value.clearedAt),
         details: value.blocked ? cleanDetails(value.details) : null };
     } catch (error) {
-      if (error.code !== 'ENOENT') {
+      let missing = error.code === 'ENOENT';
+      if (missing) {
+        // On Windows a file in the parent path also makes readFile report ENOENT.
+        try { await mkdir(dirname(this.path), { recursive: true }); }
+        catch { missing = false; }
+      }
+      if (!missing) {
         this.state = { ...this.state, blocked: true, category: 'storage', since: this.now(),
           reason: error.code === 'ACCOUNT_MISMATCH' ? 'venue_restriction_account_mismatch' : 'venue_restriction_storage_unreadable' };
       }

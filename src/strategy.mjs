@@ -491,6 +491,12 @@ export class Strategy {
       }
       // The deadline is absolute in intent, but it still waits for a price: the
       // bot never sends an exit it cannot price.
+      const sessionExit = this.risk?.sessionExitReason?.();
+      if (sessionExit) {
+        await this.journal({ event: 'exit_decision', signalId: signal.id, symbol,
+          reason: sessionExit, elapsedMs: elapsed, at: now });
+        return { reason: sessionExit, gapBps: null, netBps: null, fees: 0 };
+      }
       if (elapsed >= plan.maxHoldMs) {
         await this.journal({ event: 'exit_decision', signalId: signal.id, symbol, reason: 'maximum_hold',
           elapsedMs: elapsed, deadlineAt: plan.deadlineAt,
@@ -1113,6 +1119,75 @@ export class Strategy {
     }
   }
 
+  entryGate() {
+    const waiting = this.blockReason === 'awaiting_flat_confirmation';
+    if (waiting && this.incident?.retryable) {
+      const { reason, symbol, lastCheckAt, nextCheckAt, result, positions, orders } = this.incident;
+      return { blocked: true, retryable: true, reason, symbol, lastCheckAt, nextCheckAt, result, positions, orders };
+    }
+    if (this.halted || this.entriesBlocked || this.incident) {
+      return { blocked: true, reason: this.incident?.retryable ? this.blockReason :
+        this.incident?.reason ?? this.blockReason ?? 'halted' };
+    }
+    if (this.exposureState === 'unknown' && this.risk?.cachedOnlyPreflight) {
+      return { blocked: true, reason: this.exposureReason };
+    }
+    return { blocked: false };
+  }
+
+  async awaitFlatConfirmation(entryState, reason, details, hadPosition) {
+    this.markExposureUnknown(reason);
+    this.halted = true;
+    if (!this.entriesBlocked || this.blockReason === 'managing_exposure') {
+      this.blockNewEntries('awaiting_flat_confirmation');
+    }
+    const { signal } = entryState;
+    const at = this.now();
+    this.incident = { ...details, reason, symbol: signal.symbol, signalId: signal.id, at,
+      retryable: true, hadPosition, exitReason: entryState.exitReason, confirmations: 0,
+      lastCheckAt: null, nextCheckAt: at.wallMs + 5000, result: 'pending' };
+    await this.journal({ event: 'exposure_unknown', signalId: signal.id, reason, ...details,
+      entryGate: this.entryGate(), at });
+  }
+
+  async recheckFlatConfirmation(canResume) {
+    const hold = this.incident;
+    const revision = this.exposureRevision;
+    const current = () => this.incident === hold && this.blockReason === 'awaiting_flat_confirmation' &&
+      this.exposureRevision === revision && !this.busy && !this.managing && canResume();
+    if (!hold?.retryable || hold.checking || this.now().wallMs < hold.nextCheckAt || !current()) return;
+    hold.checking = true;
+    try {
+      let account;
+      try { account = await this.broker.account(hold.symbol); } catch { /* Retry on the next tick. */ }
+      if (!current()) return;
+      const checked = this.now();
+      const flat = account?.flat === true && account.accountPositionCount === 0 &&
+        account.openOrderCount === 0 && account.positionQuantity === 0;
+      hold.confirmations = flat ? (hold.lastRevision === revision ? hold.confirmations : 0) + 1 : 0;
+      hold.lastRevision = revision;
+      hold.positions = Number.isInteger(account?.accountPositionCount) ? account.accountPositionCount : null;
+      hold.orders = Number.isInteger(account?.openOrderCount) ? account.openOrderCount : null;
+      hold.result = flat ? (hold.confirmations >= 2 ? 'confirmed_flat' : 'first_flat') :
+        hold.positions > 0 || hold.orders > 0 ? 'exposure_present' : 'unavailable';
+      hold.lastCheckAt = checked.wallMs;
+      hold.nextCheckAt = checked.wallMs + 5000;
+      await this.journal({ event: 'exposure_recheck', entryGate: this.entryGate(), at: checked });
+      if (hold.confirmations < 2 || !current()) return;
+      if (hold.hadPosition) this.recordPositionClose(hold.symbol);
+      this.markExposureReady('delayed_flat_confirmation');
+      this.incident = null;
+      this.halted = false;
+      this.entriesBlocked = false;
+      this.blockReason = null;
+      await this.journal({ event: hold.hadPosition ? 'flat_verified_recovery' : 'flat_check_cleared',
+        reason: 'delayed_flat_confirmation', hadExposure: hold.hadPosition, symbol: hold.symbol,
+        signalId: hold.signalId, exitReason: hold.exitReason, at: checked });
+    } finally {
+      hold.checking = false;
+    }
+  }
+
   async manageExposureInner(entryState, reason) {
     const { signal, side, rules, exitSide } = entryState;
     let { quantity } = entryState;
@@ -1121,10 +1196,7 @@ export class Strategy {
     let hadExposure = false;
     let account = await this.accountAfterFailure(signal.symbol);
     if (!account) {
-      this.incident = { reason: 'account_unavailable_after_entry', signalId: signal.id,
-        quantity, at: this.now() };
-      await this.journal({ event: 'exposure_unknown', signalId: signal.id,
-        reason: 'account_unavailable_after_entry', quantity, at: this.now() });
+      await this.awaitFlatConfirmation(entryState, 'account_unavailable_after_entry', { quantity }, Boolean(entryState.exitPlan));
       return;
     }
     if (account.flat !== true || account.openOrderCount !== 0 || positive(account.positionQuantity)) {
@@ -1175,10 +1247,8 @@ export class Strategy {
         account = await this.accountAfterFailure(signal.symbol);
       } catch { /* incident below */ }
       if (!account || account.openOrderCount !== 0) {
-        this.incident = { reason: 'open_orders_require_operator', signalId: signal.id,
-          openOrderCount: account?.openOrderCount ?? null, at: this.now() };
-        await this.journal({ event: 'exposure_unknown', signalId: signal.id,
-          reason: 'open_orders_require_operator', openOrderCount: account?.openOrderCount ?? null, at: this.now() });
+        await this.awaitFlatConfirmation(entryState, 'open_orders_require_operator',
+          { openOrderCount: account?.openOrderCount ?? null }, Boolean(entryState.exitPlan));
         return;
       }
     }
@@ -1209,6 +1279,8 @@ export class Strategy {
     }
     if (account.positionSide !== side || !positive(account.positionQuantity) ||
         account.positionQuantity > quantity * (1 + 1e-9)) {
+      this.halted = true;
+      if (!this.entriesBlocked) this.blockNewEntries('position_does_not_match_entry');
       this.incident = { reason: 'position_does_not_match_entry', signalId: signal.id,
         positionSide: account.positionSide, positionQuantity: account.positionQuantity,
         entrySide: side, entryQuantity: quantity, at: this.now() };
@@ -1261,10 +1333,8 @@ export class Strategy {
       entryState.exitReason = entryState.exitReason ?? decision.reason;
       account = decision.flatAccount ?? await this.accountAfterFailure(signal.symbol);
       if (!account) {
-        this.incident = { reason: 'account_unavailable_after_exit_policy', signalId: signal.id,
-          exitReason: decision.reason, at: this.now() };
-        await this.journal({ event: 'exposure_unknown', signalId: signal.id,
-          reason: 'account_unavailable_after_exit_policy', exitReason: decision.reason, at: this.now() });
+        await this.awaitFlatConfirmation(entryState, 'account_unavailable_after_exit_policy',
+          { exitReason: decision.reason }, true);
         return;
       }
       if (account.flat === true && account.openOrderCount === 0) {
@@ -1344,6 +1414,7 @@ export class Strategy {
       }
       if (account?.flat === true && account.openOrderCount === 0) {
         this.recordPositionClose(signal.symbol);
+        this.markExposureReady('recovery_close_flat');
         this.halted = false;
         this.entriesBlocked = false;
         this.blockReason = null;
@@ -1354,14 +1425,9 @@ export class Strategy {
       }
       if (!account) break;
     }
-    this.incident = { reason: 'recovery_close_unverified', signalId: signal.id,
-      positionSide: account?.positionSide ?? null,
-      positionQuantity: account?.positionQuantity ?? null,
-      openOrderCount: account?.openOrderCount ?? null, at: this.now() };
-    await this.journal({ event: 'exposure_unknown', signalId: signal.id,
-      reason: 'recovery_close_unverified', positionSide: account?.positionSide ?? null,
-      positionQuantity: account?.positionQuantity ?? null,
-      openOrderCount: account?.openOrderCount ?? null, at: this.now() });
+    await this.awaitFlatConfirmation(entryState, 'recovery_close_unverified', {
+      positionSide: account?.positionSide ?? null, positionQuantity: account?.positionQuantity ?? null,
+      openOrderCount: account?.openOrderCount ?? null }, true);
   }
 
   async order(signal, phase, order) {

@@ -54,6 +54,7 @@ function harness() {
     randomEntryHours: null,
     shutdownRequested: false,
     deadline: Infinity,
+    runLimit: null, limitTimer: null, limitRead: null, limitStopReason: null,
     stop: { signal: { aborted: false }, abort() { this.signal.aborted = true; events.push('feeds_stopped'); } },
     pending: new Set(),
     failure: null,

@@ -4,6 +4,22 @@ import { sanitizeVenueMessage } from '../live/venue-restrictions.mjs';
 const numeric = value => Number.isFinite(value) ? value : null;
 const wall = at => numeric(at?.wallMs) ?? numeric(at);
 
+export function journalEntryGate(row) {
+  if (typeof row.entryGate?.blocked === 'boolean') return row.entryGate;
+  switch (row.event) {
+    case 'halted':
+    case 'exposure_unknown':
+    case 'management_required':
+      return { blocked: true, reason: row.reason ?? row.event };
+    case 'flat_verified':
+    case 'flat_verified_recovery':
+    case 'flat_after_unfilled_entry':
+    case 'flat_check_cleared':
+      return { blocked: false };
+  }
+  return null;
+}
+
 function applyEntryPermission(session, permission, observedAt) {
   if (!permission || typeof permission.blocked !== 'boolean') return;
   const updatedAt = numeric(permission.updatedAt) ?? numeric(permission.clearedAt) ?? observedAt;
@@ -17,7 +33,7 @@ function applyEntryPermission(session, permission, observedAt) {
   };
 }
 
-export function journalModel(files) {
+export function journalModel(files, limit = 3000) {
   const sessions = [], signals = [], attempts = [];
   for (const [id, file] of files) {
     if (!file.rows.some(row => typeof row?.event === 'string')) continue;
@@ -25,6 +41,8 @@ export function journalModel(files) {
     const session = { id, venue: lbankMulti ? 'LBank' : 'Bitunix',
       mode: lbankMulti ? 'live' : undefined, referenceVenue: 'Binance', symbols: [], tradingSymbols: [],
       lastAt: null, heartbeat: null, ended: false };
+    if (file.accountKeys?.size === 1) [session.accountKey] = file.accountKeys;
+    else if (file.accountKeys?.size > 1) session.mixedAccounts = true;
     const bySignal = new Map();
     const trackedOrders = new Map();
     const byClientOrder = new Map();
@@ -38,6 +56,10 @@ export function journalModel(files) {
         if (!session.mixedAccounts) session.accountKey = row.accountKey;
       }
       const at = wall(row.at);
+      if (lbankMulti) {
+        const gate = journalEntryGate(row);
+        if (gate) session.entryGate = { ...gate, at };
+      }
       const linked = byClientOrder.get(row.clientOrderId)
         ?? (row.signalId != null ? trackedOrders.get(row.signalId + '/' + (row.basket ?? '')) : undefined);
       if (linked) {
@@ -75,7 +97,7 @@ export function journalModel(files) {
             closeReason: row.exitReason ?? linked.closeReason ?? 'recovery_reason_unavailable' });
         }
       }
-      if (at !== null) session.lastAt = at;
+      if (at !== null && (session.lastAt === null || at > session.lastAt)) session.lastAt = at;
       switch (row.event) {
         case 'account_safety_started':
           applyEntryPermission(session, row.permission, at);
@@ -383,6 +405,32 @@ export function journalModel(files) {
     attempt.captureBps = (ratio - 1) * 10_000;
     attempt.capturePct = attempt.gapBps > 0 ? 100 * attempt.captureBps / attempt.gapBps : null;
   }
-  return { sessions: sessions.reverse(), signals: signals.reverse().slice(0, 3000),
-    attempts: attempts.reverse().slice(0, 3000) };
+  return { sessions: sessions.reverse(), signals: signals.reverse().slice(0, limit),
+    attempts: attempts.reverse().slice(0, limit) };
+}
+
+// Tokyo's civil day starts at 15:00 UTC on the preceding date.
+export function tokyoDayStart(now) {
+  const day = 86_400_000, offset = 9 * 3_600_000;
+  return Math.floor((now + offset) / day) * day - offset;
+}
+
+export function currentAccountDay(data, accountKey, now) {
+  const dayStart = tokyoDayStart(now);
+  const inDay = at => Number.isFinite(at) && at >= dayStart && at < dayStart + 86_400_000;
+  const sessions = data.sessions.filter(session => accountKey && session.accountKey === accountKey &&
+    !session.mixedAccounts && session.venue === 'LBank' && session.mode === 'live' && inDay(session.lastAt))
+    .sort((a, b) => b.lastAt - a.lastAt);
+  const ids = new Set(sessions.map(session => session.id));
+  const signals = data.signals.filter(row => ids.has(row.session) && inDay(row.at)).sort((a, b) => b.at - a.at);
+  const attempts = [];
+  for (const row of data.attempts) {
+    if (!ids.has(row.session)) continue;
+    // A position opened yesterday can still have a fill or a close today.
+    const times = [row.at, ...(row.timeline ?? []).map(event => event.at),
+      ...(row.venueFills ?? []).map(fill => fill.executionMs)].filter(inDay);
+    if (times.length) attempts.push({ ...row, activityAt: Math.max(...times) });
+  }
+  attempts.sort((a, b) => b.activityAt - a.activityAt);
+  return { dayStart, accountKey, sessions, signals, attempts };
 }
