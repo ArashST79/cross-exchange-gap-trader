@@ -1,11 +1,22 @@
 import { createServer } from 'node:http';
-import { readFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, stat } from 'node:fs/promises';
 import { createBitbaseAdapter } from './adapter.mjs';
 import { entryMarginPlan, entryMarginPolicy } from '../live/entry-margin.mjs';
 import { startBitbasePaper } from './paper-runner.mjs';
 import { createBitbaseLive } from './live-runner.mjs';
 import { readJournal } from '../live/journal.mjs';
 import { bitbaseJournal, executionSnapshot } from './journal-model.mjs';
+
+import { join } from 'node:path';
+import { readJumpThreshold, validJumpThreshold, jumpThresholdFile } from '../live/confirmed-jump-signals.mjs';
+import { readEntryPriceWeight, validEntryPriceWeight, entryPriceWeightFile } from '../live/jump-gap-entry.mjs';
+import { saveSchedule } from '../live/random-schedule.mjs';
+
+const directory = 'journals/bitbase';
+const thresholdPath = join(directory, jumpThresholdFile);
+const weightPath = join(directory, entryPriceWeightFile);
+let weight = await readEntryPriceWeight(weightPath);
+let saving = false;
 
 const port = Number(process.argv[2] ?? 8794);
 if (!Number.isSafeInteger(port) || port < 1024 || port > 65535) throw Error('Invalid dashboard port');
@@ -16,8 +27,7 @@ const html = template.replace('<body>', '<body data-trading-venue="Bitbase">')
   .replace('<title>Cross-Exchange Execution Monitor</title>', '<title>Bitbase Execution Monitor</title>')
   .replace('Start live LBank bot', 'Start live Bitbase bot')
   .replace('LBank margin balance', 'Bitbase available margin')
-  .replace('class="entry-hours">', 'class="entry-hours" hidden style="display:none">')
-  .replace('id="lbankGapForm" class="entry-hours"', 'id="lbankGapForm" class="entry-hours" hidden style="display:none"')
+  .replace('0% targets LBank.', '0% targets Bitbase.')
   .replace('For LBank, the captured gap estimate compares the verified average entry fill with the latest Binance trade observed when the bot received LBank’s order acknowledgement.',
     'The captured gap estimate compares the verified average entry fill with the latest Binance trade observed when the bot received Bitbase’s order acknowledgement.');
 const assets = new Map(await Promise.all([
@@ -33,8 +43,9 @@ const paper = startBitbasePaper(adapter, { onCandidate: entry => {
   if (candidates.length > 150) candidates.shift();
   void live.candidate(entry);
 } });
-const live = createBitbaseLive(adapter, paper.quote);
-setInterval(() => void live.checkMajor(paper.majorCandidate), 1000).unref();
+paper.setThreshold(await readJumpThreshold(thresholdPath));
+paper.setEntryPriceWeight(weight);
+const live = createBitbaseLive(adapter, paper.quote, { directory, stopPolicy: paper.stopPolicy });
 const journalPath = 'journals/bitbase/live-orders.jsonl';
 const recovery = await readJournal(journalPath);
 const incident = recovery.events.findLast(row => row.event === 'entry_intent' || row.event === 'trade_terminal');
@@ -66,7 +77,9 @@ function runnerStatus() {
   const status = live.state.status;
   return {
     canStart: status === 'off' && !restarting, canStop: ['live', 'starting'].includes(status) && !restarting,
-    canChangeControls: false, canSetHours: false, gapThreshold: paper.state.thresholdBps,
+    canChangeControls: ['off', 'live'].includes(status) && !restarting && !saving,
+    canSetHours: false,
+    gapThreshold: paper.state.thresholdBps, entryPriceWeight: weight, entrySchedule: { active: true, nextAt: null, overridden: false },
     status: restartError ?? (restarting ? 'Restart queued. Waiting for a flat account.' :
       status === 'halted' ? 'Live runner halted · ' + live.state.lastReason :
       status === 'live' ? (live.state.busy ? 'Live runner managing a trade' : 'Live runner active') :
@@ -110,6 +123,28 @@ createServer(async (request, response) => {
       return reply(403, { error: 'Use the local Bitbase dashboard' });
     try {
       const action = request.headers['x-bitbase-action'];
+      if (['set-gap', 'set-entry-price-weight'].includes(action)) {
+        if (!runnerStatus().canChangeControls) return reply(409, { error: 'Wait for the current runner change to finish.' });
+        saving = true;
+        try {
+          await mkdir(directory, { recursive: true });
+          if (action === 'set-gap') {
+            const value = Number(request.headers['x-lbank-gap-bps']);
+            if (!validJumpThreshold(value)) return reply(400, { error: 'Enter a positive jump threshold.' });
+            await saveSchedule(thresholdPath, value);
+            paper.setThreshold(value);
+          } else {
+            const raw = request.headers['x-lbank-entry-price-weight'];
+            const value = raw?.trim() ? Number(raw) : NaN;
+            if (!validEntryPriceWeight(value)) return reply(400, { error: 'Enter a whole Binance weight from 0 to 100%.' });
+            await saveSchedule(weightPath, value);
+            weight = value;
+            paper.setEntryPriceWeight(value);
+          }
+          return reply(200, { ...runnerStatus(), status: 'Setting applied.' });
+        } finally { saving = false; }
+      }
+      if (saving && ['start', 'start-live', 'restart-live'].includes(action)) return reply(409, { error: 'Wait for the current setting to save.' });
       restartError = null;
       if (action === 'start' || action === 'start-live') await live.start();
       else if (action === 'stop' || action === 'stop-live') await live.stop({ flatten: action === 'stop' });
@@ -140,7 +175,7 @@ createServer(async (request, response) => {
   if (request.url === '/api/journal' || request.url === '/api/snapshot') {
     try {
       const { orders, truncatedTail } = await readOrderJournal();
-      const options = { orders, candidates: [...candidates].reverse(), symbols: paper.symbols(),
+      const options = { orders, candidates: [...candidates].reverse(), symbols: paper.symbols(), tradingSymbols: paper.tradingSymbols(),
         paper: paper.state, live: live.state, account: latestAccount };
       return response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
         .end(JSON.stringify(request.url === '/api/snapshot' ? executionSnapshot(options) : { ...options, truncatedTail }));

@@ -90,7 +90,7 @@ const session = 'bitbase';
 const triggerMode = 'confirmed_binance_jump';
 const pair = symbol => symbol.replace('_', '').toUpperCase();
 
-export function executionSnapshot({ orders, candidates, symbols, paper, live, account, now = Date.now() }) {
+export function executionSnapshot({ orders, candidates, symbols, tradingSymbols = symbols, paper, live, account, now = Date.now() }) {
   const status = { Prepared: 'intent', Accepted: 'accepted', 'Cancel requested': 'cancel requested',
     'Confirming cancellation': 'cancel pending', Filled: 'filled', 'Partially filled': 'partially filled',
     Closing: 'closing', Closed: 'closed', Unfilled: 'unfilled', Skipped: 'skipped',
@@ -143,12 +143,11 @@ export function executionSnapshot({ orders, candidates, symbols, paper, live, ac
   return {
     sessions: [{ id: session, venue: 'Bitbase', referenceVenue: 'Binance',
       mode: live.status === 'live' || live.status === 'halted' ? 'live' : 'paper',
-      symbols, tradingSymbols: symbols, signalMode: triggerMode,
+      symbols, tradingSymbols, signalMode: triggerMode,
       signalConfirmations: paper.requiredObservations, signalThresholdBps: paper.thresholdBps,
       fatal: live.status === 'halted' ? live.lastReason : null,
       heartbeat: { at: heartbeatAt, state: live.busy ? 'managing' : 'waiting' }, lastAt: heartbeatAt,
       marginBalance: Number.isFinite(account?.availableMargin) ? { usdt: account.availableMargin, at: account.observedAt } : null,
     }], attempts, signals, updatedAt: now,
-    schedule: live.majorCycle && { kind: 'order-cycle', ...live.majorCycle },
   };
 }

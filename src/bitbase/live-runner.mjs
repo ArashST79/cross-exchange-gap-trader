@@ -1,23 +1,20 @@
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
-import { decideExit } from '../strategy.mjs';
+import { decideExit, HOLD_SKEW, EXIT_LATE_GAP_SHARE } from '../strategy.mjs';
 import { DurableJournal, readJournal } from '../live/journal.mjs';
 import { acquireLock } from '../live/lock.mjs';
 import { reconcileLimitEntry } from './entry-reconciliation.mjs';
 import { ENTRY_GAP_BPS } from '../live/jump-gap-entry.mjs';
-import { countGapOrder, prepareMajorEntryCycle } from '../live/major-entry-cycle.mjs';
 
 const feeRate = 0.0006;
 const now = () => Date.now();
 const fastExit = Object.freeze({ maxHoldMs: 60_000, gapGateMs: 10_000, gapBpsOverride: 15, gapBeforeWatch: true });
-const ordersPerMajor = 20;
 
-export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbase', clock = now, sleep = wait } = {}) {
-  const state = { status: 'off', orderId: null, lastReason: null, busy: false, lastAck: null,
-    majorCycle: prepareMajorEntryCycle(null, ordersPerMajor) };
+export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbase', clock = now, sleep = wait, stopPolicy = () => ({}), random = Math.random } = {}) {
+  const state = { status: 'off', orderId: null, lastReason: null, busy: false, lastAck: null };
   const path = join(directory, 'live-orders.jsonl');
-  let lock, journal, nextEntryAt = 0, nextMajorCheckAt = 0, draining = false, flattenOnDrain = false;
+  let lock, journal, nextEntryAt = 0, draining = false, flattenOnDrain = false;
 
   async function stop({ flatten = true } = {}) {
     draining = true;
@@ -42,7 +39,6 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
       const history = await readJournal(path);
       const lastTrade = history.events.findLast(row => row.event === 'entry_intent' || row.event === 'trade_terminal');
       if (history.truncatedTail || lastTrade?.event === 'entry_intent') throw Error('Previous Bitbase trade is unresolved');
-      state.majorCycle = prepareMajorEntryCycle(history.events.findLast(row => row.majorCycle)?.majorCycle, ordersPerMajor);
       const [account, positions] = await Promise.all([adapter.status(), adapter.positions()]);
       if (!/^[a-z0-9]+_usdt$/.test(account.symbol) || account.reconnecting || account.positions !== 0 ||
           account.openOrders !== 0 || positions.length !== 0 || !(account.availableMargin > 0) ||
@@ -75,8 +71,14 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
     }
     if (!confirmed) throw Error('Bitbase fill did not reconcile to an open position');
     const openedAt = clock();
+    const fast = random() < EXIT_LATE_GAP_SHARE;
+    const exitPolicy = fast ? fastExit : {
+      maxHoldMs: Math.round(300_000 + 900_000 * Math.pow(random(), HOLD_SKEW)),
+      gapGateMs: 10_000,
+    };
+    const { stopBps } = stopPolicy(symbol, openedAt);
     await journal.append({ event: 'exit_plan', orderId: fill.orderId, symbol,
-      policy: 'Fast exit', plannedHoldMs: fastExit.maxHoldMs });
+      policy: fast ? 'Fast exit' : 'Standard exit', plannedHoldMs: exitPolicy.maxHoldMs, stopBps });
     let nextPositionCheck = 0;
     while (true) {
       const elapsedMs = clock() - openedAt;
@@ -85,9 +87,9 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
       const decision = decideExit({ side: candidate.side, entryPrice: fill.fillPrice,
         quantity: fill.filled, entryFees: fill.fillPrice * fill.filled * feeRate, feeRate, exitPrice,
         lbankBid: venue?.bid, lbankAsk: venue?.ask, binanceBid: reference?.bid, binanceAsk: reference?.ask,
-        elapsedMs, ...fastExit });
+        elapsedMs, stopBps, ...exitPolicy });
       const reason = draining && flattenOnDrain ? 'operator_stop' :
-        decision?.reason === 'watch_50bps' ? null : decision?.reason;
+        decision?.watchBps != null ? null : decision?.reason;
       if (reason || clock() >= nextPositionCheck) {
         const positions = await adapter.positions(symbol);
         if (positions.length === 0) return 'manual_close';
@@ -109,11 +111,9 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
   }
 
   async function candidate(entry) {
-    const scheduled = entry.source === 'scheduled';
-    const timeInForce = scheduled ? 'GTC' : 'IOC';
-    const majorDue = (state.majorCycle.pending[0]?.at ?? Infinity) <= clock();
-    if (state.status !== 'live' || state.busy || draining || !entry.size || clock() < nextEntryAt ||
-        clock() - entry.at > 300 || !/^[a-z0-9]+_usdt$/.test(entry.symbol) || scheduled !== majorDue) return;
+    const timeInForce = 'IOC';
+    if (entry.source === 'scheduled' || state.status !== 'live' || state.busy || draining || !entry.size || clock() < nextEntryAt ||
+        clock() - entry.at > 300 || !/^[a-z0-9]+_usdt$/.test(entry.symbol)) return;
     state.busy = true;
     state.orderId = null;
     let intentWritten = false;
@@ -135,7 +135,7 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
       const { venue, reference } = quote(symbol);
       const buy = side === 'buy';
       const retainedGap = buy ? reference?.bid / price - 1 : price / reference?.ask - 1;
-      if (!venue || (!scheduled && !(retainedGap * 10_000 >= ENTRY_GAP_BPS - 1e-8)) ||
+      if (!venue || !(retainedGap * 10_000 >= ENTRY_GAP_BPS - 1e-8) ||
           (buy ? price < venue.ask : price > venue.bid)) {
         await journal.append({ event: 'trade_terminal', reason: 'entry_quote_changed' });
         return;
@@ -154,14 +154,9 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
       const acknowledgement = { symbol, orderId, ackAt, dispatchAt: dispatch, latencyMs: ackAt - dispatch,
         referencePriceAtAck: ackTrade?.price, referenceExchangeAtAck: ackTrade?.exchangeMs, wire };
       state.lastAck = acknowledgement;
-      const majorCycle = scheduled ? { ...state.majorCycle, pending: state.majorCycle.pending.slice(1) }
-        : countGapOrder(state.majorCycle, { event: 'order_ack', phase: 'open', random: false,
-          status: 'accepted', orderId, ackAt: { wallMs: ackAt } });
-      await journal.append({ event: 'entry_ack', ...acknowledgement, majorCycle });
-      state.majorCycle = majorCycle;
-      const cancelAt = dispatch + 1000;
+      await journal.append({ event: 'entry_ack', ...acknowledgement });
       const fill = await reconcileLimitEntry(adapter, { symbol, orderId, side, quantity: size.quantity,
-        cancelAfterMs: Math.max(0, cancelAt - clock()), nativeIoc: timeInForce === 'IOC' },
+        nativeIoc: true },
       { sleep, clock, journal: row => journal.append(row) });
       await journal.append({ event: 'entry_terminal', ...fill });
       const reason = fill.filled > 0 ? await managePosition(entry, fill) : 'entry_unfilled';
@@ -190,14 +185,5 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
     }
   }
 
-  async function checkMajor(makeCandidate) {
-    const time = clock();
-    if (state.status !== 'live' || state.busy || draining || time < nextEntryAt || time < nextMajorCheckAt ||
-        (state.majorCycle.pending[0]?.at ?? Infinity) > time) return;
-    nextMajorCheckAt = time + 5000;
-    const entry = makeCandidate();
-    if (entry) await candidate(entry);
-  }
-
-  return { state, start, stop, candidate, checkMajor };
+  return { state, start, stop, candidate };
 }

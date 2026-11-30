@@ -1,6 +1,5 @@
-// Production transport: page-signed requests from the logged-in LBank tab.
-// The supplied micro-handoff library is reused unchanged so payload signing and
-// serialization parity is preserved. Never log response bodies or credentials.
+// Production transport using the logged-in LBank session. Direct order
+// inserts sign in Node. Never log response bodies or credentials.
 //
 // CDP_HOST/CDP_PORT are read when ../../../.../cdp.mjs first loads, so the runner
 // sets them before dynamically importing this module.
@@ -9,6 +8,9 @@ const LIB = '../lbank/lbank-lib.mjs';
 const REQUEST_TIMEOUT_MS = Number(process.env.LIVE_REQUEST_TIMEOUT_MS ?? 8000);
 const ORDER_ACK_TIMEOUT_MS = 36_000;
 const ORDER_INSERT = '/cfd/cff/v1/SendOrderInsert';
+const ORDER_URL = 'https://uuapi.rerrkvifj.com' + ORDER_INSERT;
+const SESSION_REFRESH_MS = 2_000;
+const SESSION_MAX_AGE_MS = 5_000;
 // LBank rate-limits its query endpoints; a 250 ms reconcile poll alone is enough
 // to earn 429s. Query calls are spaced, order submission never is.
 const QUERY_MIN_GAP_MS = Number(process.env.LIVE_QUERY_MIN_GAP_MS ?? 130);
@@ -16,11 +18,65 @@ let lastQueryAt = 0;
 
 export async function createLbankTransport({
   library, requestTimeoutMs = REQUEST_TIMEOUT_MS, orderAckTimeoutMs = ORDER_ACK_TIMEOUT_MS,
+  directOrders = process.env.LBANK_DIRECT_ORDERS === '1', fetchOrder = fetch,
 } = {}) {
   const lib = library ?? await import(new URL(LIB, import.meta.url).href);
+  let signingSession;
+  let sessionReadAt = -Infinity;
+  let sessionRefresh;
+  let refreshTimer;
+
+  async function refreshSigningSession() {
+    if (!sessionRefresh) {
+      sessionRefresh = Promise.resolve().then(() => lib.readSigningSession()).then(session => {
+        signingSession = session;
+        sessionReadAt = performance.now();
+      }).catch(error => {
+        signingSession = undefined;
+        throw error;
+      }).finally(() => { sessionRefresh = undefined; });
+    }
+    await sessionRefresh;
+  }
+
+  async function sendDirectOrder(body, signal) {
+    const started = performance.now();
+    if (!signingSession || started - sessionReadAt >= SESSION_MAX_AGE_MS) {
+      await refreshSigningSession();
+    }
+    signal.throwIfAborted();
+    const { headers, userAgent, origin } = lib.signSessionRequest(signingSession, ORDER_INSERT, 'POST');
+    const sending = performance.now();
+    const response = await fetchOrder(ORDER_URL, {
+      method: 'POST', headers: { ...headers, 'User-Agent': userAgent, Origin: origin },
+      body: JSON.stringify(body), signal, redirect: 'error',
+    });
+    const headersAt = performance.now();
+    const text = await response.text();
+    const finished = performance.now();
+    return { status: response.status, body: text, timing: {
+      auth_sign_ms: sending - started,
+      fetch_started_wall_ms: performance.timeOrigin + sending,
+      fetch_to_headers_ms: headersAt - sending,
+      response_body_ms: finished - headersAt,
+      node_total_ms: finished - started,
+    } };
+  }
+
   return {
-    async warm() { await lib.warmPage(); },
-    async close() { try { await lib.closePage(); } catch { /* closing is best effort */ } },
+    async warm() {
+      await lib.warmPage();
+      if (!directOrders || refreshTimer) return;
+      try { await refreshSigningSession(); } catch { /* a later refresh can recover */ }
+      refreshTimer = setInterval(() => { void refreshSigningSession().catch(() => {}); }, SESSION_REFRESH_MS);
+      refreshTimer.unref();
+    },
+    async close() {
+      clearInterval(refreshTimer);
+      refreshTimer = undefined;
+      signingSession = undefined;
+      try { await lib.closePage(); } catch { /* closing is best effort */ }
+    },
     async marginBalance() {
       // Read the margin balance from the page's own margin panel. No account
       // mutation and no order endpoint. Returns null if the panel is absent.
@@ -40,7 +96,9 @@ export async function createLbankTransport({
       const isQuery = String(path).startsWith('/cfd/query/');
       // Keep the original submission alive through the CDP command deadline.
       // Without its reply, there is no verified venue ID to cancel.
-      const timeoutMs = method === 'POST' && path === ORDER_INSERT ? orderAckTimeoutMs : requestTimeoutMs;
+      const isOrder = method === 'POST' && path === ORDER_INSERT;
+      const useDirect = directOrders && isOrder;
+      const timeoutMs = isOrder ? orderAckTimeoutMs : requestTimeoutMs;
       // Read-only queries retry; a submitted order never does, because a retry
       // could duplicate an order whose first attempt actually reached the venue.
       const maxAttempts = isQuery ? 4 : 1;
@@ -60,11 +118,16 @@ export async function createLbankTransport({
         // silently while an order was still in flight.
         let timer = null;
         let response = null;
+        const abort = useDirect ? new AbortController() : null;
         try {
           response = await Promise.race([
-            lib.pageApi(path, method, body),
+            useDirect ? sendDirectOrder(body, abort.signal) : lib.pageApi(path, method, body),
             new Promise((_, reject) => {
-              timer = setTimeout(() => reject(new Error('transport_request_timeout')), timeoutMs);
+              timer = setTimeout(() => {
+                const error = new Error('transport_request_timeout');
+                reject(error);
+                abort?.abort(error);
+              }, timeoutMs);
             }),
           ]);
         } catch (error) {
@@ -80,7 +143,7 @@ export async function createLbankTransport({
             const retryable = response.status === 429 || response.status >= 500 ||
               (Number(parsed.code) === 429);
             if (!retryable || attempt === maxAttempts) {
-              const network = lib.takeNetworkTiming(path.split('?')[0], method, response.timing?.fetch_started_wall_ms);
+              const network = useDirect ? null : lib.takeNetworkTiming(path.split('?')[0], method, response.timing?.fetch_started_wall_ms);
               return {
                 status: response.status,
                 code: parsed.code,

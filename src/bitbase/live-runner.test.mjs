@@ -37,7 +37,7 @@ async function fixture(t, { loseAck = false, majorCycle = null, referenceBid = 1
     venue: { bid: open ? 98 : 99.9, ask: 100 }, reference: { bid: referenceBid, ask: referenceBid + 0.1 },
   });
   const runner = createBitbaseLive(adapter, quote, {
-    directory, clock: () => at, sleep: async ms => { at += ms; },
+    directory, random: () => 0, clock: () => at, sleep: async ms => { at += ms; },
   });
   t.after(async () => { await runner.stop(); await rm(directory, { recursive: true, force: true }); });
   await runner.start();
@@ -65,26 +65,12 @@ test('lost acknowledgement halts, never resubmits and blocks restart', async t =
   await assert.rejects(f.runner.start(), /previous bitbase trade is unresolved/i);
 });
 
-test('the twentieth accepted Bitbase gap order queues a major entry', async t => {
-  const f = await fixture(t, { majorCycle: { ordersPerMajor: 20, count: 19, pending: [] } });
-  await f.runner.candidate(f.entry);
-  const cycle = f.runner.state.majorCycle;
-  assert.equal(cycle.ordersPerMajor, 20);
-  assert.equal(cycle.count, 0);
-  assert.equal(cycle.pending.length, 1);
-  assert.ok(cycle.pending[0].at - cycle.pending[0].after >= 120_000);
-  assert.ok(cycle.pending[0].at - cycle.pending[0].after <= 240_000);
-  const ack = (await f.journal()).trimEnd().split('\n').map(JSON.parse).find(row => row.event === 'entry_ack');
-  assert.deepEqual(ack.majorCycle, cycle);
-});
-
-test('a due major entry executes without a gap and does not count towards another major', async t => {
-  const f = await fixture(t, { referenceBid: 100.01,
-    majorCycle: { ordersPerMajor: 20, count: 2, pending: [{ after: 700_000, at: 900_000 }] } });
-  await f.runner.candidate(f.entry);
+test('old scheduled trades cannot run or block an ordinary gap IOC', async t => {
+  const f = await fixture(t, { majorCycle: { ordersPerMajor: 10, count: 0,
+    pending: [{ after: 700_000, at: 900_000 }] } });
+  await f.runner.candidate({ ...f.entry, source: 'scheduled' });
   assert.equal(f.stats().sent, 0);
-  await f.runner.checkMajor(() => ({ ...f.entry, source: 'scheduled' }));
-  assert.equal(f.stats().sent, 1);
-  assert.equal(f.stats().cancels, 1);
-  assert.deepEqual(f.runner.state.majorCycle, { ordersPerMajor: 20, count: 2, pending: [] });
+  await f.runner.candidate(f.entry);
+  assert.deepEqual(f.stats(), { sent: 1, cancels: 0, closed: 1, open: false });
+  assert.equal(f.runner.state.majorCycle, undefined);
 });

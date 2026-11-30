@@ -1,0 +1,299 @@
+{
+  "kind": "bitbase_conformance_snapshot",
+  "capturedAt": "2026-11-27T08:50:00+09:00",
+  "note": "Hand-written from observed responses on the user's own account by explicit authorization. No account IDs, order IDs, tokens or balances beyond the order/API fields listed are included.",
+  "environment": {
+    "origin": "https://www.bitbase.com",
+    "page": "/futures/trade/btc_usdt",
+    "demoHosts": {
+      "demo.bitbase.com": "NXDOMAIN",
+      "testnet.bitbase.com": "NXDOMAIN"
+    }
+  },
+  "auth": {
+    "model": "bearer token, no per-request signature observed",
+    "tokenSources": [
+      "sessionStorage.token",
+      "cookie token",
+      "cookie refreshToken"
+    ],
+    "headers": [
+      "authorization: Bearer <accessToken>",
+      "token: <accessToken>",
+      "lang",
+      "api-version",
+      "client-code",
+      "client-device-name",
+      "visitor-id",
+      "device",
+      "trace-ts",
+      "session-id",
+      "client-id"
+    ],
+    "refresh": {
+      "path": "/uaapi/uaa/authorize/token/refresh",
+      "method": "POST",
+      "body": {}
+    },
+    "expiry": {
+      "observed": "401 -> interceptor refreshes once and replays the request",
+      "webSocket": "unverified"
+    }
+  },
+  "symbols": {
+    "catalog": {
+      "path": "/fapi/market/v3/public/symbol/list",
+      "countObserved": 850,
+      "tradeableObserved": 511
+    },
+    "btc_usdt": {
+      "contractSize": 0.0001,
+      "minQty": 1,
+      "minNotional": 5,
+      "tickSize": 0.1,
+      "pricePrecision": 1,
+      "quantityPrecision": 0,
+      "orderTypes": [
+        "LIMIT",
+        "MARKET"
+      ],
+      "timeInForce": [
+        "GTC",
+        "FOK",
+        "IOC",
+        "GTX"
+      ],
+      "positionTypes": [
+        "CROSSED",
+        "ISOLATED"
+      ],
+      "initLeverage": 20,
+      "makerFee": 0.0002,
+      "takerFee": 0.0006,
+      "maxOpenOrders": 200
+    },
+    "bnb_usdt": {
+      "contractSize": 0.001,
+      "minQty": 1,
+      "minNotional": 1,
+      "tickSize": 0.01
+    }
+  },
+  "market": {
+    "depthRow": [
+      [
+        "60490.0",
+        "5"
+      ],
+      [
+        "60490.1",
+        "9"
+      ]
+    ],
+    "depthSides": "b = bids, a = asks, u = update id, per-level [price, contracts]",
+    "ticker": {
+      "t": 1795736996715,
+      "s": "btc_usdt",
+      "c": "60465.7",
+      "h": "61603.3",
+      "l": "59889.3",
+      "a": "54828550",
+      "v": "332493096.17531",
+      "o": "60314.1",
+      "r": "0.0025"
+    },
+    "tickerUnits": "h/l/c/o are prices; a and v are in quote currency (USDT) in the v1 ticker",
+    "deal": {
+      "t": 1795736996715,
+      "s": "btc_usdt",
+      "p": "60465.7",
+      "a": "3",
+      "m": "BID"
+    }
+  },
+  "order": {
+    "createBody": {
+      "symbol": "btc_usdt",
+      "origQty": 1,
+      "price": "60426.6",
+      "orderType": "LIMIT",
+      "timeInForce": "GTC",
+      "orderSide": "BUY",
+      "positionSide": "LONG"
+    },
+    "reduceOnly": "same create with closePosition: true and MARKET orderType, timeInForce IOC",
+    "cancelBody": {
+      "symbol": "btc_usdt",
+      "orderId": "000000000000000001"
+    },
+    "orderRow": {
+      "clientOrderId": null,
+      "state": "FILLED",
+      "executedQty": "2",
+      "avgPrice": "60458.9",
+      "price": "0",
+      "fee": "0.00725506",
+      "closePosition": true,
+      "timeInForce": "IOC",
+      "positionType": "CROSSED",
+      "leverage": 20,
+      "closeProfit": "0.00072"
+    },
+    "fillRow": {
+      "quantity": "2",
+      "price": "60458.9",
+      "fee": "0.00725506",
+      "feeCoin": "usdt",
+      "takerMaker": "TAKER",
+      "contractSize": 0.0001
+    }
+  },
+  "websocket": {
+    "urlPattern": "wss://<stream-host>/public?type=MARKET|SYMBOL|USER",
+    "subscribe": {
+      "method": "subscribe",
+      "params": [
+        "tickers"
+      ]
+    },
+    "heartbeat": "client sends the text frame 'ping' every 5s; server replies 'pong'",
+    "publicFrames": [
+      {
+        "topic": "trade",
+        "data": {
+          "s": "btc_usdt",
+          "p": "60465.7",
+          "a": "3",
+          "m": "BID",
+          "t": 1795736996715
+        }
+      },
+      {
+        "topic": "depth_update",
+        "data": {
+          "s": "btc_usdt",
+          "pu": 1795695240000,
+          "fu": 1795695240000,
+          "u": 1795695240904,
+          "a": [],
+          "b": [],
+          "t": 1795695240904
+        }
+      },
+      {
+        "topic": "index_price",
+        "data": {
+          "s": "btc_usdt",
+          "p": "60473.5",
+          "t": 1795736997100
+        }
+      },
+      {
+        "topic": "mark_price",
+        "data": {
+          "s": "btc_usdt",
+          "p": "60473.5",
+          "t": 1795736997100
+        }
+      }
+    ],
+    "privateChannel": {
+      "status": "verified_2026-11-27",
+      "topics": [
+        "order",
+        "balance",
+        "position"
+      ],
+      "subscribe": {
+        "method": "subscribe",
+        "params": [
+          "order@<listenKey>"
+        ],
+        "listenKeyFrom": "/fapi/user/v1/user/listen-key"
+      },
+      "orderFrame": {
+        "topic": "order",
+        "event": "order",
+        "data": {
+          "symbol": "btc_usdt",
+          "orderId": "<id>",
+          "origQty": "1",
+          "price": "60502.6",
+          "executedQty": "0",
+          "orderSide": "BUY",
+          "timeInForce": "GTC",
+          "positionSide": "LONG",
+          "marginFrozen": "0.30614316",
+          "sourceType": "DEFAULT",
+          "type": "ORDER",
+          "state": "NEW",
+          "createdTime": 0,
+          "updatedTime": 0,
+          "leverage": 20,
+          "positionType": "CROSSED",
+          "orderType": "LIMIT",
+          "version": 0
+        }
+      },
+      "balanceFrame": {
+        "topic": "balance",
+        "data": {
+          "coin": "usdt",
+          "walletBalance": "<num>",
+          "openOrderMarginFrozen": "<num>",
+          "availableBalance": "<num>"
+        }
+      },
+      "positionFrame": {
+        "topic": "position",
+        "data": {
+          "symbol": "btc_usdt",
+          "positionType": "CROSSED",
+          "positionSide": "LONG",
+          "positionSize": "0",
+          "openOrderSize": "1",
+          "entryPrice": "0",
+          "leverage": 20,
+          "version": 0
+        }
+      },
+      "notes": [
+        "version increases per state change; ignore non-increasing versions",
+        "no avgPrice on order pushes",
+        "flat positions are pushed too"
+      ]
+    }
+  },
+  "errors": {
+    "cancelWithoutSymbol": "client-side 'invalid order' (requires symbol)",
+    "unknownSymbol": "'Invalid symbol'",
+    "note": "venue error envelope is { returnCode, msgInfo, error, result }; the page maps returnCode 0 -> success"
+  },
+  "rateLimit": {
+    "headers": [
+      "x-ratelimit-requested-tokens",
+      "x-ratelimit-burst-capacity",
+      "x-ratelimit-replenish-rate",
+      "x-ratelimit-remaining"
+    ],
+    "observed": {
+      "burstCapacity": 10000,
+      "replenishRate": 10000,
+      "remainingAfterBurst": 9998
+    }
+  },
+  "timings": {
+    "socketOrderPushMs": 452,
+    "socketBalancePushMs": 499,
+    "socketCanceledPushAfterCancelMs": 100,
+    "restDetailCanceledLagMs": "600-700"
+  },
+  "ioc": {
+    "verifiedAt": "2026-11-27",
+    "neverRests": true,
+    "cancelledLatencyMs": "285-330",
+    "nonMarketableIoc": "CANCELED exec 0",
+    "marketableIoc": "FILLED taker",
+    "marketClose": "closePosition true, reports openPrice + closeProfit"
+  }
+}

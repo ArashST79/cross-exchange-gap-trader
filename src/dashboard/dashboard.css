@@ -49,15 +49,14 @@ h2 { font-size: 16px; letter-spacing: -.015em; }
 .entry-hours { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .daily-hours { padding: 16px; margin: 16px 0; }
 .daily-hours summary { cursor: pointer; font-weight: 600; }
-.daily-hours p, .daily-hours form > label, .daily-hours-preview { display: block; margin: 12px 0; line-height: 1.6; }
-.daily-hours-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 12px 0; }
-.daily-hours input { font: inherit; color: var(--ink); border: 1px solid var(--line); border-radius: 7px; background: #172320; padding: 7px; }
-.daily-hours-preview { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 3px; }
-.daily-hours-preview span { height: 32px; border-radius: 3px; text-align: center; font-size: 11px; line-height: 32px; color: #fff; }
+.daily-hours p, .daily-hours > label { display: block; margin: 12px 0; }
+.daily-hours-preview { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 4px; margin-top: 12px; }
+.daily-hours-preview button { min-height: 36px; padding: 0; font-size: 12px; color: #fff; }
+.daily-hours-preview button[aria-pressed="true"] { background: #237d5c; }
+.daily-hours-preview button[aria-pressed="mixed"] { background: #63542e; }
 #dailyHoursMessage { color: var(--amber); }
-body[data-trading-venue="Bitbase"] #dailyHoursPanel { display: none; }
 @media (max-width: 650px) { .daily-hours-preview { grid-template-columns: repeat(12, minmax(0, 1fr)); } }
-#lbankGap { width: 6rem; font: inherit; }
+#lbankGap, #lbankEntryPriceWeight { width: 6rem; font: inherit; }
 .badge i, .legend i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
 .muted, .toolbar, .panel-head p, .note, footer, .legend { color: var(--muted); font-size: 12px; }
 .toolbar { gap: 14px; flex-wrap: wrap; margin-bottom: 15px; }
@@ -184,3 +183,15 @@ footer { padding: 9px 15px; min-height: 41px; }
 .attempt-overview-scroll{overflow:auto;margin:14px 0}.attempt-overview th{color:#91b9aa}.attempt-prices{padding-top:12px;margin-top:14px;border-top:1px solid #36564d}.attempt-prices h4{font-size:13px}
 
 .tape-baseline{background:#38341e!important}.baseline{color:#edcf82}
+
+body[data-trading-venue="Bitbase"] :is(#dailyHoursPanel, #hoursActive, #hoursIdle) { display: none; }
+#experimentPanel { padding: 22px; }
+#experimentPanel h2 { font-size: 20px; margin: 0 0 10px; }
+#experimentPanel p { margin: 10px 0; line-height: 1.5; }
+#experimentForm { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 20px 0; }
+#experimentForm label { display: flex; flex-direction: column; gap: 8px; }
+#experimentForm label:first-child { grid-column: 1 / -1; flex-direction: row; align-items: center; }
+#experimentForm select { width: 100%; min-width: 0; }
+#saveExperiment { justify-self: start; grid-column: 1 / -1; }
+#experimentSaved, #hunterStatus { font-size: 14px; }
+@media (max-width: 640px) { #experimentForm { grid-template-columns: 1fr; } }

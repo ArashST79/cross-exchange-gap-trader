@@ -31,6 +31,12 @@ test('daily schedule API validates, persists, clears overrides and never starts 
   try {
     await start();
     assert.equal((await get()).customEntrySchedule, false);
+    assert.equal((await get()).entryPriceWeight, 40);
+    assert.equal((await post('set-entry-price-weight')).status, 400);
+    assert.equal((await post('set-entry-price-weight', undefined, { 'X-LBank-Entry-Price-Weight': '101' })).status, 400);
+    assert.equal((await post('set-entry-price-weight', undefined, { 'X-LBank-Entry-Price-Weight': '0' })).status, 200);
+    assert.equal((await get()).entryPriceWeight, 0);
+    assert.equal((await post('set-entry-price-weight', undefined, { 'X-LBank-Entry-Price-Weight': '70' })).status, 200);
     const schedule = { version: 1, timeZone: 'UTC', ranges: [{ start: '09:00', end: '18:00', mode: 'semi-active' }] };
     assert.equal((await post('set-entry-schedule', schedule, { Origin: 'http://other.example' })).status, 403);
     assert.equal((await post('set-entry-schedule', schedule)).status, 200);
@@ -54,6 +60,21 @@ test('daily schedule API validates, persists, clears overrides and never starts 
     assert.equal(restarted.entrySchedule.active, false);
     assert.equal(restarted.entrySchedule.overridden, false);
     assert.equal(restarted.canStart, true);
+    assert.equal(restarted.entryPriceWeight, 70);
     assert.equal((await fetch(origin + '/daily-entry-schedule.js')).status, 200);
+    const profile = {version:1,enabled:true,tradingMode:'B',hunterVariation:3};
+    assert.equal((await post('set-experiment-profile',profile,{Origin:'http://other.example'})).status,403);
+    assert.equal((await post('set-experiment-profile',{...profile,tradingMode:'unknown'})).status,400);
+    assert.equal((await post('set-experiment-profile',profile)).status,200);
+    assert.deepEqual((await get()).experimentProfile,profile);
+    assert.equal((await get()).canStop,false);
+    assert.equal((await post('hours-active')).status,409);
+    assert.equal((await post('set-entry-schedule',schedule)).status,409);
+    await stop(); await start();
+    assert.deepEqual((await get()).experimentProfile,profile);
+    assert.equal((await get()).canStop,false);
+    assert.equal((await post('set-experiment-profile',{...profile,enabled:false})).status,200);
+    assert.equal((await post('set-entry-schedule',schedule)).status,200);
+
   } finally { if (child) await stop(); await rm(runtime, { recursive: true, force: true }); }
 });

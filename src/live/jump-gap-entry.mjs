@@ -1,3 +1,19 @@
+import { readFile } from 'node:fs/promises';
+
+export const entryPriceWeightFile = 'entry-price-weight.json';
+export const validEntryPriceWeight = value => Number.isInteger(value) && value >= 0 && value <= 100;
+
+export async function readEntryPriceWeight(path) {
+  try {
+    const value = JSON.parse(await readFile(path, 'utf8'));
+    if (!validEntryPriceWeight(value)) throw Error('Invalid entry price weight');
+    return value;
+  } catch (error) {
+    if (error.code === 'ENOENT') return 40;
+    throw error;
+  }
+}
+
 export const ENTRY_GAP_BPS=30;
 export function jumpGapEntry(signal,quote,rules,referenceShare){
  const lb=quote?.lbank,bb=quote?.binanceBook,buy=signal.side==='buy';

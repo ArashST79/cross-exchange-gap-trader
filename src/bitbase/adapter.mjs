@@ -1,11 +1,35 @@
-import { CDP } from '../lbank/cdp.mjs';
-import { createSession } from '../lbank/session.mjs';
+import { connectBitbase } from './cdp-session.mjs';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { traceOrderLatency } from './order-latency.mjs';
 import { entryMarginPlan, entryMarginPolicy } from '../live/entry-margin.mjs';
 import { createOrderUpdates } from './order-updates.mjs';
 const symbolPattern = /^[a-z0-9]+_usdt$/;
+
+// Browser session: connect() attaches a child debugger session on the existing
+// tab. Plain page-target attachment tests fine on a fresh tab, but hangs on this
+// long-lived trading tab (see docs/bitbase.md).
+const createSession = ({ onConnect } = {}) => {
+  let current = null, connecting = null;
+  return {
+    async run(fn) {
+      if (!current || !current.connected) {
+        connecting ??= connectBitbase().then(async cdp => {
+          try {
+            await onConnect?.(cdp);
+            return cdp;
+          } catch (error) {
+            cdp.close();
+            throw error;
+          }
+        }).finally(() => { connecting = null; });
+        current = await connecting;
+      }
+      return fn(current);
+    },
+    close() { try { current?.close(); } catch {} current = null; },
+  };
+};
 
 // Quantity is in whole venue contracts. Round down so the selected budget is a cap.
 export function sizeEntry({ availableMargin, leverage, price, contractSize, minQty, minNotional, maxNotional,
@@ -26,25 +50,17 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw Error('Invalid Bitbase CDP port');
   const orderUpdates = createOrderUpdates();
   const session = browserSession ?? createSession({
-    discover: async () => {
-      const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) });
-      if (!response.ok) throw Error('Chrome discovery failed');
-      const targets = await response.json();
-      const tab = targets.find(target => target.type === 'page' &&
-        target.url?.startsWith('https://www.bitbase.com/futures/trade/') && target.webSocketDebuggerUrl);
-      if (!tab) throw Error('No Bitbase futures tab found');
-      return tab;
-    },
-    connect: target => new CDP(target.webSocketDebuggerUrl).connect(),
     onConnect: async cdp => {
       cdp.on('Network.webSocketFrameReceived', orderUpdates.receive);
       await cdp.send('Network.enable', { maxPostDataSize: 4096 });
     },
   });
 
-  async function inPage(code, args = {}) {
+  // Read-only retry policy: a timed-out evaluation is retried ONCE after
+  // re-attaching a fresh debugger session. Order submission never sets retry.
+  async function inPage(code, args = {}, { retry = true, beforeEval } = {}) {
     // Use Bitbase's own client in the tab. Session credentials never leave it.
-    return session.run(cdp => cdp.eval(`(async () => {
+    const expression = `(async () => {
       if (location.origin !== 'https://www.bitbase.com' || !location.pathname.startsWith('/futures/trade/'))
         throw Error('Bitbase futures tab changed');
       const args = ${JSON.stringify(args)};
@@ -56,7 +72,20 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
           paths?.POSITION_CLOSE_ALL !== '/user/v1/position/close-all')
         throw Error('Bitbase client unavailable');
       ${code}
-    })()`));
+    })()`;
+    try {
+      return await session.run(cdp => {
+        beforeEval?.(cdp);
+        return cdp.eval(expression);
+      });
+    } catch (error) {
+      // A wedged debugger session throws cdp_timeout without the page running
+      // anything. Reattach and replay only read-only calls.
+      if (!retry || !/cdp_timeout|cdp_disconnected|not_connected/.test(String(error?.message))) throw error;
+      const reattached = await session.run(cdp => cdp.reattach?.()).catch(() => false);
+      if (!reattached) throw error;
+      return session.run(cdp => cdp.eval(expression));
+    }
   }
 
   return {
@@ -85,28 +114,31 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
         return { s: row.s, u: row.u, a: row.a, b: row.b };
       `, { symbol });
     },
+    // Verified via API, not the DOM: /order/list keeps terminal rows, so the
+    // open count filters on state; leverage comes from the symbol's own setting.
     status: () => inPage(`
-      const lines = document.body.innerText.split('\\n').map(line => line.trim());
-      const availableIndex = lines.indexOf('Available');
-      const availableText = availableIndex < 0 ? '' : lines[availableIndex + 1] ?? '';
-      const match = availableText.match(/^([\\d,.]+)\\s*USDT$/);
-      const leverageButton = [...document.querySelectorAll('button[class*="orderForm_btn-control"]')]
-        .find(button => button.offsetWidth && /^\\d+X$/i.test(button.innerText.trim()));
+      const tabSymbol = location.pathname.split('/').at(-1);
+      const open = await client.get('/fapi/trade/v1/order/list', { params: { symbol: tabSymbol, page: 1, size: 100 } });
+      const balance = await client.get('/fapi/user/v1/compat/balance/list');
+      const active = await client.get('/fapi/user/v1/position/list/active');
+      const lev = await client.get('/fapi/user/v1/position/leverage/list').catch(() => []);
+      const usdt = Array.isArray(balance) ? balance.find(b => String(b.coin).toLowerCase() === 'usdt') : null;
+      const rows = Array.isArray(open?.items) ? open.items : [];
+      const setting = (Array.isArray(lev) ? lev : []).find(r => r.symbol === tabSymbol);
       return {
-        symbol: location.pathname.split('/').at(-1),
-        availableMargin: match ? Number(match[1].replaceAll(',', '')) : null,
-        leverage: leverageButton ? Number.parseInt(leverageButton.innerText, 10) : null,
-        positions: Number(lines.find(line => /^Position \\(\\d+\\)$/.test(line))?.match(/\\d+/)?.[0] ?? NaN),
-        openOrders: Number(lines.find(line => /^Open Orders\\(\\d+\\)$/.test(line))?.match(/\\d+/)?.[0] ?? NaN),
-        reconnecting: lines.includes('Reconnecting...'),
+        symbol: tabSymbol,
+        availableMargin: usdt ? Number(usdt.walletBalance) - Number(usdt.openOrderMarginFrozen || 0) : null,
+        leverage: setting ? Number(setting.leverage) : null,
+        positions: Array.isArray(active) ? active.length : NaN,
+        openOrders: rows.filter(r => ['NEW', 'PARTIALLY_FILLED'].includes(r.state)).length,
+        reconnecting: false,
       };
     `),
     markets: () => inPage(`
-      const response = await fetch('/fapi/market/v2/public/symbol/list', { credentials: 'omit' });
-      const data = await response.json();
-      if (!response.ok || data.returnCode !== 0 || !Array.isArray(data.result?.symbols))
-        throw Error('Bitbase symbol catalog unavailable');
-      return data.result.symbols.filter(row => /^[a-z0-9]+_usdt$/.test(row.symbol)).map(row => ({
+      const data = await client.get(paths.SYMBOL_CONFIG_LIST.replace('/market/', '/market/'));
+      const symbols = Array.isArray(data) ? data : data?.symbols;
+      if (!Array.isArray(symbols)) throw Error('Bitbase symbol catalog unavailable');
+      return symbols.filter(row => /^[a-z0-9]+_usdt$/.test(row.symbol)).map(row => ({
         symbol: row.symbol, contractSize: Number(row.contractSize), minQty: Number(row.minQty),
         minNotional: Number(row.minNotional), maxNotional: Number(row.maxNotional),
         priceTick: Number(row.minStepPrice), tradeSwitch: row.tradeSwitch, state: row.state,
@@ -125,8 +157,7 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
           !Number.isFinite(expiresAt) || !['GTC', 'IOC'].includes(timeInForce))
         throw Error('Invalid Bitbase limit entry');
       const attempt = randomUUID();
-      const trace = typeof recordTiming === 'function' ? await session.run(cdp =>
-        traceOrderLatency(cdp, { symbol, side, price, quantity })).catch(() => null) : null;
+      let trace;
       try {
         return await inPage(`
         const { leverage, requiredMargin, expiresAt, attempt, marginPolicy, ...order } = args;
@@ -153,7 +184,12 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
         return result;
         `, { symbol, origQty: quantity, price: String(price), orderType: 'LIMIT', timeInForce,
           orderSide: side === 'long' ? 'BUY' : 'SELL', positionSide: side.toUpperCase(),
-          leverage, requiredMargin, expiresAt, attempt, marginPolicy: entryMarginPolicy });
+          leverage, requiredMargin, expiresAt, attempt, marginPolicy: entryMarginPolicy }, {
+          retry: false,
+          beforeEval: typeof recordTiming === 'function' ? cdp => {
+            trace = traceOrderLatency(cdp, { symbol, side, price, quantity });
+          } : undefined,
+        });
       } catch (error) {
         // A lost DevTools reply does not justify submitting again. Read the
         // exact attempt's result from the original page when it becomes usable.
@@ -176,7 +212,7 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
     },
     async cancel(orderId) {
       if (typeof orderId !== 'string' || !/^\d+$/.test(orderId)) throw Error('Invalid Bitbase order ID');
-      return inPage('await client.post(paths.ORDER_CANCEL, args); return true;', { orderId });
+      return inPage('await client.post(paths.ORDER_CANCEL, args); return true;', { orderId }, { retry: false });
     },
     async orderDetail(symbol, orderId) {
       if (!symbolPattern.test(symbol) || typeof orderId !== 'string' || !/^\d+$/.test(orderId))
@@ -231,7 +267,7 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
         const acknowledged = await client.post(paths.POSITION_CLOSE_ALL, { symbol: args.symbol });
         if (acknowledged !== true) throw Error('Bitbase close acknowledgement unavailable');
         return 'acknowledged';
-      `, { symbol, side, quantity });
+      `, { symbol, side, quantity }, { retry: false });
     },
   };
 }

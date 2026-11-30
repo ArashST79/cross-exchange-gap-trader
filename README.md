@@ -21,19 +21,9 @@ Setup automatically handles Node.js, `.env`, Chrome's listening port, and the da
 
 ### Choose daily trading hours
 
-Open **Daily trading schedule** in the LBank dashboard. Choose the timezone, add ranges with **From**, **To**, and **Mode**, then click **Save schedule & follow**.
+Open **Daily trading schedule** in the LBank dashboard and click any numbered hour to switch it between active and idle. Green hours allow new entries. A partially active hour is marked separately, and clicking it makes the entire hour active. Hours follow the selected timezone, including daylight-saving changes.
 
-| Mode | New-entry pattern, starting at the range's beginning |
-| --- | --- |
-| Active | 2 hours active, then 1 hour inactive, repeating |
-| Semi-active | 1 hour active, then 2 hours inactive, repeating |
-| Inactive | No new entries throughout the range |
-
-For example, **09:00–18:00 Semi-active** allows new entries only at **09:00–10:00, 12:00–13:00, and 15:00–16:00**: hours 1, 4 and 7 of that range. The green preview shows the exact entry windows before you save.
-
-Ranges may start at any minute and cross midnight. Equal start and end means a full 24 hours. Ranges cannot overlap; uncovered times are inactive. Each range restarts its own cycle, following the selected local clock, including daylight-saving changes. Existing Toronto hours remain unchanged until you save.
-
-You can save while the bot is stopped or ready. Saving persists the schedule, clears temporary Active/Idle overrides, and applies it to a ready runner after acknowledgement. It does **not** start trading. Both gap and major entries follow the schedule; existing orders and open positions continue to be managed during inactive hours. **Active now**, **Idle now**, and **Follow schedule** still provide temporary overrides. If a schedule has no upcoming change, a manual override expires after 24 hours.
+Changes save immediately while the bot is stopped or ready and clear temporary Active/Idle overrides. Both gap and major entries follow the saved schedule. Existing orders and open positions continue to be managed during idle hours. **Active now**, **Idle now**, and **Follow schedule** still provide temporary overrides.
 
 Saved hours live in `journals/lbank-cycle/entry-hours-schedule.json` (or your configured runtime directory) and survive restarts. To load this feature into an already-running older version, first use the dashboard's **Stop** control and wait for it to finish, then relaunch the updated dashboard. Do not launch a second bot for the same account.
 
@@ -88,6 +78,8 @@ This is a historical snapshot, not a live feed or complete exchange history. Fil
 | [LBank cycle runner and historical notes](docs/lbank-cycle.md) | Setup, fixed baseline, pricing formulas, cycle timing, cancel ACK retries, exits, rotation, recordings, tests and limitations |
 | [Findings and research backlog](docs/findings-and-research.md) | Measured book cadence and pauses, interpretation limits, strategy rationale, unresolved matching-clock hypothesis and prioritized experiments |
 | [LBank adapter](docs/lbank.md) | Public paper simulator and older guarded live micro-test |
+| [Bitbase adapter](docs/bitbase.md) | Browser transport, verified order semantics, LBank comparison, read-only probe and open questions |
+| [Bitbase adapter](docs/bitbase.md) | Browser transport, verified order semantics, LBank comparison, probe and open questions |
 | [Bitunix strategy](docs/strategy.md) | Existing Bitunix gap execution, scheduled entries and accounting |
 | [Setup](docs/setup.md) | Node, browser transport and optional OpenClaw/DeepSeek setup |
 | [Adapters](docs/adapters.md) | Feed/broker contracts and extending the framework |

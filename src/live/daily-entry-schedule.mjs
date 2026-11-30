@@ -48,3 +48,22 @@ export const defaultDailySchedule = () => ({ version: 1, timeZone: 'America/Toro
   { start: '20:00', end: '21:00', mode: 'active' },
   { start: '22:00', end: '23:00', mode: 'active' },
 ] });
+
+export function toggleDailyHour(schedule, hour) {
+  const minutes = dailyMinuteStates(schedule).map(state => state.active);
+  const startOfHour = hour * 60;
+  const endOfHour = startOfHour + 60;
+  minutes.fill(!minutes.slice(startOfHour, endOfHour).every(Boolean), startOfHour, endOfHour);
+  const label = minute => [Math.floor(minute % 1440 / 60), minute % 60]
+    .map(part => String(part).padStart(2, '0')).join(':');
+  const ranges = [];
+  for (let start = 0; start < minutes.length;) {
+    if (!minutes[start]) { start++; continue; }
+    let end = start + 1;
+    // Split long runs before the Active range's hourly cycle switches off.
+    while (end < minutes.length && end - start < 120 && minutes[end]) end++;
+    ranges.push({ start: label(start), end: label(end), mode: 'active' });
+    start = end;
+  }
+  return validateDailySchedule({ version: 1, timeZone: schedule.timeZone, ranges });
+}

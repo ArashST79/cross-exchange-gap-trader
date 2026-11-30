@@ -11,7 +11,8 @@ export async function findPage(match='lbank') {
     if(t.type!=='page')return false;
     try {
       const url=new URL(t.url);
-      return match==='lbank'&&url.protocol==='https:'&&['www.lbank.com','lbank.com'].includes(url.hostname);
+      return match==='lbank'&&url.protocol==='https:'&&
+        ['www.lbank.com','lbank.com','www.lbank.info','lbank.info'].includes(url.hostname);
     }catch{return false;}
   });
 }

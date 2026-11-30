@@ -36,3 +36,6 @@ live-rotation.request
 
 # Explicitly reviewed, sanitized research snapshots only
 !data/trading-data-2026-11-19.zip
+
+# Local investigation scratch (never committed)
+/scratch/

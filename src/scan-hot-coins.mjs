@@ -8,7 +8,7 @@ const intervalMs = 20 * 60_000;
 const minQuoteVolume = 5_000_000;
 const scanOnce = process.argv.includes('--once');
 
-export async function scanHotCoins() {
+export async function scanHotCoins({ save = true } = {}) {
   const [universe, response] = await Promise.all([
     discover(),
     fetch('https://fapi.binance.com/fapi/v1/ticker/24hr', { signal: AbortSignal.timeout(15_000) }),
@@ -30,7 +30,7 @@ export async function scanHotCoins() {
   const result = { at: new Date().toISOString(), eligibleOutsideSavedList: candidates.length,
     gainers: candidates.filter(row => row.changePct > 0).slice(0, 15),
     losers: candidates.filter(row => row.changePct < 0).slice(0, 15) };
-  await appendFile(journal, JSON.stringify(result) + '\n');
+  if (save) await appendFile(journal, JSON.stringify(result) + '\n');
   console.log(JSON.stringify({ at: result.at, eligible: candidates.length,
     gainers: result.gainers.map(row => row.symbol), losers: result.losers.map(row => row.symbol) }));
   return result;

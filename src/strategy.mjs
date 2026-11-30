@@ -775,6 +775,7 @@ export class Strategy {
 
   async onSignal(signal) {
     const quote = this.market.snapshot(signal.symbol, signal.side, signal.at.wallMs);
+    this.risk?.observeCandidate?.(signal, quote);
     // Jump-proportional pricing is implemented but NOT enabled: the entry guard
     // that runs between intent and dispatch still enforces the authorized
     // slippage cap, so a deeper limit is abandoned there. Enable only after that
@@ -1417,6 +1418,7 @@ export class Strategy {
         edgeBps: +((sign * 10000 * (quote.binance.lastTrade / order.price - 1))).toFixed(2) });
       throw Error('limit_gap_below_minimum');
     }
+    let experimentDecision;
     let entryRevalidation=null;
     let cycleTiming=null;
     try {
@@ -1459,8 +1461,17 @@ export class Strategy {
       error.entryNotSent = true;
       throw error;
     }
+    if (phase === 'open' && this.risk.entryExperiment) {
+      const decision = await this.risk.entryExperiment({ signal, order, quote, at: this.now().wallMs });
+      experimentDecision = decision.audit;
+      const refuse = reason => { const error = new Error(reason); error.entryNotSent = true; throw error; };
+      if (!decision.allowed) refuse(decision.reason);
+      dispatch = this.now();
+      if (duration(signal.at, dispatch) > 500) refuse('experiment_signal_stale');
+      if (confirmedJumpEntry && !this.signals.canDispatch(signal, dispatch)) refuse('binance_confirmation_expired');
+    }
     } catch(error){
-      if(error?.entryNotSent===true)await this.journal({event:'order_abandoned',clientOrderId,phase,signalId:signal.id,symbol:signal.symbol,reason:error.message,cycleTiming:error.cycleTiming??cycleTiming});
+      if(error?.entryNotSent===true)await this.journal({event:'order_abandoned',clientOrderId,phase,signalId:signal.id,symbol:signal.symbol,reason:error.message,cycleTiming:error.cycleTiming??cycleTiming,experimentDecision});
       throw error;
     }
     if(cycleTiming)this.cycleClock.track(signal.symbol,signal.id,cycleTiming,dispatch.wallMs);
@@ -1477,7 +1488,7 @@ export class Strategy {
         // A local gate refusal cannot have reached the venue: no reconciliation,
         // no attribute matching and no resubmission.
         await this.journal({ event: 'order_abandoned', clientOrderId, phase, signalId: signal.id,
-          reason: typeof error.code === 'string' ? error.code : 'local_gate_rejected' });
+          reason: typeof error.code === 'string' ? error.code : 'local_gate_rejected', experimentDecision });
         throw error;
       }
       // A local timeout can follow acceptance. Reconcile once, never resubmit.
@@ -1501,7 +1512,7 @@ export class Strategy {
     const orderId = typeof ack?.orderId === 'string' && /^[\w-]{1,120}$/.test(ack.orderId) ? ack.orderId : null;
     this.currentOrderId = orderId;
     await this.journal({ event: 'order_dispatch', phase, signalId: signal.id,
-      clientOrderId, dispatch, quote, timing, submittedPrice:order.price,submittedQuantity:order.quantity,entryRevalidation,cycleTiming,attemptNumber:order.attemptNumber??1 });
+      clientOrderId, dispatch, quote, timing, submittedPrice:order.price,submittedQuantity:order.quantity,entryRevalidation,cycleTiming,attemptNumber:order.attemptNumber??1,experimentDecision });
     await this.journal({ event: 'order_ack', phase, signalId: signal.id, clientOrderId,
       orderId, ackAt, random: order.random === true,
       status: ack?.accepted === true ? 'accepted' : ackAt ? 'unconfirmed' : 'unknown',

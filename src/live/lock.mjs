@@ -15,7 +15,7 @@ export class LockError extends Error {
 function alive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; }
-  catch (error) { return error?.code === 'EPERM'; }
+  catch (error) { return error?.code !== 'ESRCH'; }
 }
 
 export async function acquireLock(path, { pid = process.pid, now = Date.now(),
@@ -32,14 +32,35 @@ export async function acquireLock(path, { pid = process.pid, now = Date.now(),
     await create();
   } catch (error) {
     if (error?.code !== 'EEXIST') throw new LockError('lock_unavailable', error?.code ?? null);
-    let existing = null;
-    try { existing = JSON.parse(await readFile(path, 'utf8')); } catch { /* unreadable lock is still a lock */ }
-    const heldBy = existing && alive(Number(existing.pid));
-    if (!breakStale || heldBy) throw new LockError('lock_held', existing?.pid ?? null);
-    // Only break a lock whose recorded owner is not running.
-    try { await unlink(path); } catch (unlinkError) { throw new LockError('lock_unavailable', unlinkError?.code ?? null); }
-    try { await create(); }
-    catch (retryError) { throw new LockError(retryError?.code === 'EEXIST' ? 'lock_held' : 'lock_unavailable'); }
+    if (!breakStale) {
+      const existing = await readFile(path, 'utf8').then(JSON.parse).catch(() => null);
+      throw new LockError('lock_held', existing?.pid ?? null);
+    }
+    // Serialize stale recovery so another recovering caller cannot unlink a new lock.
+    const recoveryPath = path + '.recovering';
+    let recovery;
+    try { recovery = await open(recoveryPath, 'wx'); }
+    catch (error) { throw new LockError(error.code === 'EEXIST' ? 'lock_held' : 'lock_unavailable'); }
+    try {
+      const missing = Symbol('missing lock');
+      const existing = await readFile(path, 'utf8').then(JSON.parse).catch(error => {
+        if (error.code === 'ENOENT') return missing;
+        throw new LockError('lock_held');
+      });
+      if (existing !== missing) {
+        if (!Number.isInteger(existing?.pid) || existing.pid <= 0 ||
+            typeof existing.token !== 'string' || !existing.token || alive(existing.pid)) {
+          throw new LockError('lock_held', existing?.pid ?? null);
+        }
+        try { await unlink(path); }
+        catch (error) { if (error.code !== 'ENOENT') throw new LockError('lock_unavailable', error.code); }
+      }
+      try { await create(); }
+      catch (error) { throw new LockError(error.code === 'EEXIST' ? 'lock_held' : 'lock_unavailable'); }
+    } finally {
+      await recovery.close();
+      await unlink(recoveryPath);
+    }
   }
   let released = false;
   return {

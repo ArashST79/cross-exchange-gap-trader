@@ -71,8 +71,15 @@ test('exclusive process lock rejects a second holder and only breaks a verified 
 
   await writeFile(path, JSON.stringify({ pid: 999999, token: 'stale', startedAt: 1 }));
   await assert.rejects(acquireLock(path, { pid: process.pid }), error => error.code === 'lock_held');
-  const broken = await acquireLock(path, { pid: process.pid, breakStale: true });
-  assert.equal(await broken.release(), true);
+  const attempts = await Promise.allSettled([
+    acquireLock(path, { breakStale: true }), acquireLock(path, { breakStale: true }),
+  ]);
+  const granted = attempts.filter(result => result.status === 'fulfilled');
+  assert.equal(granted.length, 1);
+  assert.equal(attempts.find(result => result.status === 'rejected').reason.code, 'lock_held');
+  assert.equal(await granted[0].value.release(), true);
+  await writeFile(path, 'null');
+  await assert.rejects(acquireLock(path, { breakStale: true }), error => error.code === 'lock_held');
 });
 
 test('durable journal separates acknowledged, partial, cancel-requested and canceled states', async () => {

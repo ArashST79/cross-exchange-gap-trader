@@ -1,0 +1,47 @@
+{
+  "status": "experimental live fill-ranking selector; profit performance not validated",
+  "training_examples": 831,
+  "training_fills": 166,
+  "features": [
+    "size_depth_ratio",
+    "notional",
+    "remaining_gap_bps",
+    "spread_bps",
+    "lb_age_ms",
+    "bn_age_ms",
+    "aggression_bps"
+  ],
+  "transform": "size_depth_ratio: log10(clip(value,1e-6,1000)); others log1p(max(value,0)); then (x-mean)/scale. Missing values must be rejected by production integration, not silently set to zero.",
+  "mean": [
+    -1.0415052011747152,
+    7.399696811054508,
+    3.878985027780986,
+    2.1597544782966427,
+    5.223575151541257,
+    2.4061909514467907,
+    3.251503558312047
+  ],
+  "scale": [
+    0.89489312620818,
+    0.6015464079757337,
+    0.3831916973635053,
+    1.0485984179844143,
+    0.9499419161778547,
+    1.0292727642035993,
+    0.9457067043672986
+  ],
+  "intercept": -1.6799864368120812,
+  "coefficients": [
+    -1.2631704989620434,
+    0.14643510329367837,
+    -0.16000715590833736,
+    0.20762406063011038,
+    0.13593269889837375,
+    0.1483800736592483,
+    -0.19797479776818613
+  ],
+  "accept_score_at_least": 0.19862603922972144,
+  "score": "sigmoid(intercept + dot(coefficients, standardized_features))",
+  "latest_training_send_ms": 1795871629143,
+  "warning": "Predicts any fill, including partial fills, not profit or restriction probability. Keep existing price-edge safeguards. Retraining requires frozen previous-day data and actual terminal outcomes."
+}

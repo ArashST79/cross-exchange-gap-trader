@@ -5,7 +5,7 @@ Binance USD-M futures supplies the reference price. LBank and Bitbase independen
 ## Entry
 
 - The first qualifying Binance move triggers evaluation immediately. Both venues default to 100 basis points within 300 ms. LBank exposes the jump threshold in its dashboard.
-- A buy compares the execution venue's ask with Binance's bid. A sell compares the execution venue's bid with Binance's ask. The executable gap must be at least 30 bps. The limit starts 40% of the way from the execution quote to the Binance quote and is constrained by the retained gap and venue tick size. For LBank at 1.00 and Binance at 1.10, the unconstrained buy limit is 1.04.
+- A buy compares the execution venue's ask with Binance's bid. A sell compares the execution venue's bid with Binance's ask. The executable gap must be at least 30 bps. The limit defaults to 40% of the way from the execution quote to the Binance quote. On LBank, change that percentage in the dashboard with **Entry limit toward Binance (%)**. The limit and is constrained by the retained gap and venue tick size. For LBank at 1.00 and Binance at 1.10, the unconstrained buy limit is 1.04.
 - Regular gap entries use IOC limit orders. The bot reconciles the exact order, including partial fills. LBank can send a fallback cancel if an IOC unexpectedly rests. Bitbase uses private order updates and exact-order REST reconciliation.
 - Both venues size against available margin, with a randomized 60–90% target subject to the strategy cap and venue contract rules. LBank normally sizes regular entries at 20× subject to venue limits. Bitbase reads the contract's configured leverage.
 

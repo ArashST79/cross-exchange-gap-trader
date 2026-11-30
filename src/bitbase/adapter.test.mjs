@@ -21,14 +21,14 @@ for (const [status, expected] of [['acknowledged', '9001'], ['skipped', null]]) 
   test('an interrupted browser submission recovers a ' + status + ' result without posting again', async () => {
     let attemptId, submissions = 0, reads = 0;
     const browserSession = {
-      run: fn => fn({ eval(expression) {
+      run: fn => fn({ reattach: async () => true, eval(expression) {
         const args = JSON.parse(expression.match(/const args = ({.*});/)[1]);
         if (expression.includes('client.post(paths.ORDER_CREATE')) {
           submissions++;
           attemptId = args.attempt;
           assert.equal(args.expiresAt, order.expiresAt);
           assert.match(expression, /Date\.now\(\) > expiresAt/);
-          throw Error('CDP timeout');
+          throw Error('cdp_timeout');
         }
         reads++;
         assert.equal(args.attempt, attemptId);

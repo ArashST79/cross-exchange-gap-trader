@@ -35,6 +35,12 @@
         <button type="submit" id="applyLbankGap" disabled>Apply</button>
         <span id="lbankGapCurrent" class="muted"></span>
       </form>
+      <form id="lbankEntryPriceForm" class="entry-hours">
+        <label>Entry limit toward Binance (%) <input id="lbankEntryPriceWeight" type="number" min="0" max="100" step="1" required disabled></label>
+        <button type="submit" id="applyLbankEntryPrice" disabled>Apply</button>
+        <span id="lbankEntryPriceCurrent" class="muted"></span>
+        <span class="muted">0% targets LBank. 100% targets Binance, subject to the retained gap and tick size.</span>
+      </form>
     </div>
 
     <div class="toolbar">
@@ -58,20 +64,28 @@
       </div>
     </div>
 
+    <section class="panel" id="experimentPanel">
+      <h2>Account experiment</h2>
+      <p>Choose trading rules and active-time preference independently. Save while stopped, then start normally.</p>
+      <form id="experimentForm">
+        <label><input type="checkbox" id="experimentEnabled"> Use experimental modes (replaces manual trading hours)</label>
+        <label>Trading mode <select id="experimentTrading"><option value="A">A · Broad Control</option><option value="B">B · Liquid Window · $30,000 depth</option><option value="C">C · Smart Selector · live entries</option></select></label>
+        <label>Opportunity Hunter <select id="experimentHunter"><option value="1">1 · Asia · prefers 00:00–08:00 UTC</option><option value="2">2 · Europe · prefers 06:00–14:00 UTC</option><option value="3">3 · Americas · prefers 12:00–20:00 UTC</option><option value="4">4 · Pacific · prefers 18:00–02:00 UTC</option></select></label>
+        <button type="submit" id="saveExperiment">Save modes</button>
+      </form>
+      <p id="experimentSaved" role="status"></p>
+      <p id="hunterStatus" role="status"></p>
+      <p class="muted">12 planned hours: 8 preferred + 4 flexible. Strong recent opportunities can replace future fallback blocks or extend to 16 planned hours. Restarting does not reset budgets. Downtime and safety blocks can reduce actual eligible hours. Mode C evaluates candidates without sending new entries. Exits remain managed.</p>
+      <p class="muted">Research settings, not proven profit or restriction protection. This dashboard controls one account/runtime; it does not coordinate other servers.</p>
+    </section>
+
     <details class="panel daily-hours" id="dailyHoursPanel">
       <summary>Daily trading schedule <span id="dailyHoursSaved" class="muted"></span></summary>
-      <p class="muted">Active: 2 hours on, 1 off. Semi-active: 1 hour on, 2 off. Inactive: no new entries. Each cycle starts at its range's start.</p>
-      <form id="dailyHoursForm">
-        <label>Timezone <select id="dailyHoursZone"><option value="UTC">UTC</option><option value="America/Toronto">America/Toronto</option></select></label>
-        <div id="dailyHoursRanges"></div>
-        <button type="button" id="addDailyRange">Add time range</button>
-        <p class="muted">Ranges can cross midnight. Matching start and end means 24 hours. Unassigned times are inactive. Open positions continue to be managed.</p>
-        <div id="dailyHoursPreview" class="daily-hours-preview" aria-label="24-hour new-entry preview"></div>
-        <p id="dailyHoursIntervals" class="muted"></p>
-        <p id="dailyHoursMessage" role="status"></p>
-        <div class="entry-hours"><button type="submit" id="saveDailyHours" disabled>Save schedule &amp; follow</button><button type="button" id="resetDailyHours">Discard edits</button></div>
-        <p class="muted">Saving replaces the daily schedule and clears manual Active/Idle overrides. It does not start the bot. Hours follow the selected local clock, including daylight-saving changes.</p>
-      </form>
+      <p class="muted">Click an hour to switch it between active and idle. Changes save immediately.</p>
+      <label>Timezone <select id="dailyHoursZone" disabled><option value="UTC">UTC</option><option value="America/Toronto">America/Toronto</option></select></label>
+      <div id="dailyHoursPreview" class="daily-hours-preview" role="group" aria-label="Daily entry hours"></div>
+      <p id="dailyHoursIntervals" class="muted"></p>
+      <p id="dailyHoursMessage" role="status"></p>
     </details>
 
     <section class="panel schedule" id="schedulePanel" aria-labelledby="scheduleHeading" hidden>

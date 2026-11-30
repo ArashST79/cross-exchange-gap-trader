@@ -11,8 +11,14 @@ function sameLevels(left, right) {
 }
 
 export class PriceWindows {
-  constructor(dir = 'price-windows') {
+  constructor(dir = 'price-windows', { maxRows = Infinity, maxCaptures = Infinity, sampleEvery = 1 } = {}) {
     this.dir = dir;
+    this.maxRows = maxRows;
+    this.maxCaptures = maxCaptures;
+    if (!Number.isSafeInteger(sampleEvery) || sampleEvery < 1) throw Error('Invalid price-window sample interval');
+    this.sampleEvery = sampleEvery;
+    this.sampleOffsets = new Map();
+    this.saving = 0;
     this.rings = new Map();
     this.active = new Map();
     this.activeBySymbol = new Map();
@@ -28,6 +34,13 @@ export class PriceWindows {
           sameLevels(last.bids, row.bids) && sameLevels(last.asks, row.asks)) return;
       this.lastBook.set(symbol, row);
     }
+    if (this.sampleEvery > 1) {
+      // Keep each stream's cadence independent so a busy feed cannot crowd out another.
+      const stream = JSON.stringify([symbol, row.venue, row.kind]);
+      const offset = this.sampleOffsets.get(stream) ?? 0;
+      this.sampleOffsets.set(stream, (offset + 1) % this.sampleEvery);
+      if (offset !== 0) return;
+    }
     let ring = this.rings.get(symbol);
     if (!ring) {
       ring = [];
@@ -40,10 +53,14 @@ export class PriceWindows {
       else if (keepFrom > 0) ring.splice(0, keepFrom);
     }
     ring.push(row);
+    if (ring.length > this.maxRows) ring.splice(0, Math.ceil(this.maxRows / 4));
     const captures = this.activeBySymbol.get(symbol);
     if (!captures) return;
     for (const capture of captures) {
-      if (receiptMs >= capture.start && receiptMs <= capture.end) capture.rows.push(row);
+      if (receiptMs >= capture.start && receiptMs <= capture.end) {
+        if (capture.rows.length < this.maxRows) capture.rows.push(row);
+        else capture.truncated = true;
+      }
     }
   }
 
@@ -52,11 +69,13 @@ export class PriceWindows {
     const id = row.event === 'entry_retry_ready' ? rootId + '-try-' + row.attemptNumber : rootId;
     const at = row.signal?.at?.wallMs ?? row.at?.wallMs ?? row.at;
     if (['signal', 'random_entry_planned', 'entry_retry_ready'].includes(row.event) && id && !this.active.has(id)) {
+      if (this.active.size + this.saving >= this.maxCaptures) return;
       const symbol = row.signal?.symbol ?? row.symbol;
       const start = at - 1000;
       const end = at + 1500;
       const capture = { signalId: id, originalSignalId: rootId, symbol, anchor: at, start, end,
         basis: 'local receipt time; exchange timestamps shown separately',
+        ...(this.sampleEvery > 1 && { priceSampling: { every: this.sampleEvery, per: ['symbol', 'venue', 'kind'] } }),
         rows: (this.rings.get(symbol) ?? []).filter(sample => sample.receiptMs >= start && sample.receiptMs <= end),
         events: [] };
       this.active.set(id, capture);
@@ -76,6 +95,7 @@ export class PriceWindows {
   }
 
   async save(capture) {
+    this.saving++;
     this.active.delete(capture.signalId);
     const captures = this.activeBySymbol.get(capture.symbol);
     captures.delete(capture);
@@ -90,6 +110,8 @@ export class PriceWindows {
       await writeFile(join(this.dir, capture.signalId + '.json'), JSON.stringify(capture));
     } catch (error) {
       console.error('price window save failed', error.message);
+    } finally {
+      this.saving--;
     }
   }
 }

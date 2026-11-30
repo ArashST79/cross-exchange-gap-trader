@@ -1,16 +1,16 @@
 #!/usr/bin/env node
+import { entryPriceWeightFile, readEntryPriceWeight, validEntryPriceWeight } from './live/jump-gap-entry.mjs';
+import { jumpGapEntry } from './live/jump-gap-entry.mjs';
+import { ExperimentProfiles, profileFile, profileStateFile, readProfile, validateProfile, entryFeatures, tradingDecision } from './live/experiment-profiles.mjs';
 import { confirmedJumpPolicy, jumpThresholdFile, readJumpThreshold, validJumpThreshold } from './live/confirmed-jump-signals.mjs';
-import { entriesActive, entryOverrideFile, entryScheduleFile, entryScheduleStatus, readEntryOverride, readEntrySchedule } from './live/entry-hours.mjs';
+import { entriesActive, entryOverrideFile, entryScheduleFile, readEntryOverride, readEntrySchedule } from './live/entry-hours.mjs';
 import { validateDailySchedule } from './live/daily-entry-schedule.mjs';
 // Supervised multi-symbol live run. The execution gate is intentionally removed
 // at the owner's explicit instruction. Trading is continuous: after each verified
 // flat the runner keeps watching, with a 60 s gap between completed trades. Not for
 // unattended use.
-import { PriceWindows } from './live/price-window.mjs';
-const priceWindows = new PriceWindows();
 import { existsSync } from 'node:fs';
 import { unlink } from 'node:fs/promises';
-import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { Market, Strategy, clock } from './strategy.mjs';
 import { discover } from './universe.mjs';
 import { selectLiveMovers } from './live-movers.mjs';
@@ -24,6 +24,9 @@ import { DurableJournal } from './live/journal.mjs';
 import { acquireLock } from './live/lock.mjs';
 import { LbankFuturesBroker } from './live/lbank-broker.mjs';
 
+let experimentProfile = readProfile(profileFile);
+let experiment;
+let experimentError = null;
 let operatorDrain = false;
 let entryOverride = null;
 let dailyEntrySchedule = null;
@@ -56,7 +59,7 @@ const started = Date.now();
 const stamp = new Date().toISOString().replace(/[:.]/g, '-');
 const journalPath = 'live-multi-orders-' + stamp + '.jsonl';
 const resultPath = 'live-multi-result-' + stamp + '.json';
-const lock = await acquireLock('live-multi.lock');
+const lock = await acquireLock('live-multi.lock', { breakStale: true });
 const durable = await new DurableJournal(journalPath).open();
 // A silent exit while an order is in flight is the worst failure mode. The
 // keep-alive holds the event loop open, and any exit without a written summary
@@ -76,7 +79,7 @@ const RANDOM_PAIRS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'];
 const eligiblePairs = catalog => catalog.discovery.filter(pair => pair.lbank.volumeMultiple === 1);
 async function rankMovers(catalog) {
   try {
-    await scanHotCoins();
+    await scanHotCoins({ save: false });
     return await selectLiveMovers(catalog);
   } catch (error) {
     console.error('live-multi: mover ranking unavailable ' + error.message);
@@ -148,6 +151,15 @@ async function changeControls({ id, action, threshold, leverage, schedule }) {
     if (action === 'set-gap' && validJumpThreshold(threshold)) {
       await saveSchedule(jumpThresholdFile, threshold);
       strategyRef.signals.setThreshold(threshold);
+    } else if (action === 'set-entry-price-weight' && validEntryPriceWeight(threshold)) {
+      await saveSchedule(entryPriceWeightFile, threshold);
+      strategyRef.risk.entryReferenceShare = threshold / 100;
+    } else if (action === 'set-hunter-variation' && experiment?.profile.enabled) {
+      const next = validateProfile({ ...experimentProfile, hunterVariation: threshold });
+      await saveSchedule(profileFile, next);
+      experimentProfile = next;
+      experiment.profile = next;
+      experiment.tick();
     } else if (action === 'defer-major') {
       await updateMajorCycle(deferMajorEntry);
     } else if (action === 'set-entry-schedule') {
@@ -172,49 +184,22 @@ let rotationTimer;
 let rotationWork;
 const feeds = Object.fromEntries(symbols.map(s => [s, { binance: 0, binanceBook: 0, lbank: 0,
   binanceAt: null, lbankAt: null, binanceExchangeMs: null, lbankExchangeMs: null, invalid: 0 }]));
-const loopDelay = monitorEventLoopDelay({ resolution: 20 });
-loopDelay.enable();
-function feedDiagnostics(symbol) {
-  const feed = feeds[symbol];
-  if (!feed) return null;
-  const now = Date.now();
-  return {
-    lastLbankMessageAgeMs: feed.lbankMessageAt ? now - feed.lbankMessageAt : null,
-    lastLbankAcceptedAgeMs: feed.lbankAt ? now - feed.lbankAt : null,
-    lastLbankWireLagMs: feed.lbankWireLagMs ?? null,
-    lbankMessages: feed.lbankMessages ?? 0,
-    lbankAccepted: feed.lbank,
-    lbankRejected: feed.rejectReasons ?? {},
-    lastBinanceTradeAgeMs: feed.binanceAt ? now - feed.binanceAt : null,
-    lastBinanceTradeWireLagMs: feed.binanceWireLagMs ?? null,
-    lastBinanceBookAgeMs: feed.binanceBookAt ? now - feed.binanceBookAt : null,
-    lastBinanceBookWireLagMs: feed.binanceBookWireLagMs ?? null,
-    eventLoopP99Ms: loopDelay.percentile(99) / 1e6,
-    eventLoopMaxMs: loopDelay.max / 1e6,
-  };
-}
-
-const unsyncedDiagnostics = new Set([
+const routineDiagnostics = new Set([
   'signal', 'preflight_timing', 'size_selected', 'size_clamped_to_risk_limit',
-  'size_clamped_to_max_volume', 'exposure_state', 'order_intent',
+  'size_clamped_to_max_volume',
 ]);
 
 async function tap(row) {
-  priceWindows.event(row);
-  if (row.event === 'signal') row = { ...row, feedDiagnostics: feedDiagnostics(row.signal.symbol) };
+  if (routineDiagnostics.has(row.event)) return;
   if (row.event === 'flat_verified' || (row.event === 'flat_verified_recovery' && row.hadExposure === true)) {
     row = { ...row, nextEntryAt: strategyRef?.globalCooldownUntil };
   }
   // The broker fsyncs order_send_attempt before Chrome sends, flushing these
   // earlier records as part of the same durable order boundary.
-  await durable.append(row, { sync: !unsyncedDiagnostics.has(row.event) });
-  if (majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
+  await durable.append(row, { sync: row.event !== 'exposure_state' && row.event !== 'order_intent' });
+  if (!experimentProfile.enabled && majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
       row.status === 'accepted' && row.orderId) {
     await updateMajorCycle(state => countGapOrder(state, row));
-  }
-  if (row.event === 'signal') {
-    console.error('signal ' + row.signal.symbol + ' ' + row.signal.side + ' ' +
-      (row.disposition ?? '') + ' gap=' + (row.quote?.directionalGapBps ?? 'null'));
   }
   if (row.event === 'order_send_attempt') submitted = true;
   if (row.event === 'order_fill' && row.phase === 'open') { entrySeen = true; fillRow = row; }
@@ -354,15 +339,22 @@ try {
   const persistedEntryOverride = await readEntryOverride(entryOverrideFile);
   dailyEntrySchedule = await readEntrySchedule(entryScheduleFile);
   const jumpThreshold = await readJumpThreshold(jumpThresholdFile);
+  const entryReferenceShare = await readEntryPriceWeight(entryPriceWeightFile) / 100;
   if (!receivedEntryOverride) entryOverride = persistedEntryOverride;
-  const allowNewEntries = (at = Date.now()) => entriesActive(at, entryOverride, dailyEntrySchedule);
+  experiment = new ExperimentProfiles(experimentProfile, profileStateFile);
+  const allowNewEntries = (at = Date.now()) => {
+    if (!experimentProfile.enabled) return entriesActive(at, entryOverride, dailyEntrySchedule);
+    if (experimentError) return false;
+    try { return experiment.active(at); }
+    catch { experimentError = 'experiment_persistence_failed'; return false; }
+  };
   strategyRef = null;
   const strategy = new Strategy({ market, broker, journal: tap, now: clock,
     moveThresholdBps, globalCooldownMs: 60000, pairCooldownMs: 60000, minAttemptGapMs: 20000,
     cooldownJitter: 0.3,
     readyMaxAgeMs: 15_000,
     canEnter: signal => !operatorDrain && !rotationPending && !checkingSchedule &&
-      !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
+      (experimentProfile.enabled || !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining)) &&
       balance > 0 && orderReady(signal.symbol),
     risk: { maxNotionalUsdt: 100000, marginPlan,
       maxBaseQuantity: 1e9, slippageBps: 10,
@@ -373,9 +365,28 @@ try {
       stopPolicyFor: (symbol, at) => volatility.plan(symbol, at),
       signalMode: 'confirmed_binance_jump', jumpConfirmations: 1,
       entryPricing: 'binance_jump', exitGapMode: 'random',
-      gapEntryOrderKind: 'ioc', entryReferenceShare: 0.40,
+      gapEntryOrderKind: 'ioc', entryReferenceShare,
       cycleRetries: false, cycleEntryCancelDelayMs: 1000, cachedOnlyPreflight: true, manualClosePollMs: 10_000,
       entriesActive: allowNewEntries,
+      observeCandidate: (signal, quote) => {
+        if (experimentProfile.enabled) {
+          const plan = jumpGapEntry(signal, quote, broker.cachedRules(signal.symbol), strategy.risk.entryReferenceShare);
+          if (plan.ok && Number.isFinite(plan.price)) experiment.observe(signal.symbol, signal.at.wallMs, quote, signal.side, plan.price);
+        }
+      },
+      entryExperiment: experimentProfile.enabled ? ({ order, quote, at }) => {
+        const features = entryFeatures(quote, order);
+        const decision = tradingDecision(experimentProfile.tradingMode, features, order.random);
+        const audit = { profile: experimentProfile, features, decision, at };
+        if (!decision.allowed) return { ...decision, audit };
+        try {
+          if (!experiment.reserve(Date.now())) return { allowed: false, reason: 'experiment_hourly_cap', audit };
+        } catch {
+          experimentError = 'experiment_persistence_failed';
+          return { allowed: false, reason: experimentError, audit };
+        }
+        return { ...decision, audit };
+      } : undefined,
       requireDepth: true } });
   strategy.signals.setThreshold(jumpThreshold);
   strategyRef = strategy;
@@ -391,9 +402,11 @@ try {
   strategy.markExposureReady('startup_flat_verified');
   await durable.append({ event: 'entry_signal_policy', signalMode: 'confirmed_binance_jump',
     ...confirmedJumpPolicy, thresholdBps: jumpThreshold, confirmations: strategy.signals.confirmations,
-    maxAttempts: 1, orderKind: 'ioc', entryReferenceShare: 0.40 });
-  capture = await createMarketCapture('market-capture',
-    error => console.error('market capture write failed ' + (error.code ?? error.name)));
+    maxAttempts: 1, orderKind: 'ioc', entryReferenceShare });
+  if (process.env.LBANK_CONTINUOUS_CAPTURE === '1') {
+    capture = await createMarketCapture('market-capture',
+      error => console.error('market capture write failed ' + (error.code ?? error.name)));
+  }
 
   const socketTimers = new Set();
   function connection(url, label, onFrame, onDown, onOpen, delay = 0, captureOnly = false) {
@@ -459,7 +472,7 @@ try {
     const bid = Number(d.b), ask = Number(d.a);
     if (!(bid > 0) || !(ask > 0) || bid >= ask) throw Error('invalid_binance_book');
     if (!Number.isFinite(Number(d.E))) return false;
-    capture.record(symbol, 'binance-book', at.wallMs, Number(d.E), [bid, ask, Number(d.B), Number(d.A)]);
+    capture?.record(symbol, 'binance-book', at.wallMs, Number(d.E), [bid, ask, Number(d.B), Number(d.A)]);
     if (captureOnly) return true;
     market.push(symbol, 'binanceBook', { at, bid, ask,
       bidQty: Number(d.B), askQty: Number(d.A), exchangeMs: Number(d.E), updateId: d.u });
@@ -478,12 +491,11 @@ try {
     if (d?.e !== 'aggTrade' || !symbol) return false;
     const price = Number(d.p);
     if (!Number.isFinite(price) || price <= 0 || ![d.a, d.E, d.T].every(Number.isSafeInteger)) throw Error('invalid_trade');
-    capture.record(symbol, 'binance-trade', at.wallMs, d.T, [price, Number(d.q), d.a]);
+    capture?.record(symbol, 'binance-trade', at.wallMs, d.T, [price, Number(d.q), d.a]);
     if (captureOnly) return true;
     feeds[symbol].binance++; feeds[symbol].binanceAt = at.wallMs; feeds[symbol].binanceExchangeMs = d.T;
     if (Math.abs(at.wallMs - d.T) <= 500) volatility.observe(symbol, price, d.T);
     feeds[symbol].binanceWireLagMs = at.wallMs - d.E;
-    priceWindows.push({venue: 'binance',symbol,kind: 'trade',receiptMs: at.wallMs,exchangeMs:d.T,eventMs:d.E,price,quantity:Number(d.q),aggregateId:d.a});
     const work = strategy.trade(symbol, { at, price, exchangeMs: d.T, eventMs: d.E, id: d.a });
     pending.add(work);
     work.catch(error => { failure = 'dispatch_error'; stop.abort(); }).finally(() => pending.delete(work));
@@ -520,7 +532,7 @@ try {
         const ask = Math.min(...d.s.map(item => Number(item[0])));
         if (!Number.isFinite(bid) || !Number.isFinite(ask) || !(bid > 0 && bid < ask)) return false;
         lastExchangeMs = exchangeMs;
-        capture.record(symbol, 'lbank-book', at.wallMs, exchangeMs, [bid, ask]);
+        capture?.record(symbol, 'lbank-book', at.wallMs, exchangeMs, [bid, ask]);
         return true;
       }
       const feed = feeds[symbol];
@@ -550,13 +562,12 @@ try {
       const bid = Math.max(...d.b.map(item => Number(item[0])));
       const ask = Math.min(...d.s.map(item => Number(item[0])));
       if (bid >= ask) return reject('crossed_book');
-      capture.record(symbol, 'lbank-book', at.wallMs, exchangeMs, [bid, ask]);
+      capture?.record(symbol, 'lbank-book', at.wallMs, exchangeMs, [bid, ask]);
       const levels = (rows, side) => rows.map(([price, quantity]) => [Number(price), Number(quantity) * 1])
         .sort((a, b) => side * (a[0] - b[0]));
       lastExchangeMs = exchangeMs;
       feeds[symbol].lbank++; feeds[symbol].lbankAt = at.wallMs; feeds[symbol].lbankExchangeMs = exchangeMs;
       const depth = { bids: levels(d.b, -1), asks: levels(d.s, 1) };
-      priceWindows.push({venue:'lbank',symbol,kind:'depth',receiptMs:at.wallMs,exchangeMs,bid,ask,...depth});
       market.push(symbol, 'lbank', { at, bid, ask, exchangeMs, levels: depth });
       checkConfirmedJump(symbol, at);
       return true;
@@ -579,11 +590,10 @@ try {
   let disposeFeeds = subscribeTradingCatalog(pairs);
   let captureCatalogKey;
   let disposeCaptureFeeds = [];
-  let capturePairCount = 0;
   function subscribeCaptureCatalog(catalog) {
+    if (!capture) return;
     const trading = new Set(symbols);
     const extra = catalog.filter(pair => !trading.has(pair.symbol));
-    capturePairCount = trading.size + extra.length;
     const key = JSON.stringify(extra.map(pair => [pair.symbol, pair.binance.symbol, pair.lbank.symbol]));
     if (key === captureCatalogKey) return;
     captureCatalogKey = key;
@@ -728,7 +738,7 @@ try {
   let nextMajorAccountCheckAt = 0;
   let nextMajorEntryAttemptAt = 0;
   const randomTimer = setInterval(async () => {
-    if (checkingSchedule || changingControls || stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
+    if (experimentProfile.enabled || checkingSchedule || changingControls || stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
     checkingSchedule = true;
     try {
       const now = Date.now();
@@ -805,13 +815,8 @@ try {
     const bb = Object.values(feeds).reduce((sum, f) => sum + f.binanceBook, 0);
     console.error('hb binanceFrames=' + b + ' binanceBookFrames=' + bb + ' lbankFrames=' + l +
       ' elapsedMs=' + (Date.now() - started));
-    void durable.append({ event: 'feed_health', signalStats: strategy.signals.stats,
-      entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
-      heapUsedBytes: process.memoryUsage().heapUsed,
-      capture: { pairs: capturePairCount, ...capture.totals },
-      symbols: Object.fromEntries(symbols.map(symbol => [symbol, feedDiagnostics(symbol)])) }, { sync: false })
-      .catch(error => console.error('feed health journal failed ' + error.message));
-    loopDelay.reset();
+    try { experiment?.tick(); } catch { experimentError = 'experiment_persistence_failed'; }
+    void durable.append({ event: 'experiment_health', experimentProfile, experimentError, hunterPlan: experiment?.state.plan, at: { wallMs: Date.now() } }, { sync: false }).catch(error => console.error('experiment health journal failed ' + error.message));
   }, 30000);
   const deadline = maxSeconds > 0 ? started + maxSeconds * 1000 : Infinity;
   if (!operatorDrain && process.connected) process.send('running');
@@ -834,7 +839,6 @@ try {
   await ruleRefresh;
   await new Promise(r => setTimeout(r, 1500));
   clearInterval(heartbeat);
-  loopDelay.disable();
   clearInterval(randomTimer);
   // Verify the account is genuinely flat before claiming success. A dispatch
   // error must never be masked by an earlier completed trade.
@@ -856,7 +860,7 @@ try {
   stop.abort();
   for (const t of socketTimers) clearTimeout(t);
   for (const ws of sockets) { try { ws.close(); } catch {} }
-  await capture.close();
+  await capture?.close();
   await Promise.allSettled([...pending]);
   const summary = { mode: 'live_multi_supervised', gate: 'removed_by_owner', startedAt: started,
     finishedAt: Date.now(), elapsedMs: Date.now() - started, pairs: symbols.length,
@@ -882,7 +886,6 @@ try {
 } catch (error) {
   stop.abort();
   await capture?.close().catch(() => {});
-  loopDelay.disable();
   clearInterval(rotationTimer);
   await rotationWork;
   clearInterval(ruleRefreshTimer);

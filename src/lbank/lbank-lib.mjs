@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { createSession } from "./session.mjs";
 import { NetworkTiming } from "./network-timing.mjs";
 
@@ -28,11 +29,9 @@ export function pagePrelude() {
     if (!dev) dev = localStorage.getItem("lb_device_id") || "";
     return { token: authState.token, uid: ui.openId, dev };
   }
-  async function api(path, method, body, maxLen) {
-    const pageStart = performance.now();
+  function sessionHeaders() {
     const { token, uid, dev } = auth();
     if (!token) throw new Error("no token - log in to LBank in this tab");
-    const ts = String(Date.now());
     const vc = "20251120";
     const h = {
       "Content-Type": "application/json", "Accept-language": "fa",
@@ -41,9 +40,22 @@ export function pagePrelude() {
       "ex-client-source": "WEB", "ex-client-type": "WEB", "ex-language": "fa",
       "ex-device-id": dev, "ex-client-version-code": vc, "ex-client-channel": "WEB",
       "ex-uid": uid, "ex-token": token, "source": "4", "versionFlage": "true",
-      "businessVersionCode": "202", "ex-timestamp": ts
+      "businessVersionCode": "202"
     };
+    return h;
+  }
+  async function signedHeaders(path, method) {
+    const h = sessionHeaders();
+    const ts = String(Date.now());
+    const vc = h["ex-client-version-code"];
+    const dev = h["ex-device-id"];
+    h["ex-timestamp"] = ts;
     h["ex-signature"] = await hmac(SECRET, method + path + ts + navigator.userAgent + vc + "WEB" + "WEB" + dev);
+    return h;
+  }
+  async function api(path, method, body) {
+    const pageStart = performance.now();
+    const h = await signedHeaders(path, method);
     const t0 = performance.now();
     const opts = { method, headers: h };
     if (method !== "GET" && method !== "HEAD") opts.body = JSON.stringify(body || {});
@@ -86,6 +98,26 @@ export async function pageApi(path, method = "POST", body = {}) {
     result.timing={...result.timing, session_setup_ms:ready-started, evaluate_roundtrip_ms:finished-ready, node_total_ms:finished-started};
     return result;
   });
+}
+
+// Session headers are returned only to the local caller and are never logged.
+export function readSigningSession() {
+  return pageRun(`return {
+    headers: sessionHeaders(),
+    userAgent: navigator.userAgent, origin: location.origin
+  };`);
+}
+
+export function signSessionRequest(session, path, method) {
+  if (!SECRET_B64) throw new Error("lbank_browser_signing_key_required");
+  const { headers, userAgent } = session;
+  const timestamp = String(Date.now());
+  const input = method + path + timestamp + userAgent + headers["ex-client-version-code"]
+    + headers["ex-client-source"] + headers["ex-client-type"] + headers["ex-device-id"];
+  const key = Buffer.from(SECRET_B64, "base64").toString("latin1");
+  const hex = createHmac("sha256", key).update(input).digest("hex");
+  return { ...session, headers: { ...headers, "ex-timestamp": timestamp,
+    "ex-signature": Buffer.from(hex).toString("base64") } };
 }
 
 // Strict helper: transport success alone is not business success.

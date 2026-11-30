@@ -1,3 +1,5 @@
+import { entryPriceWeightFile, readEntryPriceWeight, validEntryPriceWeight } from '../live/jump-gap-entry.mjs';
+import { profileFile, profileStateFile, readProfile, validateProfile } from '../live/experiment-profiles.mjs';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -27,6 +29,7 @@ let entryOverride = await readEntryOverride(overridePath);
 const dailySchedulePath = join(runtimeDirectory, entryScheduleFile);
 let dailyEntrySchedule = await readEntrySchedule(dailySchedulePath);
 let savingEntryOverride = false;
+let savingEntryPriceWeight = false;
 const runnerConfigured = process.env.DASHBOARD_ALLOW_LBANK_START === '1' &&
   Boolean(process.env.LBANK_WEB_SIGNING_KEY_B64);
 let runner = null;
@@ -252,9 +255,15 @@ createServer(async (req, res) => {
       return reply(200, { canStart: runnerConfigured && !runner,
       canStop: Boolean(runnerReady && runner?.connected && !drainAction), status: runnerStatus,
       canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
+      experimentProfile: readProfile(join(runtimeDirectory, profileFile)),
+      canSetExperiment: runnerConfigured && !runner && !savingEntryOverride,
+      canSetHunterLive: Boolean(runnerReady && runner?.connected && !drainAction && !savingEntryOverride &&
+        readProfile(join(runtimeDirectory, profileFile)).enabled),
+      hunterState: await readFile(join(runtimeDirectory, profileStateFile), 'utf8').then(JSON.parse).catch(() => null),
       dailyEntrySchedule: dailyEntrySchedule ?? defaultDailySchedule(),
       customEntrySchedule: Boolean(dailyEntrySchedule),
       canChangeControls: Boolean(runnerReady && runner?.connected && !drainAction),
+      entryPriceWeight: await readEntryPriceWeight(join(runtimeDirectory, entryPriceWeightFile)).catch(() => null),
       gapThreshold: await readJumpThreshold(join(runtimeDirectory, jumpThresholdFile)).catch(() => null),
       majorSettings: await readMajorEntryCycle(join(runtimeDirectory, majorEntryCycleFile)).catch(() => null) });
     }
@@ -265,6 +274,54 @@ createServer(async (req, res) => {
     }
     if (!runnerConfigured) return reply(409, { status: runnerStatus });
     if (savingEntryOverride && ['start-live', 'restart-live'].includes(action)) return reply(409, { status: 'Wait for the schedule change to finish.' });
+    if (savingEntryPriceWeight && action === 'start-live') return reply(409, { status: 'Wait for the entry price change to finish.' });
+    if (action === 'set-entry-price-weight') {
+      const input = req.headers['x-lbank-entry-price-weight'];
+      const weight = input?.trim() ? Number(input) : NaN;
+      if (!validEntryPriceWeight(weight)) return reply(400, { status: 'Enter a whole Binance weight from 0 to 100%.' });
+      if (savingEntryPriceWeight || (runner && (!runnerReady || !runner.connected || drainAction))) {
+        return reply(409, { status: 'Wait until the runner is ready or stopped before changing entry price.' });
+      }
+      savingEntryPriceWeight = true;
+      try {
+        if (runner) {
+          const error = await sendRunnerControl(runner, action, weight);
+          if (error) return reply(409, { status: error });
+        } else {
+          await mkdir(runtimeDirectory, { recursive: true });
+          await saveSchedule(join(runtimeDirectory, entryPriceWeightFile), weight);
+        }
+        return reply(200, { status: 'Entry price weight saved.' });
+      } catch {
+        return reply(500, { status: 'Could not save the entry price weight.' });
+      } finally {
+        savingEntryPriceWeight = false;
+      }
+    }
+    if (action === 'set-experiment-profile') {
+      if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending.' });
+      savingEntryOverride = true;
+      try {
+        let body = '';
+        for await (const chunk of req) { body += chunk.toString(); if (body.length > 4096) return reply(413, { status: 'Profile is too large.' }); }
+        let profile;
+        try { profile = validateProfile(JSON.parse(body)); } catch (e) { return reply(400, { status: e.message }); }
+        if (runner) {
+          const current = readProfile(join(runtimeDirectory, profileFile));
+          if (!runnerReady || !runner.connected || drainAction || !current.enabled ||
+            profile.enabled !== current.enabled || profile.tradingMode !== current.tradingMode)
+            return reply(409, { status: 'Only the Hunter schedule can change while the runner is active.' });
+          const error = await sendRunnerControl(runner, 'set-hunter-variation', profile.hunterVariation);
+          if (error) return reply(409, { status: error });
+          return reply(200, { status: 'Hunter schedule saved.', experimentProfile: profile });
+        }
+        await mkdir(runtimeDirectory, { recursive: true });
+        await saveSchedule(join(runtimeDirectory, profileFile), profile);
+        return reply(200, { status: 'Saved for next start. No bot was started.', experimentProfile: profile });
+      } catch { return reply(500, { status: 'Could not save the experiment profile.' }); }
+      finally { savingEntryOverride = false; }
+    }
+    if (['set-entry-schedule', 'hours-active', 'hours-idle', 'hours-scheduled'].includes(action) && readProfile(join(runtimeDirectory, profileFile)).enabled) return reply(409, { status: 'Opportunity Hunter controls hours. Disable the experiment while stopped to use manual hours.' });
     if (action === 'set-entry-schedule') {
       if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending' });
       if (runner && (!runnerReady || !runner.connected || drainAction)) return reply(409, { status: 'Wait until the runner is ready or stopped before saving hours.' });
