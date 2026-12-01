@@ -804,10 +804,21 @@ function resetLbankConfirmation() {
   cancelLbankStart.hidden = true;
 }
 
+let dashboardInstance = null;
 async function refreshLbankRunner() {
   try {
     const response = await fetch(runnerEndpoint);
     const state = await response.json();
+    if (dashboardInstance && state.instance && state.instance !== dashboardInstance) {
+      location.reload();
+      return;
+    }
+    dashboardInstance = state.instance ?? null;
+    const restartProjectButton = $('restartProject');
+    if (restartProjectButton) {
+      restartProjectButton.hidden = isBitbase;
+      restartProjectButton.disabled = lbankStartPending || !state.canRestartProject;
+    }
     const uploadLabel = $('researchUploadStatus');
     if (uploadLabel && !isBitbase) {
       const upload = state.researchUpload;
@@ -852,6 +863,7 @@ async function refreshLbankRunner() {
     startLbankButton.disabled = true;
     stopLbankButton.disabled = true;
     restartLbankButton.disabled = true;
+    if ($('restartProject')) $('restartProject').disabled = true;
     for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'majorLeverage', 'applyMajorSettings']) $(id).disabled = true;
     $('lbankEntryPriceWeight').disabled = $('applyLbankEntryPrice').disabled = true;
     lbankRunnerStatus.textContent = 'Live runner status unavailable';
@@ -865,6 +877,7 @@ async function sendLbankAction(action, threshold, leverage) {
   startLbankButton.disabled = true;
   stopLbankButton.disabled = true;
   restartLbankButton.disabled = true;
+  if ($('restartProject')) $('restartProject').disabled = true;
   hoursActive.disabled = true;
   hoursIdle.disabled = true;
   hoursScheduled.disabled = true;
@@ -915,6 +928,7 @@ startLbankButton.addEventListener('click', () => {
     'This can change leverage and place real futures orders on the signed-in account.';
 });
 stopLbankButton.addEventListener('click', () => void sendLbankAction('stop-live'));
+$('restartProject')?.addEventListener('click', () => void sendLbankAction('restart-project'));
 hoursActive.addEventListener('click', () => void sendLbankAction('hours-active'));
 hoursIdle.addEventListener('click', () => void sendLbankAction('hours-idle'));
 hoursScheduled.addEventListener('click', () => void sendLbankAction('hours-scheduled'));

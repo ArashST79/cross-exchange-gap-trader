@@ -3,6 +3,7 @@ import { profileFile, profileStateFile, readProfile, validateProfile } from '../
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { parseEnv } from 'node:util';
 import { mkdir, open, readdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -21,6 +22,7 @@ const roots = process.env.DASHBOARD_JOURNAL_DIR
       pathToFileURL(resolve(process.env.LBANK_RUNTIME_DIR ?? 'journals/lbank-cycle') + sep)];
 const port = Number(process.argv[2] ?? 8793);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('invalid dashboard port');
+const instance = randomUUID();
 const localHost = '127.0.0.1:' + port;
 const localOrigin = 'http://' + localHost;
 const runtimeDirectory = resolve(process.env.LBANK_RUNTIME_DIR ?? 'journals/lbank-cycle');
@@ -36,6 +38,41 @@ let runner = null;
 let runnerStatus = runnerConfigured ? 'Ready to start' : 'Live launch is disabled';
 let drainAction = null;
 let runnerReady = false;
+let restartingProject = false;
+
+async function restartProject(resumeLive) {
+  restartingProject = true;
+  runnerStatus = 'Reloading dashboard…';
+  const cwd = fileURLToPath(new URL('../../', assetRoot));
+  let config;
+  try {
+    config = await readFile(join(cwd, '.env'), 'utf8').then(parseEnv).catch(error => {
+      if (error.code === 'ENOENT') return {};
+      throw error;
+    });
+  } catch {
+    restartingProject = false;
+    runnerStatus = 'Could not reload the project configuration';
+    return;
+  }
+  server.close(() => {
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), String(port),
+      '--previous-pid=' + process.pid, ...(resumeLive ? ['--resume-live'] : [])], {
+      cwd, env: { ...process.env, ...config }, detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+    });
+    child.once('message', message => {
+      if (message === 'dashboard-listening') process.exit(0);
+    });
+    child.once('error', error => console.error('Dashboard restart failed:', error.message));
+    child.once('close', () => {
+      restartingProject = false;
+      runnerStatus = 'Could not restart the dashboard';
+      server.listen(port, '127.0.0.1');
+    });
+  });
+  // The restart response has finished. Release polling/keep-alive sockets on this port.
+  server.closeAllConnections();
+}
 
 function sendRunnerControl(child, action, threshold, leverage, schedule) {
   return new Promise(resolve => {
@@ -87,6 +124,10 @@ function startLbankRunner() {
     drainAction = null;
     if (action === 'restart-live' && code === 0) {
       startLbankRunner();
+      return;
+    }
+    if (action === 'restart-project') {
+      void restartProject(code === 0);
       return;
     }
     runnerStatus = code === 0 ? 'Live runner stopped' :
@@ -241,7 +282,7 @@ async function poll() {
   setTimeout(poll, 3000).unref();
 }
 await poll();
-createServer(async (req, res) => {
+const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://127.0.0.1').pathname;
   if (path === '/api/lbank-runner') {
     const reply = (status, body) => res.writeHead(status, {
@@ -252,7 +293,8 @@ createServer(async (req, res) => {
       // Reconcile a runner save even if its acknowledgement arrived after the request timed out.
       try { dailyEntrySchedule = await readEntrySchedule(dailySchedulePath); }
       catch { return reply(500, { status: 'Could not read the saved daily schedule.' }); }
-      return reply(200, { canStart: runnerConfigured && !runner,
+      return reply(200, { instance, canStart: runnerConfigured && !runner && !restartingProject,
+      canRestartProject: runnerConfigured && !drainAction && !restartingProject && (!runner || runner.connected),
       canStop: Boolean(runnerReady && runner?.connected && !drainAction), status: runnerStatus,
       researchUpload: await readFile(join(runtimeDirectory, 'research-upload/status.json'), 'utf8').then(JSON.parse).catch(() => null),
       canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
@@ -274,7 +316,8 @@ createServer(async (req, res) => {
       return reply(403, { status: 'Start from the local dashboard' });
     }
     if (!runnerConfigured) return reply(409, { status: runnerStatus });
-    if (savingEntryOverride && ['start-live', 'restart-live'].includes(action)) return reply(409, { status: 'Wait for the schedule change to finish.' });
+    if (restartingProject) return reply(409, { status: runnerStatus });
+    if (savingEntryOverride && ['start-live', 'restart-live', 'restart-project'].includes(action)) return reply(409, { status: 'Wait for the schedule change to finish.' });
     if (savingEntryPriceWeight && action === 'start-live') return reply(409, { status: 'Wait for the entry price change to finish.' });
     if (action === 'set-entry-price-weight') {
       const input = req.headers['x-lbank-entry-price-weight'];
@@ -379,17 +422,22 @@ createServer(async (req, res) => {
         savingEntryOverride = false;
       }
     }
-    if (!['start-live', 'stop-live', 'restart-live'].includes(action)) {
+    if (action === 'restart-project' && !runner) {
+      res.once('finish', () => void restartProject(false));
+      restartingProject = true;
+      return reply(202, { status: 'Reloading dashboard…' });
+    }
+    if (!['start-live', 'stop-live', 'restart-live', 'restart-project'].includes(action)) {
       return reply(400, { status: 'Unknown runner action' });
     }
     if (action === 'start-live') {
       if (runner) return reply(409, { status: runnerStatus });
       startLbankRunner();
     } else {
-      if (!runnerReady || !runner?.connected || drainAction) return reply(409, { status: runnerStatus });
+      if ((!runnerReady && action !== 'restart-project') || !runner?.connected || drainAction) return reply(409, { status: runnerStatus });
       const child = runner;
       drainAction = action;
-      runnerStatus = action === 'restart-live' ? 'Restart queued. Waiting for a flat account.' :
+      runnerStatus = action !== 'stop-live' ? 'Restart queued. Waiting for a flat account.' :
         'Stopping after active orders and positions are resolved.';
       child.send('drain', error => {
         if (!error || runner !== child) return;
@@ -416,4 +464,18 @@ createServer(async (req, res) => {
   if (!asset) { res.writeHead(404).end(); return; }
   res.writeHead(200, { 'Content-Type': asset.type + '; charset=utf-8', 'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff' }).end(asset.body);
-}).listen(port, '127.0.0.1', () => console.log('Execution dashboard http://127.0.0.1:' + port + '/'));
+});
+server.listen(port, '127.0.0.1', () => {
+  console.log('Execution dashboard http://127.0.0.1:' + port + '/');
+  const previous = process.argv.find(arg => arg.startsWith('--previous-pid='))?.split('=')[1];
+  if (previous) {
+    const statePath = resolve('runtime/setup-dashboard.json');
+    void readFile(statePath, 'utf8').then(JSON.parse).then(state => {
+      if (String(state.pid) === previous && state.port === port) return saveSchedule(statePath, { ...state, pid: process.pid });
+    }).catch(() => {});
+  }
+  if (previous && process.connected) process.send('dashboard-listening', () => {
+    if (process.connected) process.disconnect();
+  });
+  if (runnerConfigured && process.argv.includes('--resume-live')) startLbankRunner();
+});
