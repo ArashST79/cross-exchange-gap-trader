@@ -1331,6 +1331,26 @@ export class Strategy {
       }
       if (!account) break;
     }
+    // A venue rate-limit window can black out status reads for minutes while
+    // every submitted order was already accepted. Re-verify on a slow cadence
+    // instead of parking entries blocked until an operator intervenes; only a
+    // persistent unresolvable state still becomes an exposure_unknown incident.
+    for (let recheck = 0; recheck < 48; recheck++) {
+      await this.sleep(recheck < 4 ? 4000 : 12000);
+      const late = await this.accountAfterFailure(signal.symbol);
+      if (late?.flat === true && late.openOrderCount === 0) {
+        this.recordPositionClose(signal.symbol);
+        this.halted = false;
+        this.entriesBlocked = false;
+        this.blockReason = null;
+        this.incident = null;
+        await this.journal({ event: 'flat_verified_recovery', signalId: signal.id,
+          hadExposure: true, exitReason: entryState.exitReason,
+          note: 'recovered_after_rate_limit_blind_window', at: this.now() });
+        return;
+      }
+      if (!late) continue;
+    }
     this.incident = { reason: 'recovery_close_unverified', signalId: signal.id,
       positionSide: account?.positionSide ?? null,
       positionQuantity: account?.positionQuantity ?? null,
