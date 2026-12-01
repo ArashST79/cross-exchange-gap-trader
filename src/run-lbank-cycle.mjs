@@ -17,9 +17,9 @@ import { discover } from './universe.mjs';
 import { selectLiveMovers } from './live-movers.mjs';
 import { scanHotCoins } from './scan-hot-coins.mjs';
 import { saveSchedule } from './live/random-schedule.mjs';
-import { countGapOrder, deferMajorEntry, majorEntryCycleFile, ordersPerMajor, prepareMajorEntryCycle, readMajorEntryCycle, setMajorSettings, validMajorSettings, verifyMajorEntryExposure } from './live/major-entry-cycle.mjs';
+import { countGapOrder, deferMajorEntry, majorEntryCycleFile, ordersPerMajor, prepareMajorEntryCycle, readMajorEntryCycle, setMajorOrderCount, validMajorCount, verifyMajorEntryExposure } from './live/major-entry-cycle.mjs';
 import { createMarketCapture } from './live/market-capture.mjs';
-import { entryMarginPlan } from './live/entry-margin.mjs';
+import { entryMarginPlan, entrySizingLeverage } from './live/entry-margin.mjs';
 import { MinuteVolatility, prefillMinuteVolatility } from './live/minute-volatility.mjs';
 import { DurableJournal } from './live/journal.mjs';
 import { acquireLock } from './live/lock.mjs';
@@ -101,7 +101,7 @@ const authorization = {
   // above that or every entry becomes a sizing halt.
   scope: { symbols: [...symbols], maxOrderNotionalUsdt: 100000, maxBaseQuantity: 1e9,
     maxTotalNotionalUsdt: 100000, leveragePolicy: 'accept_current' },
-  grants: { submitOrders: true, cancelOrders: true, setLeverage: true, transferFunds: false },
+  grants: { submitOrders: true, cancelOrders: true, setLeverage: false, transferFunds: false },
   execution: { slippageBps: 10 },
   exit: { holdMsMin: 3000, holdMsMax: 5000 },
 };
@@ -142,7 +142,7 @@ function updateMajorCycle(update) {
   return work;
 }
 
-async function changeControls({ id, action, threshold, leverage, schedule }) {
+async function changeControls({ id, action, threshold, schedule }) {
   const reply = status => process.connected && process.send({ type: 'lbank-controls-result', id, status }, () => {});
   if (!strategyRef || operatorDrain || changingControls || (action !== 'set-gap' && checkingSchedule)) {
     reply('The runner is busy with another change or a major entry. Try again shortly.');
@@ -169,8 +169,8 @@ async function changeControls({ id, action, threshold, leverage, schedule }) {
       await saveSchedule(entryScheduleFile, next);
       dailyEntrySchedule = next;
       if (!entryOverride?.alwaysActive) entryOverride = null;
-    } else if (action === 'set-major' && validMajorSettings(threshold, leverage)) {
-      await updateMajorCycle(state => setMajorSettings(state, threshold, leverage));
+    } else if (action === 'set-major' && validMajorCount(threshold)) {
+      await updateMajorCycle(state => setMajorOrderCount(state, threshold));
     } else {
       reply('Invalid control setting');
       return;
@@ -299,6 +299,7 @@ async function refreshMargin(reason) {
 }
 console.error('live-multi: transport created');
 await durable.append({ event: 'startup_env_snapshot', cwd: process.cwd(),
+  sizingLeverage: entrySizingLeverage, leverageChangesEnabled: authorization.grants.setLeverage,
   directOrders: process.env.LBANK_DIRECT_ORDERS ?? null,
   directH2: process.env.LBANK_DIRECT_H2 ?? null,
   directAfterEntries: process.env.LBANK_DIRECT_AFTER_ENTRIES ?? null,
@@ -331,21 +332,13 @@ try {
   if (!await refreshMargin('startup')) throw new Error('margin_balance_unavailable');
   const previousMajorCycle = await readMajorEntryCycle(majorEntryCycleFile);
   majorEntryCycle = prepareMajorEntryCycle(previousMajorCycle,
-    previousMajorCycle?.majorLeverage != null ? previousMajorCycle.ordersPerMajor : ordersPerMajor);
+    previousMajorCycle?.customOrderCount ? previousMajorCycle.ordersPerMajor : ordersPerMajor);
   if (majorEntryCycle !== previousMajorCycle) {
     await saveSchedule(majorEntryCycleFile, majorEntryCycle);
     await durable.append({ event: 'major_entry_cycle_reset', ordersPerMajor: majorEntryCycle.ordersPerMajor });
   }
   console.error('live-multi: margin balance ' + balance);
-  const leverageReady = new Set();
-  const orderReady = symbol => leverageReady.has(symbol) &&
-    broker.rulesCache.get(symbol)?.rules.contractMultiplier === 1;
-  for (const pair of pairs) {
-    try { await broker.setLeverage(pair.symbol, 20); leverageReady.add(pair.symbol); }
-    catch { console.error('live-multi: leverage_set_failed ' + pair.symbol); }
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-  console.error('live-multi: leverage ready ' + leverageReady.size + '/' + pairs.length);
+  const orderReady = symbol => broker.rulesCache.get(symbol)?.rules.contractMultiplier === 1;
   // Instrument rules are static for the session. Warm the cache at startup so a
   // signal never pays for a rules round trip on the dispatch path.
   let rulesReady = 0;
@@ -370,9 +363,13 @@ try {
   // Margin rule, in order of precedence:
   //   1. 60-90% of balance, but never more than 500 USDT per trade;
   //   2. if that band would start above 500, draw uniformly from 100-500 instead.
-  // An exchange margin rejection invalidates the normal 20x sizing assumption
-  // for this symbol. Future signals size conservatively without resubmitting.
-  const marginPlan = symbol => entryMarginPlan(balance, conservativeSizing.has(symbol) ? 10 : 20);
+  // A margin rejection reduces the budget for later signals on that symbol.
+  // The 20x multiplier is local sizing arithmetic and never sets venue leverage.
+  const marginPlan = symbol => {
+    const plan = entryMarginPlan(balance);
+    if (!plan || !conservativeSizing.has(symbol)) return plan;
+    return { ...plan, minUsdt: plan.minUsdt / 2, maxUsdt: plan.maxUsdt / 2 };
+  };
   const persistedEntryOverride = await readEntryOverride(entryOverrideFile);
   dailyEntrySchedule = await readEntrySchedule(entryScheduleFile);
   const jumpThreshold = await readJumpThreshold(jumpThresholdFile);
@@ -396,7 +393,7 @@ try {
       balance > 0 && orderReady(signal.symbol),
     risk: { maxNotionalUsdt: 100000, marginPlan,
       maxBaseQuantity: 1e9, slippageBps: 10,
-      holdMsMin: 3000, holdMsMax: 5000, leveragePolicy: 'accept_current', leverage: null,
+      holdMsMin: 3000, holdMsMax: 5000, leveragePolicy: 'accept_current', leverage: entrySizingLeverage,
       maxHoldMinMs: 300000, maxHoldMaxMs: 1200000, lateExitMinHoldMs: 10_000, lateExitMaxHoldMs: 60_000,
       emergencySlippageBps: 30, feeRate: 0.0006,
       marketStopExit: true, closeIocFallbackMs: 1000,
@@ -688,11 +685,8 @@ try {
           feeds[pair.symbol] = { binance: 0, binanceBook: 0, lbank: 0,
             binanceAt: null, lbankAt: null, binanceExchangeMs: null, lbankExchangeMs: null, invalid: 0 };
           try {
-            await broker.setLeverage(pair.symbol, 20);
             await broker.rules(pair.symbol, { refresh: true });
-            leverageReady.add(pair.symbol);
           } catch (error) {
-            leverageReady.delete(pair.symbol);
             console.error('rotation setup failed ' + pair.symbol + ' ' + error.message);
           }
           await new Promise(resolve => setTimeout(resolve, 220));
@@ -711,7 +705,6 @@ try {
       authorization.scope.symbols.splice(0, authorization.scope.symbols.length, ...after);
       pairs.splice(0, pairs.length, ...nextPairs);
       for (const symbol of removed) {
-        leverageReady.delete(symbol);
         broker.rulesCache.delete(symbol);
         broker.venueSymbols.delete(symbol);
         delete feeds[symbol];
@@ -765,7 +758,7 @@ try {
       const index = (refreshIndex + offset) % symbols.length;
       const symbol = symbols[index];
       const cached = broker.rulesCache.get(symbol);
-      if (!leverageReady.has(symbol) || (cached && now - cached.at < 5 * 60_000)) continue;
+      if (cached && now - cached.at < 5 * 60_000) continue;
       refreshIndex = (index + 1) % symbols.length;
       ruleRefresh = broker.rules(symbol, { refresh: true })
         .catch(error => console.error('live-multi: rule refresh failed ' + symbol + ' ' + error.message))
@@ -802,17 +795,6 @@ try {
       }
       const orderKind = Math.random() < 0.5 ? 'market' : 'ioc';
       const queued = majorEntryCycle;
-      const majorLeverage = queued.majorLeverage ?? 20;
-      let restoreLeverage = false;
-      try {
-      if (majorLeverage !== 20) {
-        const account = await broker.account(symbol);
-        if (account.flat !== true || account.openOrderCount !== 0) return;
-        leverageReady.delete(symbol);
-        restoreLeverage = true;
-        await broker.setLeverage(symbol, majorLeverage);
-        await broker.rules(symbol, { refresh: true });
-      }
       if (stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
       const claimed = { ...queued, pending: queued.pending.slice(1) };
       await saveSchedule(majorEntryCycleFile, claimed);
@@ -823,7 +805,7 @@ try {
       majorEntryCycle = claimed;
       if (stop.signal.aborted) return;
       console.error('random_entry ' + symbol + ' ' + orderKind);
-      const result = await strategyRef.randomEntry({ symbol, orderKind, majorLeverage, holdMsMin: 300_000, holdMsMax: 900_000 });
+      const result = await strategyRef.randomEntry({ symbol, orderKind, holdMsMin: 300_000, holdMsMax: 900_000 });
       if (result.skipped && result.skipped !== 'unfilled') {
         await saveSchedule(majorEntryCycleFile, queued);
         majorEntryCycle = queued;
@@ -831,18 +813,6 @@ try {
         await durable.append({ event: 'major_entry_deferred', symbol, reason: result.skipped });
       }
       console.error('random_entry_result ' + JSON.stringify(result));
-      } finally {
-        if (restoreLeverage) {
-          const account = await broker.account(symbol).catch(() => null);
-          if (account?.flat === true && account.openOrderCount === 0) {
-            try {
-              await broker.setLeverage(symbol, 20);
-              await broker.rules(symbol, { refresh: true });
-              leverageReady.add(symbol);
-            } catch { console.error('Major leverage restore failed for ' + symbol); }
-          }
-        }
-      }
     } catch (error) {
       nextMajorEntryAttemptAt = Date.now() + 5000;
       console.error('random_entry_error ' + String(error?.message ?? error));
@@ -908,7 +878,7 @@ try {
     success, failure, haltedReason, entrySeen, fill: fillRow, moveThresholdBps,
     completedTrades, lastFlatAt, balance,
     marginRange: marginPlan(),
-    leverageReady: leverageReady.size,
+    sizingLeverage: entrySizingLeverage,
     flat: flatRow, finalAccount, journal: journalPath, authorization: { approvalId: authorization.approvalId,
       symbols: symbols.length, maxOrderNotionalUsdt: authorization.scope.maxOrderNotionalUsdt,
       moveThresholdBps, leveragePolicy: authorization.scope.leveragePolicy,

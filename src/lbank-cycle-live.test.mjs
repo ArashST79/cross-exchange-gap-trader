@@ -1295,16 +1295,16 @@ test('recovery cancels the symbol open order before closing a real position', as
 });
 
 
-test('marginPlan sizes notional from margin and pinned leverage', async () => {
+test('marginPlan sizes at 20x when the account uses 5x and has no leverage setter', async () => {
   const clock = fakeClock();
   const market = seedMarket(Market);
   const rows = [];
   let position = 0;
   const broker = {
     account: async () => position > 0
-      ? { flat: false, openOrderCount: 0, leverage: 20, marginMode: 'cross',
+      ? { flat: false, openOrderCount: 0, leverage: 5, marginMode: 'cross',
           positionSide: 'buy', positionQuantity: position }
-      : { flat: true, openOrderCount: 0, leverage: null, marginMode: null,
+      : { flat: true, openOrderCount: 0, leverage: 5, marginMode: 'cross',
           positionSide: null, positionQuantity: 0 },
     rules: async () => ({ priceTick: 0.1, volumeTick: 0.1, minVolume: 0.1, contractMultiplier: 0.001 }),
     submitIoc: async request => ({ accepted: true,
@@ -1321,7 +1321,7 @@ test('marginPlan sizes notional from margin and pinned leverage', async () => {
     risk: { maxNotionalUsdt: 10000,
       marginPlan: () => ({ minUsdt: 16, maxUsdt: 24, leverage: 20 }),
       maxBaseQuantity: 1e9, slippageBps: 10, holdMs: 1,
-      leveragePolicy: 'accept_current', leverage: null, requireDepth: true } });
+      leveragePolicy: 'accept_current', leverage: 20, requireDepth: true } });
   await strategy.onSignal({ id: 's-margin', symbol: 'BTCUSDT', side: 'buy',
     at: { wallMs: clock.epoch, monoMs: 0 }, signalPrice: 96480 });
   const selected = rows.find(row => row.event === 'size_selected');

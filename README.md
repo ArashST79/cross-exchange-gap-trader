@@ -53,7 +53,7 @@ npm run dashboard
 npm run dashboard:bitbase
 ~~~
 
-The [LBank dashboard](http://127.0.0.1:8793/) shows runner controls, active or idle state, available balance, jump threshold, and major-entry count and leverage. The [Bitbase dashboard](http://127.0.0.1:8794/) uses the same order details layout with its own runner and journal.
+The [LBank dashboard](http://127.0.0.1:8793/) shows runner controls, active or idle state, available balance, jump threshold, and major-entry count. LBank orders use the leverage already set on each contract. The [Bitbase dashboard](http://127.0.0.1:8794/) uses the same order details layout with its own runner and journal.
 
 For live use, connect a signed-in Chrome session through the configured loopback Chrome debugging port. Copy `.env.example` to `.env` and set `CDP_PORT` to your browser debugging port. The example includes the shared browser signing value and enables dashboard launch controls. `npm run dashboard` loads `.env` automatically when present. Starting the dashboard does not start trading; use its Start control when ready. Account authentication still comes from your signed-in browser session.
 

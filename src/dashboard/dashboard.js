@@ -840,13 +840,11 @@ async function refreshLbankRunner() {
     const gapInput = $('lbankGap');
     if (!gapInput.value && Number.isFinite(currentLbankGap)) gapInput.value = currentLbankGap;
     set('lbankGapCurrent', Number.isFinite(currentLbankGap) ? 'Current: ' + currentLbankGap + ' bps' : '');
-    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'majorLeverage', 'applyMajorSettings']) $(id).disabled =
+    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings']) $(id).disabled =
       !state.canChangeControls || lbankStartPending;
     if (state.majorSettings) {
       if (!$('majorCount').value) $('majorCount').value = state.majorSettings.ordersPerMajor ?? 10;
-      if (!$('majorLeverage').value) $('majorLeverage').value = state.majorSettings.majorLeverage ?? 20;
-      set('majorSettingsCurrent', (state.majorSettings.ordersPerMajor ?? 10) + ' orders · ' +
-        (state.majorSettings.majorLeverage ?? 20) + '× currently applied');
+      set('majorSettingsCurrent', (state.majorSettings.ordersPerMajor ?? 10) + ' orders · 20× sizing assumption');
     }
     renderEntryHours(state.entrySchedule, state.canSetHours);
     refreshDailyHours(state);
@@ -864,13 +862,13 @@ async function refreshLbankRunner() {
     stopLbankButton.disabled = true;
     restartLbankButton.disabled = true;
     if ($('restartProject')) $('restartProject').disabled = true;
-    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'majorLeverage', 'applyMajorSettings']) $(id).disabled = true;
+    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings']) $(id).disabled = true;
     $('lbankEntryPriceWeight').disabled = $('applyLbankEntryPrice').disabled = true;
     lbankRunnerStatus.textContent = 'Live runner status unavailable';
   }
 }
 
-async function sendLbankAction(action, threshold, leverage) {
+async function sendLbankAction(action, threshold) {
   lbankStartError = '';
   resetLbankConfirmation();
   lbankStartPending = true;
@@ -882,14 +880,13 @@ async function sendLbankAction(action, threshold, leverage) {
   hoursIdle.disabled = true;
   hoursScheduled.disabled = true;
   if (hoursAlways) hoursAlways.disabled = true;
-  for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'majorLeverage', 'applyMajorSettings']) $(id).disabled = true;
+  for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings']) $(id).disabled = true;
   $('lbankEntryPriceWeight').disabled = $('applyLbankEntryPrice').disabled = true;
   lbankRunnerStatus.textContent = 'Sending request…';
   try {
     const headers = { [isBitbase ? 'X-Bitbase-Action' : 'X-LBank-Action']: action };
     if (action === 'set-major') {
       headers['X-LBank-Major-Count'] = String(threshold);
-      headers['X-LBank-Major-Leverage'] = String(leverage);
     } else if (action === 'set-entry-price-weight') {
       headers['X-LBank-Entry-Price-Weight'] = String(threshold);
     } else if (threshold !== undefined) headers['X-LBank-Gap-Bps'] = String(threshold);
@@ -916,7 +913,7 @@ $('lbankEntryPriceForm').addEventListener('submit', event => {
 $('deferMajor').addEventListener('click', () => void sendLbankAction('defer-major'));
 $('majorSettings').addEventListener('submit', event => {
   event.preventDefault();
-  void sendLbankAction('set-major', $('majorCount').valueAsNumber, $('majorLeverage').valueAsNumber);
+  void sendLbankAction('set-major', $('majorCount').valueAsNumber);
 });
 
 startLbankButton.addEventListener('click', () => {
@@ -925,7 +922,7 @@ startLbankButton.addEventListener('click', () => {
   startLbankButton.textContent = 'Confirm live start';
   cancelLbankStart.hidden = false;
   lbankRunnerStatus.textContent = isBitbase ? 'This can place real Bitbase futures orders.' :
-    'This can change leverage and place real futures orders on the signed-in account.';
+    'This can place real futures orders using the signed-in account’s existing contract leverage.';
 });
 stopLbankButton.addEventListener('click', () => void sendLbankAction('stop-live'));
 $('restartProject')?.addEventListener('click', () => void sendLbankAction('restart-project'));

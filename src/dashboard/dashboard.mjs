@@ -9,7 +9,7 @@ import { join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { journalModel } from './journal-model.mjs';
 import { createPositionTimelines, positionTimelinePath } from '../bitunix/position-timeline.mjs';
-import { majorEntryCycleFile, readMajorEntryCycle, validMajorSettings } from '../live/major-entry-cycle.mjs';
+import { majorEntryCycleFile, readMajorEntryCycle, validMajorCount } from '../live/major-entry-cycle.mjs';
 import { entryOverrideFile, entryScheduleFile, entryScheduleStatus, makeEntryOverride, readEntryOverride, readEntrySchedule } from '../live/entry-hours.mjs';
 import { defaultDailySchedule, validateDailySchedule } from '../live/daily-entry-schedule.mjs';
 import { saveSchedule } from '../live/random-schedule.mjs';
@@ -74,7 +74,7 @@ async function restartProject(resumeLive) {
   server.closeAllConnections();
 }
 
-function sendRunnerControl(child, action, threshold, leverage, schedule) {
+function sendRunnerControl(child, action, threshold, schedule) {
   return new Promise(resolve => {
     const id = randomUUID();
     function finish(error) {
@@ -90,7 +90,7 @@ function sendRunnerControl(child, action, threshold, leverage, schedule) {
     const timeout = setTimeout(() => finish('Runner did not confirm the change. Check the current value.'), 3000);
     child.on('message', onMessage);
     child.once('exit', onExit);
-    child.send({ type: 'lbank-controls', id, action, threshold, leverage, schedule }, error => {
+    child.send({ type: 'lbank-controls', id, action, threshold, schedule }, error => {
       if (error) finish('Could not reach the runner');
     });
   });
@@ -380,7 +380,7 @@ const server = createServer(async (req, res) => {
         try { schedule = { ...validateDailySchedule(JSON.parse(body)), revision: randomUUID() }; }
         catch (error) { return reply(400, { status: error instanceof SyntaxError ? 'Invalid schedule JSON.' : error.message }); }
         if (runner) {
-          const error = await sendRunnerControl(runner, action, null, null, schedule);
+          const error = await sendRunnerControl(runner, action, null, schedule);
           if (error) return reply(409, { status: error });
         } else {
           await mkdir(runtimeDirectory, { recursive: true });
@@ -395,13 +395,12 @@ const server = createServer(async (req, res) => {
     if (['set-gap', 'defer-major', 'set-major'].includes(action)) {
       if (!runnerReady || !runner?.connected || drainAction) return reply(409, { status: runnerStatus });
       const threshold = Number(req.headers[action === 'set-major' ? 'x-lbank-major-count' : 'x-lbank-gap-bps']);
-      const leverage = Number(req.headers['x-lbank-major-leverage']);
       if (action === 'set-gap' && !validJumpThreshold(threshold)) {
         return reply(400, { status: 'Enter a positive gap threshold in basis points' });
       }
-      if (action === 'set-major' && !validMajorSettings(threshold, leverage))
-        return reply(400, { status: 'Enter a positive whole order count and leverage from 10× to 50×' });
-      const error = await sendRunnerControl(runner, action, threshold || null, leverage || null);
+      if (action === 'set-major' && !validMajorCount(threshold))
+        return reply(400, { status: 'Enter a positive whole order count' });
+      const error = await sendRunnerControl(runner, action, threshold || null);
       return error ? reply(409, { status: error }) : reply(200, { status: 'Applied' });
     }
     if (['hours-active', 'hours-idle', 'hours-scheduled', 'hours-always'].includes(action)) {
