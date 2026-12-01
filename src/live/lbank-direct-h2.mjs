@@ -99,7 +99,7 @@ export function createDirectH2({
     return connecting;
   }
 
-  async function post({ path, headers, body, signal }) {
+  async function post({ path, headers, body, signal, method = 'POST' }) {
     const current = await ensureSession();
     return await new Promise((resolve, reject) => {
       const started = performance.now();
@@ -114,7 +114,7 @@ export function createDirectH2({
         else resolve(result);
       };
       const stream = current.request(
-        { ':method': 'POST', ':authority': authority, ':scheme': 'https', ':path': path, ...headers },
+        { ':method': method, ':authority': authority, ':scheme': 'https', ':path': path, ...headers },
         { endStream: false });
       const onAbort = () => {
         try { stream.close(http2.constants.NGHTTP2_CANCEL); } catch { /* already closed */ }
@@ -157,7 +157,8 @@ export function createDirectH2({
           finish(error);
         }
       });
-      stream.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+      stream.end(body === undefined || body === null ? undefined :
+        (typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body)));
     });
   }
 

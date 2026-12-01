@@ -6,11 +6,24 @@
 const LIB = '../lbank/lbank-lib.mjs';
 
 import { createDirectH2, CHROME_ACCEPT_ENCODING } from './lbank-direct-h2.mjs';
+import { readFile } from 'node:fs/promises';
 
 const REQUEST_TIMEOUT_MS = Number(process.env.LIVE_REQUEST_TIMEOUT_MS ?? 8000);
 const ORDER_ACK_TIMEOUT_MS = 36_000;
 const ORDER_INSERT = '/cfd/cff/v1/SendOrderInsert';
 const ORDER_URL = 'https://uuapi.rerrkvifj.com' + ORDER_INSERT;
+
+// LBANK_SESSION_FILE replaces the live Chrome read entirely for bulk accounts:
+// a harvested {token, uid, deviceId} JSON signs every request from Node.
+// The file is re-read periodically so a fresh harvest updates without a restart.
+async function readSessionFile(path) {
+  const raw = await readFile(path, 'utf8');
+  const parsed = JSON.parse(raw);
+  if (!parsed?.headers?.['ex-token']) throw new Error('session_file_missing_ex_token');
+  return parsed;
+}
+const SESSION_FILE_PATH = process.env.LBANK_SESSION_FILE ?? null;
+const SESSION_FILE_RELOAD_MS = Number(process.env.LBANK_SESSION_RELOAD_MS ?? 30_000);
 
 // Chrome adds fetch-metadata and client-hint headers after the script-set ones.
 // Only when the session cannot report them (older fixtures) are guesses omitted.
@@ -49,13 +62,17 @@ export async function createLbankTransport({
   directH2 = process.env.LBANK_DIRECT_H2 === '1',
   fetchOrder = fetch, h2Client,
   directAfterEntries = Math.max(0, Number(process.env.LBANK_DIRECT_AFTER_ENTRIES ?? 0) | 0),
+  sessionFile = SESSION_FILE_PATH,
 } = {}) {
   const lib = library ?? await import(new URL(LIB, import.meta.url).href);
   let signingSession;
   let sessionReadAt = -Infinity;
   let sessionRefresh;
   let refreshTimer;
-  const direct = directOrders && directH2
+  // Session-file mode is always all-direct: without a browser there is no
+  // browser-routed traffic, so every signed request leaves through Node.
+  const allDirect = Boolean(sessionFile);
+  const direct = allDirect || (directOrders && directH2)
     ? h2Client ?? createDirectH2()
     : null;
   // Session warm-up: the first N order submissions of a runner session travel
@@ -64,9 +81,22 @@ export async function createLbankTransport({
   const warmupEntries = directAfterEntries;
   let browserRoutedSubmissions = 0;
 
+  let fileSession;
+  let fileReadAt = -Infinity;
+  async function readSessionFileSession() {
+    const now = performance.now();
+    if (fileSession && now - fileReadAt < SESSION_FILE_RELOAD_MS) return fileSession;
+    const parsed = await readSessionFile(sessionFile);
+    fileSession = parsed;
+    fileReadAt = performance.now();
+    return fileSession;
+  }
+
   async function refreshSigningSession() {
     if (!sessionRefresh) {
-      sessionRefresh = Promise.resolve().then(() => lib.readSigningSession()).then(session => {
+      sessionRefresh = Promise.resolve().then(() => sessionFile
+        ? readSessionFileSession()
+        : lib.readSigningSession()).then(session => {
         signingSession = session;
         sessionReadAt = performance.now();
       }).catch(error => {
@@ -77,18 +107,20 @@ export async function createLbankTransport({
     await sessionRefresh;
   }
 
-  async function sendDirectOrder(body, signal) {
+  async function sendDirectRequest(path, method, body, signal) {
     const started = performance.now();
     if (!signingSession || started - sessionReadAt >= SESSION_MAX_AGE_MS) {
       await refreshSigningSession();
     }
     signal.throwIfAborted();
-    const signed = lib.signSessionRequest(signingSession, ORDER_INSERT, 'POST');
+    const signed = lib.signSessionRequest(signingSession, path, method);
     const headers = directRequestHeaders(signed);
     const sending = performance.now();
+    const hasBody = method !== 'GET' && method !== 'HEAD';
+    const payload = hasBody ? JSON.stringify(body) : undefined;
     if (direct) {
       const response = await direct.post({
-        path: ORDER_INSERT, headers, body: JSON.stringify(body), signal,
+        path, headers, method, body: payload, signal,
       });
       const finished = performance.now();
       const bodyMs = Number(response.timing?.response_body_ms);
@@ -102,9 +134,9 @@ export async function createLbankTransport({
         direct_h2: true,
       } };
     }
-    const response = await fetchOrder(ORDER_URL, {
-      method: 'POST', headers,
-      body: JSON.stringify(body), signal, redirect: 'error',
+    const response = await fetchOrder('https://uuapi.rerrkvifj.com' + path, {
+      method, headers,
+      body: payload, signal, redirect: 'error',
     });
     const headersAt = performance.now();
     const text = await response.text();
@@ -118,8 +150,38 @@ export async function createLbankTransport({
     } };
   }
 
+  // Session-file sizing: the venue's USDT ledger rows carry a running Balance
+  // after every transaction; the newest row's Balance is the wallet figure the
+  // order panel would display. The runner only sizes entries while flat, so
+  // wallet balance equals spendable margin at sizing time.
+  const ACCOUNT_DETAIL = '/cfd/cff/v1/AccountDetail?ProductGroup=SwapU';
+  async function marginBalanceDirect() {
+    await refreshSigningSession();
+    const signed = lib.signSessionRequest(signingSession, ACCOUNT_DETAIL, 'GET');
+    const response = await direct.post({
+      path: ACCOUNT_DETAIL, headers: directRequestHeaders(signed), method: 'GET',
+    });
+    let parsed = null;
+    try { parsed = JSON.parse(response.body); } catch { parsed = null; }
+    if (parsed?.code !== 200) return null;
+    const rows = parsed.data?.list?.resultList;
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+    const newest = rows.reduce((a, b) =>
+      (Number(b?.InsertTime ?? 0) > Number(a?.InsertTime ?? 0) ? b : a));
+    const value = Number(newest?.Balance);
+    return Number.isFinite(value) && value > 0 ? value : null;
+  }
+
   return {
     async warm() {
+      if (allDirect) {
+        // No browser exists in session-file mode: warm the h2 session and the
+        // signing session read, nothing else. A broken session file is fatal
+        // and must surface here instead of failing silently at order time.
+        if (direct) await direct.warm();
+        await refreshSigningSession();
+        return;
+      }
       await lib.warmPage();
       if (!directOrders || refreshTimer) return;
       if (direct) await direct.warm();
@@ -132,9 +194,10 @@ export async function createLbankTransport({
       refreshTimer = undefined;
       signingSession = undefined;
       try { await direct?.close(); } catch { /* closing is best effort */ }
-      try { await lib.closePage(); } catch { /* closing is best effort */ }
+      if (!allDirect) { try { await lib.closePage(); } catch { /* closing is best effort */ } }
     },
     async marginBalance() {
+      if (allDirect) return await marginBalanceDirect();
       // Size against spendable futures funds from the order panel.
       const raw = await lib.pageRun(`return (() => {
         const lines = (document.body.innerText || '').split(String.fromCharCode(10)).map(s => s.trim());
@@ -156,11 +219,10 @@ export async function createLbankTransport({
       const isOrder = method === 'POST' && path === ORDER_INSERT;
       // Warm-up routing: count browser-routed submissions; once the threshold
       // is met, later submissions leave through the node-direct transport.
-      let useDirect = directOrders && isOrder;
-      if (useDirect && warmupEntries > 0) {
-        if (browserRoutedSubmissions < warmupEntries) useDirect = false;
-      }
-      if (isOrder && directOrders) {
+      // In session-file mode there is no browser, so everything is direct.
+      let useDirect = allDirect || (directOrders && isOrder);
+      if (!allDirect && isOrder && directOrders) {
+        if (useDirect && warmupEntries > 0 && browserRoutedSubmissions < warmupEntries) useDirect = false;
         if (!useDirect) browserRoutedSubmissions++;
         else browserRoutedSubmissions = Math.max(browserRoutedSubmissions, warmupEntries);
       }
@@ -187,7 +249,7 @@ export async function createLbankTransport({
         const abort = useDirect ? new AbortController() : null;
         try {
           response = await Promise.race([
-            useDirect ? sendDirectOrder(body, abort.signal) : lib.pageApi(path, method, body),
+            useDirect ? sendDirectRequest(path, method, body, abort.signal) : lib.pageApi(path, method, body),
             new Promise((_, reject) => {
               timer = setTimeout(() => {
                 const error = new Error('transport_request_timeout');
@@ -223,7 +285,7 @@ export async function createLbankTransport({
             lastReason = 'non_json_response_' + response.status;
             // A non-JSON body usually means the signed page lost its state. Re-warm
             // once before giving up, then keep the normal spacing.
-            if (attempt === 2) { try { await lib.warmPage(); } catch { /* best effort */ } }
+            if (!allDirect && attempt === 2) { try { await lib.warmPage(); } catch { /* best effort */ } }
           }
         }
         if (attempt < maxAttempts) {

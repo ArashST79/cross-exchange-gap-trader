@@ -277,7 +277,7 @@ let lastMarginReadAt = 0;
 async function refreshMargin(reason) {
   const previousBalance = balance;
   balance = null;
-  // Let LBank's balance panel receive the update after venue-confirmed flatness.
+  // Allow the venue's available balance to settle after a confirmed close.
   if (reason === 'confirmed_close') await new Promise(resolve => setTimeout(resolve, 750));
   let refreshed = null;
   try { refreshed = await transport.marginBalance(); }
