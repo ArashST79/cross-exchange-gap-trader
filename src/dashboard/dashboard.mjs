@@ -254,6 +254,7 @@ createServer(async (req, res) => {
       catch { return reply(500, { status: 'Could not read the saved daily schedule.' }); }
       return reply(200, { canStart: runnerConfigured && !runner,
       canStop: Boolean(runnerReady && runner?.connected && !drainAction), status: runnerStatus,
+      researchUpload: await readFile(join(runtimeDirectory, 'research-upload/status.json'), 'utf8').then(JSON.parse).catch(() => null),
       canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
       experimentProfile: readProfile(join(runtimeDirectory, profileFile)),
       canSetExperiment: runnerConfigured && !runner && !savingEntryOverride,

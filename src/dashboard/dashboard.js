@@ -808,6 +808,16 @@ async function refreshLbankRunner() {
   try {
     const response = await fetch(runnerEndpoint);
     const state = await response.json();
+    const uploadLabel = $('researchUploadStatus');
+    if (uploadLabel && !isBitbase) {
+      const upload = state.researchUpload;
+      const stale = upload && Date.now() - upload.updatedAt > 60_000;
+      uploadLabel.textContent = !upload ? 'Research uploads: no session recorded yet' :
+        'Research uploads: ' + (stale ? 'last report is stale' : upload.error ? 'retrying' : 'worker reporting') +
+        ' · ' + upload.pendingObjects + ' queued · last upload ' +
+        (upload.lastUploadAt ? new Date(upload.lastUploadAt).toLocaleTimeString() : 'not yet') +
+        ' · account ' + (upload.accountUid || 'unattributed');
+    }
     currentLbankGap = state.gapThreshold;
     const entryPriceWeight = state.entryPriceWeight;
     const entryPriceInput = $('lbankEntryPriceWeight');

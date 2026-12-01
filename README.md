@@ -86,3 +86,10 @@ This is a historical snapshot, not a live feed or complete exchange history. Fil
 | [Latency](docs/latency.md) | Timing definitions, transport and reproducible measurements |
 
 The deterministic execution path does not call an LLM. OpenClaw and DeepSeek are optional operational tools, not dependencies of the strategy. A visible cross-exchange gap is not proof of available liquidity or profitability.
+
+### Automatic research storage
+
+LBank sessions now archive order journals, signal diagnostics and event-time market
+windows to the configured private R2 bucket automatically. See
+[automatic research uploads](docs/automatic-research-uploads.md) for setup, coverage,
+account attribution, queue recovery and dashboard status.

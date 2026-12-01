@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createResearchRecorder } from './research/recorder.mjs';
 import { entryPriceWeightFile, readEntryPriceWeight, validEntryPriceWeight } from './live/jump-gap-entry.mjs';
 import { jumpGapEntry } from './live/jump-gap-entry.mjs';
 import { ExperimentProfiles, profileFile, profileStateFile, readProfile, validateProfile, entryFeatures, tradingDecision } from './live/experiment-profiles.mjs';
@@ -190,7 +191,10 @@ const routineDiagnostics = new Set([
   'size_clamped_to_max_volume',
 ]);
 
+let research;
 async function tap(row) {
+  try { research?.event(row, { diagnostic: routineDiagnostics.has(row.event) }); }
+  catch (error) { console.error('Research event failed:', error.code || error.name); }
   if (routineDiagnostics.has(row.event)) return;
   if (row.event === 'flat_verified' || (row.event === 'flat_verified_recovery' && row.hadExposure === true)) {
     row = { ...row, nextEntryAt: strategyRef?.globalCooldownUntil };
@@ -307,6 +311,14 @@ let ruleRefresh;
 try {
   await transport.warm();
   console.error('live-multi: transport warm');
+  try {
+    const accountUid = await transport.researchAccountUid().catch(() => null);
+    research = createResearchRecorder({ market, runtime: process.cwd(), journalPath,
+      sessionId: stamp, startedAt: started, accountUid,
+      accountLabel: process.env.RESEARCH_ACCOUNT_LABEL || null,
+      settings: { experimentProfile, legacyConstructorMoveThresholdBps: moveThresholdBps } });
+  } catch (error) { console.error('Research recorder startup failed:', error.code || error.name); }
+
   broker = new LbankFuturesBroker({ transport, journal: tap, authorization,
     volumeMultiple: 1, entryFillGraceMs: 800, ruleTtlMs: 30 * 60_000,
     venueSymbols: new Map(pairs.map(pair => [pair.symbol, pair.lbank.symbol])) });
@@ -905,6 +917,7 @@ try {
   summaryWritten = true;
   clearInterval(keepAlive);
   await durable.close();
+  await research?.close();
   const { writeFile } = await import('node:fs/promises');
   await writeFile(resultPath, JSON.stringify(summary, null, 2) + '\n');
   console.log(JSON.stringify(summary, null, 2));
@@ -922,6 +935,7 @@ try {
   console.error(JSON.stringify({ failed: true, reason: String(error?.message ?? error) }));
   clearInterval(keepAlive);
   try { await durable.close(); } catch {}
+  await research?.close().catch(() => {});
   try { await lock.release(); } catch {}
   try { await transport.close(); } catch {}
   process.exitCode = 1;

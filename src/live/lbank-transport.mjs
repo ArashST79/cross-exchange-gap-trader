@@ -173,6 +173,12 @@ export async function createLbankTransport({
   }
 
   return {
+    async researchAccountUid() {
+      // Only a non-secret account identifier leaves this transport. Never return
+      // the token/session to the recorder. Called once outside order dispatch.
+      const session = signingSession ?? await (sessionFile ? readSessionFileSession() : lib.readSigningSession());
+      return String(session?.headers?.['ex-uid'] ?? '') || null;
+    },
     async warm() {
       if (allDirect) {
         // No browser exists in session-file mode: warm the h2 session and the
