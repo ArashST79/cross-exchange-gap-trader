@@ -262,4 +262,81 @@ test('LBank market stop encodes a close and sends no limit price', async () => {
   assert.equal(requests[0].body.OrderPriceType, '4');
   assert.equal(requests[0].body.OrderType, '1');
   assert.equal('Price' in requests[0].body, false);
+  await broker.submitIoc({ ...request, orderKind: 'ioc' });
+  assert.equal(requests[1].body.OrderPriceType, '0');
+  assert.equal(requests[1].body.OrderType, '1');
+  assert.equal(requests[1].body.OffsetFlag, '1');
+  await broker.submitIoc({ ...request, iocFallback: true });
+  assert.equal(requests[2].body.OrderPriceType, '4');
+  assert.equal(requests[2].body.OffsetFlag, '1');
+  assert.equal('Price' in requests[2].body, false);
+});
+
+test('one IOC exit escalates at its deadline for the verified remainder, independently of fill history', async () => {
+  for (const residual of [0, 1, 4]) {
+    let ms = 0;
+    let qty = 4;
+    let decisions = 0;
+    const sends = [];
+    const history = Promise.withResolvers();
+    const context = {
+      closeOnce: Strategy.prototype.closeOnce,
+      risk: { closeIocFallbackMs: 1000, marketStopExit: true, slippageBps: 10 },
+      now: () => ({ wallMs: ms, monoMs: ms }),
+      market: { snapshot: () => ms < 1000 ? { lbankUsable: true, lbank: { executablePrice: 100 } } : null },
+      journal: async () => {},
+      runExitPolicy: async () => { decisions++; return { reason: 'opposite_gap' }; },
+      accountAfterFailure: async () => ({ flat: qty === 0, positionSide: 'sell', positionQuantity: qty, openOrderCount: 0 }),
+      sleep: async delay => { ms += delay; },
+      async order(signal, phase, order) {
+        sends.push([ms, order.orderKind, order.quantity, order.reduceOnly, order.side]);
+        if (order.orderKind === 'ioc') {
+          qty = residual;
+          ms += 170;
+          if (!qty) history.resolve();
+          return { dispatch: { monoMs: 0 }, audit: history.promise };
+        }
+        qty = 0;
+        history.resolve();
+      },
+    };
+    const result = await Strategy.prototype.exitWithPolicy.call(context, {
+      signal: { id: 'exit', symbol: 'TEST' }, side: 'sell', exitSide: 'buy', exitPlan: { entryPrice: 100, quantity: 4 },
+    }, { contractMultiplier: 1 });
+    assert.equal(result.closed, true);
+    assert.equal(decisions, 1);
+    assert.deepEqual(sends, [[0, 'ioc', 4, true, 'buy'],
+      ...(residual ? [[1000, 'market', residual, true, 'buy']] : [])]);
+  }
+});
+
+test('broker reconciliation of the first IOC can finish after the market fallback is dispatched', async () => {
+  const history = Promise.withResolvers();
+  let ms = 1000, qty = 4;
+  const sends = [], events = [];
+  const strategy = new Strategy({
+    risk: { closeIocFallbackMs: 1000, marketStopExit: true, slippageBps: 10,
+      maxNotionalUsdt: 1000, holdMs: 1000, leverage: 1 },
+    now: () => ({ wallMs: ms, monoMs: ms }), sleep: async delay => { ms += delay; },
+    market: { snapshot: () => ({ lbankUsable: true, lbank: { executablePrice: 100 } }) },
+    journal: async row => events.push(row),
+    broker: {
+      async account() { return { flat: qty === 0, positionSide: 'buy', positionQuantity: qty, openOrderCount: 0 }; },
+      async submitIoc(req) {
+        sends.push([req.orderKind, req.side, req.quantity, ms]);
+        if (req.iocFallback) { qty = 0; history.resolve(); } else { qty = 2; }
+        return { accepted: true, orderId: req.orderKind };
+      },
+      async reconcile(req) {
+        if (req.orderKind === 'ioc') await history.promise;
+        return { clientOrderId: req.clientOrderId, terminal: true, remainingOpen: false, fills: [] };
+      },
+    },
+  });
+  const state = { signal: { id: 'close', symbol: 'TEST', at: strategy.now() },
+    side: 'buy', exitSide: 'sell', exitPlan: { entryPrice: 100, quantity: 4 } };
+  const result = await strategy.closeOnce(state, { contractMultiplier: 1, priceTick: 0.01 }, 'opposite_gap');
+  assert.equal(result.closed, true);
+  assert.deepEqual(sends, [['ioc', 'sell', 4, 1000], ['market', 'sell', 2, 2000]]);
+  assert.equal(events.filter(r => r.event === 'order_reconciled').length, 2);
 });

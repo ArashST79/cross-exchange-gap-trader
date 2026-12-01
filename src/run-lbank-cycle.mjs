@@ -387,7 +387,7 @@ try {
       holdMsMin: 3000, holdMsMax: 5000, leveragePolicy: 'accept_current', leverage: null,
       maxHoldMinMs: 300000, maxHoldMaxMs: 1200000, lateExitMinHoldMs: 10_000, lateExitMaxHoldMs: 60_000,
       emergencySlippageBps: 30, feeRate: 0.0006,
-      marketStopExit: true,
+      marketStopExit: true, closeIocFallbackMs: 1000,
       stopPolicyFor: (symbol, at) => volatility.plan(symbol, at),
       signalMode: 'confirmed_binance_jump', jumpConfirmations: 1,
       entryPricing: 'binance_jump', exitGapMode: 'random',
@@ -430,6 +430,8 @@ try {
   await durable.append({ event: 'entry_signal_policy', signalMode: 'confirmed_binance_jump',
     ...confirmedJumpPolicy, thresholdBps: jumpThreshold, confirmations: strategy.signals.confirmations,
     maxAttempts: 1, orderKind: 'ioc', entryReferenceShare });
+  await durable.append({ event: 'exit_order_policy', firstOrderKind: 'ioc', fallbackOrderKind: 'market',
+    fallbackDelayMs: strategy.risk.closeIocFallbackMs, stopOrderKind: 'market', reduceOnly: true });
   if (process.env.LBANK_CONTINUOUS_CAPTURE === '1') {
     capture = await createMarketCapture('market-capture',
       error => console.error('market capture write failed ' + (error.code ?? error.name)));

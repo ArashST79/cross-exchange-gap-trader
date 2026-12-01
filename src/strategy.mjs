@@ -516,44 +516,43 @@ export class Strategy {
     }
   }
 
-  // Closes the position and proves it: read the account, if a position remains send
-  // another reduce-only close, then read again. An order status is never taken as
-  // proof of closure; only a flat account with no open order ends the loop.
-  // One close attempt: send a reduce-only close, then ask the venue whether the
-  // position is actually gone. An unfilled close is not a reason to fire another
-  // order at once; the caller returns to the exit policy and waits for the next
-  // qualifying condition.
-  async closeOnce(entryState, rules, reason) {
+  async closeOnce(entryState, rules, reason, before = undefined) {
     const { signal, side, exitSide } = entryState;
     const symbol = signal.symbol;
     const plan = entryState.exitPlan;
-    const before = await this.accountAfterFailure(symbol);
+    if (before === undefined) before = await this.accountAfterFailure(symbol);
     if (before?.flat === true && before.openOrderCount === 0) {
       return { closed: true, account: before, reason: positive(this.risk?.manualClosePollMs) && !entryState.botCloseAttempted
         ? 'manual_close' : reason };
     }
     const marketStop = this.risk?.marketStopExit === true && isStopLoss(reason);
-    if (marketStop && (!positive(before?.positionQuantity) || before.positionSide !== side)) {
+    const fallback = entryState.closeIocAttempted === true;
+    const marketClose = marketStop || fallback;
+    const firstIoc = !marketClose && positive(this.risk?.closeIocFallbackMs);
+    if ((marketClose || firstIoc) && (!positive(before?.positionQuantity) || before.positionSide !== side ||
+        ((firstIoc || fallback) && before.openOrderCount !== 0))) {
       return { closed: false, account: before };
     }
     const remaining = before && positive(before.positionQuantity) && before.positionSide === side
       ? before.positionQuantity : (plan?.quantity ?? 0);
     if (!positive(remaining)) return { closed: false, account: before };
     const quote = this.market.snapshot(symbol, exitSide, this.now().wallMs);
-    if (!marketStop && (!quote?.lbankUsable || !positive(quote.lbank?.executablePrice))) {
+    if (!marketClose && (!quote?.lbankUsable || !positive(quote.lbank?.executablePrice))) {
       await this.journal({ event: 'close_attempt_skipped', signalId: signal.id, symbol,
         reason: 'quote_unusable', exitReason: reason, at: this.now() });
       return { closed: false, account: before };
     }
     const sign = exitSide === 'buy' ? 1 : -1;
     const slipBps = Math.max(this.risk.slippageBps, this.risk.emergencySlippageBps ?? 30);
-    const reference = positive(quote?.lbank?.executablePrice) ? quote.lbank.executablePrice : plan?.entryPrice;
+    const reference = positive(quote?.lbank?.executablePrice) ? quote.lbank.executablePrice :
+      (before?.positionOpenPrice ?? plan?.entryPrice);
     const cap = reference * (1 + sign * slipBps / 10000);
     const tick = rules?.priceTick;
-    const price = marketStop ? reference : positive(tick)
+    const price = marketClose ? reference : positive(tick)
       ? Number(((sign === 1 ? Math.floor(cap / tick) : Math.ceil(cap / tick)) * tick).toPrecision(15))
       : quote.lbank.executablePrice;
     const planRef = entryState.exitPlan;
+    const orderKind = marketClose ? 'market' : firstIoc ? 'ioc' : 'limit';
     await this.journal({ event: 'exit_dispatch', signalId: signal.id, symbol,
       holdBasis: 'first_confirmed_entry_fill', holdPolicy: 'exit_policy',
       holdMs: planRef ? this.now().wallMs - planRef.clockStart : null,
@@ -561,18 +560,39 @@ export class Strategy {
       submitToExitDispatchMs: entryState.entry?.dispatch ? duration(entryState.entry.dispatch, this.now()) : null,
       fillToExitDispatchMs: entryState.entry?.observed ? duration(entryState.entry.observed, this.now()) : null,
       exitReason: reason, deadlineAt: planRef?.deadlineAt ?? null, maxHoldMs: planRef?.maxHoldMs ?? null,
-      quantity: remaining, price: marketStop ? null : price, orderKind: marketStop ? 'market' : 'limit', at: this.now() });
+      quantity: remaining, price: marketClose ? null : price, orderKind, at: this.now() });
     await this.journal({ event: 'close_attempt', signalId: signal.id, symbol, quantity: remaining,
-      price: marketStop ? null : price, exitSide, exitReason: reason,
-      orderKind: marketStop ? 'market' : 'limit', slippageBps: marketStop ? null : slipBps, at: this.now() });
+      price: marketClose ? null : price, exitSide, exitReason: reason, iocFallback: fallback,
+      orderKind, slippageBps: marketClose ? null : slipBps, at: this.now() });
+    let started = this.now().monoMs;
+    let audit;
     try {
       entryState.botCloseAttempted = true;
-      await this.order(signal, 'close', { quantity: remaining, price, side: exitSide, reduceOnly: true,
+      if (firstIoc) {
+        entryState.closeIocAttempted = true;
+        entryState.exitReason = reason;
+      }
+      const attempt = await this.order(signal, 'close', { quantity: remaining, price, side: exitSide, reduceOnly: true,
         contractMultiplier: rules?.contractMultiplier, guardBps: slipBps,
-        ...(marketStop ? { orderKind: 'market', stopLoss: true } : {}) });
+        ...(marketClose ? { orderKind, stopLoss: marketStop, iocFallback: fallback } : firstIoc ? { orderKind } : {}) });
+      if (firstIoc) {
+        started = attempt?.dispatch?.monoMs ?? started;
+        audit = attempt?.audit;
+      }
     } catch (error) {
       await this.journal({ event: 'close_attempt_failed', signalId: signal.id, symbol,
         reason: String(error?.message ?? error).slice(0, 120), at: this.now() });
+    }
+    if (firstIoc) {
+      // The native IOC cannot rest. Its fill-history lookup can finish after the
+      // position check and must not delay the market close of a verified remainder.
+      try {
+        const delay = started + this.risk.closeIocFallbackMs - this.now().monoMs;
+        if (delay > 0) await this.sleep(delay);
+        return await this.closeOnce(entryState, rules, reason, await this.accountAfterFailure(symbol));
+      } finally {
+        await audit;
+      }
     }
     await this.sleep(700);
     const after = await this.accountAfterFailure(symbol);
@@ -582,16 +602,15 @@ export class Strategy {
       openOrderCount: after?.openOrderCount ?? null, positionQuantity: after?.positionQuantity ?? null,
       at: this.now() });
     if (closed && plan) { plan.quantity = 0; }
-    else if (after && positive(after.positionQuantity)) plan.quantity = after.positionQuantity;
+    else if (plan && after && positive(after.positionQuantity)) plan.quantity = after.positionQuantity;
     return { closed, account: after };
   }
 
-  // Runs the exit policy and one close attempt per qualifying condition. If the
-  // close does not fill, it goes back to waiting rather than resending instantly.
-  async exitWithPolicy(entryState, rules) {
+  async exitWithPolicy(entryState, rules, firstDecision) {
     let stopDecision;
     for (let round = 1; round <= 60; round++) {
-      const decision = stopDecision ?? await this.runExitPolicy(entryState);
+      const decision = (round === 1 ? firstDecision : null) ?? stopDecision ?? (entryState.closeIocAttempted
+        ? { reason: entryState.exitReason } : await this.runExitPolicy(entryState));
       if (this.risk?.marketStopExit === true && isStopLoss(decision.reason)) stopDecision = decision;
       if (decision.flatAccount) return { closed: true, reason: decision.reason, rounds: round };
       if (round > 1) {
@@ -601,6 +620,10 @@ export class Strategy {
       }
       const result = await this.closeOnce(entryState, rules, decision.reason);
       if (result.closed) return { closed: true, reason: result.reason ?? decision.reason, rounds: round };
+      if (entryState.closeIocAttempted) {
+        await this.sleep(1000);
+        continue;
+      }
       const sinceLast = this.now().wallMs - (entryState.lastCloseAttemptAt ?? 0);
       entryState.lastCloseAttemptAt = this.now().wallMs;
       await this.journal({ event: 'exit_deferred', signalId: entryState.signal.id,
@@ -1024,8 +1047,6 @@ export class Strategy {
         minHoldMs: EXIT_MIN_HOLD_MS, gapEarlyBps: EXIT_GAP_EARLY_BPS, gapLateBps: EXIT_GAP_LATE_BPS,
         gapMode, gapGateMs,
         at: this.now() });
-      // Policy + one close attempt per qualifying condition. If the close does not
-      // fill, exitWithPolicy returns to waiting instead of resending immediately.
       const outcome = await this.exitWithPolicy(entryState, rules);
       const decision = { reason: outcome.reason };
       const slippageBps = decision.reason === 'opposite_gap'
@@ -1233,8 +1254,11 @@ export class Strategy {
         random: signal.random === true, priceSource, at: this.now() });
       }
     }
-    if (entryState.exitPlan) {
-      const decision = await this.runExitPolicy(entryState);
+    const useIocFallback = positive(this.risk.closeIocFallbackMs);
+    if (entryState.exitPlan || useIocFallback) {
+      const recoveryReason = entryState.exitReason ?? (!entryState.exitPlan ? 'recovery_close' : null);
+      const decision = useIocFallback ? await this.exitWithPolicy(entryState, rules,
+        recoveryReason ? { reason: recoveryReason } : undefined) : await this.runExitPolicy(entryState);
       entryState.exitReason = entryState.exitReason ?? decision.reason;
       account = decision.flatAccount ?? await this.accountAfterFailure(signal.symbol);
       if (!account) {
@@ -1255,8 +1279,6 @@ export class Strategy {
           hadExposure: true, exitReason: decision.reason, at: this.now() });
         return;
       }
-      // Otherwise fall through: the close loop below sends the exit now that the
-      // policy has produced a reason.
     }
     // No exit plan could be built. Never wait on a fixed timer: release if the
     // account is already flat, otherwise close immediately as an emergency.
@@ -1272,7 +1294,9 @@ export class Strategy {
         hadExposure: true, reason: 'no_plan_flat', at: this.now() });
       return;
     }
-    for (let attempt = 1; attempt <= 4; attempt++) {
+    // The IOC policy already managed its market fallback. Continue to the shared
+    // account recheck if it exhausted its attempts during a venue outage.
+    for (let attempt = 1; !useIocFallback && attempt <= 4; attempt++) {
       const quote = this.market.snapshot(signal.symbol, exitSide, this.now().wallMs);
       const usable = quote?.lbankUsable && positive(quote.lbank?.executablePrice);
       const plan = entryState.exitPlan;
@@ -1369,7 +1393,8 @@ export class Strategy {
     let dispatch = this.now();
     let quote = this.market.snapshot(signal.symbol, order.side, dispatch.wallMs);
     const signalEntry = phase === 'open' && order.random !== true;
-    const marketStop = order.orderKind === 'market' && order.stopLoss === true && order.reduceOnly === true;
+    const marketStop = order.orderKind === 'market' && order.reduceOnly === true &&
+      (order.stopLoss === true || (phase.startsWith('close') && order.iocFallback === true));
     const binanceJumpEntry = signalEntry && this.entryPricing === 'binance_jump';
     const confirmedJumpEntry = binanceJumpEntry && signal.triggerMode === 'confirmed_binance_jump';
     const singleJumpEntry = confirmedJumpEntry ||
@@ -1538,13 +1563,21 @@ export class Strategy {
       status: ack?.accepted === true ? 'accepted' : ackAt ? 'unconfirmed' : 'unknown',
       quote: ackAt ? this.market.snapshot(signal.symbol, order.side, ackAt.wallMs) : null, timing, wire,
       timeInForce: ack?.timeInForce ?? order.orderKind ?? this.broker?.timeInForce ?? 'IOC' });
-    const reconciliation = await this.broker.reconcile({ clientOrderId, orderId, symbol: signal.symbol,
+    const pendingReconciliation = this.broker.reconcile({ clientOrderId, orderId, symbol: signal.symbol,
       side: order.side, quantity: order.quantity, reduceOnly: order.reduceOnly === true, phase,
       orderKind: order.orderKind,
       ...(binanceJumpEntry&&this.risk.cycleRetries===true&&cycleTiming ? {cycleCancel:{ackOnly:this.risk.retryOnCancelAck===true,due:()=>order.retryGuard?.()===false||this.cycleClock.pairs.get(signal.symbol)?.exchangeMs>cycleTiming.anchorExchangeMs||this.now().wallMs>=cycleTiming.predictedUpdateAt+50}} : {}),
       ...(order.orderKind !== 'ioc' && binanceJumpEntry && (cycleTiming || confirmedJumpEntry) && positive(this.risk.cycleEntryCancelDelayMs)
         ? { cancelAtMonoMs: dispatch.monoMs + this.risk.cycleEntryCancelDelayMs } : {}) });
     const context={signal,phase,order,clientOrderId,orderId,dispatch,ackAt,cycleTiming};
+    if (phase === 'close' && order.reduceOnly === true && order.orderKind === 'ioc' && positive(this.risk.closeIocFallbackMs)) {
+      const audit = pendingReconciliation.then(result => this.completeOrderReconciliation(result, context))
+        .catch(error => this.journal({ event: 'close_ioc_audit_failed', signalId: signal.id, symbol: signal.symbol,
+          clientOrderId, orderId, reason: error.message, at: this.now() }));
+      audit.catch(() => {});
+      return { dispatch, audit };
+    }
+    const reconciliation = await pendingReconciliation;
     if(reconciliation?.cancelAccepted===true&&reconciliation.audit&&this.risk.retryOnCancelAck===true){
       const audit=reconciliation.audit.then(result=>this.completeOrderReconciliation(result,context));
       audit.catch(()=>{});

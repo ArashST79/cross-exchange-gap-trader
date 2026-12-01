@@ -308,10 +308,11 @@ export class LbankFuturesBroker {
     if (typeof reduceOnly !== 'boolean') throw new GateError('reduce_only_flag_invalid');
     this.#assertOrderWithinLimits({ symbol, side, price, quantity, reduceOnly });
     const scheduled = SCHEDULED_ORDER_TYPES.get(orderKind);
-    const marketStop = orderKind === 'market' && reduceOnly && request.stopLoss === true &&
-      request.phase?.startsWith('close');
+    const close = reduceOnly && request.phase?.startsWith('close');
+    const policyClose = close && (orderKind === 'ioc' ||
+      (orderKind === 'market' && (request.stopLoss === true || request.iocFallback === true)));
     const entryIoc = orderKind === 'ioc' && request.phase === 'open' && !reduceOnly;
-    if (orderKind !== undefined && (!scheduled || (!marketStop && !entryIoc && (request.random !== true || reduceOnly)))) {
+    if (orderKind !== undefined && (!scheduled || (!policyClose && !entryIoc && (request.random !== true || reduceOnly)))) {
       throw new GateError('scheduled_order_kind_invalid');
     }
     if (scheduled && auth.grants.cancelOrders !== true) throw new GateError('authorization_cancel_not_granted');
