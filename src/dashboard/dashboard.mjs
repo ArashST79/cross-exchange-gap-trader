@@ -74,7 +74,7 @@ async function restartProject(resumeLive) {
   server.closeAllConnections();
 }
 
-function sendRunnerControl(child, action, threshold, schedule) {
+function sendRunnerControl(child, action, threshold, schedule, profile) {
   return new Promise(resolve => {
     const id = randomUUID();
     function finish(error) {
@@ -90,7 +90,7 @@ function sendRunnerControl(child, action, threshold, schedule) {
     const timeout = setTimeout(() => finish('Runner did not confirm the change. Check the current value.'), 3000);
     child.on('message', onMessage);
     child.once('exit', onExit);
-    child.send({ type: 'lbank-controls', id, action, threshold, schedule }, error => {
+    child.send({ type: 'lbank-controls', id, action, threshold, schedule, profile }, error => {
       if (error) finish('Could not reach the runner');
     });
   });
@@ -299,7 +299,8 @@ const server = createServer(async (req, res) => {
       researchUpload: await readFile(join(runtimeDirectory, 'research-upload/status.json'), 'utf8').then(JSON.parse).catch(() => null),
       canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
       experimentProfile: readProfile(join(runtimeDirectory, profileFile)),
-      canSetExperiment: runnerConfigured && !runner && !savingEntryOverride,
+      canSetExperiment: runnerConfigured && !restartingProject && !savingEntryOverride && !drainAction && (!runner || (runnerReady && runner.connected)),
+      canSetExperimentLive: Boolean(runnerReady && runner?.connected && !drainAction && !savingEntryOverride && !restartingProject),
       canSetHunterLive: Boolean(runnerReady && runner?.connected && !drainAction && !savingEntryOverride &&
         readProfile(join(runtimeDirectory, profileFile)).enabled),
       hunterState: await readFile(join(runtimeDirectory, profileStateFile), 'utf8').then(JSON.parse).catch(() => null),
@@ -351,13 +352,11 @@ const server = createServer(async (req, res) => {
         let profile;
         try { profile = validateProfile(JSON.parse(body)); } catch (e) { return reply(400, { status: e.message }); }
         if (runner) {
-          const current = readProfile(join(runtimeDirectory, profileFile));
-          if (!runnerReady || !runner.connected || drainAction || !current.enabled ||
-            profile.enabled !== current.enabled || profile.tradingMode !== current.tradingMode)
-            return reply(409, { status: 'Only the Hunter schedule can change while the runner is active.' });
-          const error = await sendRunnerControl(runner, 'set-hunter-variation', profile.hunterVariation);
+          if (!runnerReady || !runner.connected || drainAction)
+            return reply(409, { status: 'Wait until the runner is ready before changing modes.' });
+          const error = await sendRunnerControl(runner, 'set-experiment-profile', null, null, profile);
           if (error) return reply(409, { status: error });
-          return reply(200, { status: 'Hunter schedule saved.', experimentProfile: profile });
+          return reply(200, { status: 'Trading mode and schedule applied live. Existing positions keep their exit plans.', experimentProfile: profile });
         }
         await mkdir(runtimeDirectory, { recursive: true });
         await saveSchedule(join(runtimeDirectory, profileFile), profile);

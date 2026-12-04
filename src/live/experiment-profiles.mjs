@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import model from './entry-selector-model.json' with { type: 'json' };
 export const profileFile = 'experiment-profile.json';
 export const profileStateFile = 'experiment-profile-state.json';
@@ -107,8 +107,8 @@ function reschedulePlan(previous, at, variation) {
   return next;
 }
 export class ExperimentProfiles {
-  constructor(profile, path, at = Date.now()) {
-    this.profile = validateProfile(profile); this.path = path; this.observations = [];
+  constructor(profile, path, at = Date.now(), {persist=true,observations=[]} = {}) {
+    this.profile = validateProfile(profile); this.path = path; this.observations = [...observations];this.persist=persist;
     this.state = { version: 1, sends: [], plan: null };
     if (!this.profile.enabled) return; // Legacy mode must not read or overwrite experimental budgets.
     try { this.state = JSON.parse(readFileSync(path, 'utf8')); }
@@ -139,7 +139,7 @@ export class ExperimentProfiles {
     const changed = this.state.plan.variation !== this.profile.hunterVariation;
     if (changed) this.state.plan = reschedulePlan(this.state.plan, at, this.profile.hunterVariation);
     const recent=this.observations.filter(o=>at-o.at<=300000 && at>=o.at);
-    if (stepPlan(this.state.plan,at,{count:recent.length,coins:new Set(recent.map(o=>o.symbol)).size}) || changed) writeState(this.path,this.state);
+    if (stepPlan(this.state.plan,at,{count:recent.length,coins:new Set(recent.map(o=>o.symbol)).size}) || changed) this.save();
   }
   active(at=Date.now()) {
     if (!this.profile.enabled) return true;
@@ -149,6 +149,22 @@ export class ExperimentProfiles {
   reserve(at=Date.now()) {
     this.state.sends=this.state.sends.filter(t=>at-t<3600000); // future timestamps remain conservative on clock rollback
     if(this.state.sends.length>=12) return false;
-    this.state.sends.push(at); writeState(this.path,this.state); return true;
+    this.state.sends.push(at); this.save(); return true;
   }
+  save(){if(this.persist)writeState(this.path,this.state)}
+}
+
+// Called while entries are paused. No await occurs between budget persistence,
+// profile persistence, and publishing the replacement in the caller.
+export function applyLiveProfile(current,profile,profilePath,at=Date.now(),{saveProfile=writeState}={}){
+ const next=validateProfile(profile);
+ const candidate=new ExperimentProfiles(next,current.path,at,{persist:false,observations:current.observations});
+ let previous;try{previous=readFileSync(current.path,'utf8')}catch(e){if(e.code!=='ENOENT')throw e}
+ if(next.enabled)writeState(current.path,candidate.state);
+ try{saveProfile(profilePath,next)}catch(error){
+  if(next.enabled){if(previous!==undefined)writeState(current.path,JSON.parse(previous));else unlinkSync(current.path)}
+  throw error;
+ }
+ candidate.persist=true;
+ return candidate;
 }

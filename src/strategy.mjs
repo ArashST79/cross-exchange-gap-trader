@@ -1387,6 +1387,7 @@ export class Strategy {
   }
 
   async order(signal, phase, order) {
+    const entryPolicyRevision=phase==='open'?this.risk.entryPolicyRevision?.():undefined;
     this.currentOrderId = null;
     const clientOrderId = randomUUID();
     await this.journal({ event: 'order_intent', phase, signalId: signal.id, clientOrderId,
@@ -1515,6 +1516,11 @@ export class Strategy {
       dispatch = this.now();
       if (duration(signal.at, dispatch) > 500) refuse('experiment_signal_stale');
       if (confirmedJumpEntry && !this.signals.canDispatch(signal, dispatch)) refuse('binance_confirmation_expired');
+    }
+    if(phase==='open'){
+      const refuse=reason=>{const error=new Error(reason);error.entryNotSent=true;throw error};
+      if(this.risk.entriesActive?.(this.now().wallMs)===false)refuse('schedule_idle');
+      if(this.risk.entryPolicyRevision&&this.risk.entryPolicyRevision()!==entryPolicyRevision)refuse('entry_policy_changed');
     }
     } catch(error){
       if(error?.entryNotSent===true)await this.journal({event:'order_abandoned',clientOrderId,phase,signalId:signal.id,symbol:signal.symbol,reason:error.message,cycleTiming:error.cycleTiming??cycleTiming,experimentDecision});

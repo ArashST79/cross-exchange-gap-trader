@@ -3,8 +3,40 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { blockMs, dayPlan, stepPlan, validateProfile, ExperimentProfiles, entryFeatures, tradingDecision, selectorScore } from './experiment-profiles.mjs';
+import { blockMs, dayPlan, stepPlan, validateProfile, ExperimentProfiles, applyLiveProfile, writeState, entryFeatures, tradingDecision, selectorScore } from './experiment-profiles.mjs';
 const day = Date.UTC(2026,10,29), weak={count:0,coins:0}, strong={count:4,coins:2};
+
+test('live mode, disable/enable and Hunter changes retain order limits, observations and spent blocks',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'live-profiles-')),state=join(dir,'state.json'),file=join(dir,'profile.json'),at=day+20*blockMs;
+ const initial={version:1,enabled:true,tradingMode:'B',hunterVariation:1};
+ try{
+  let e=new ExperimentProfiles(initial,state,at);writeState(file,initial);
+  for(let i=0;i<12;i++)assert.equal(e.reserve(at+i),true);
+  e.observations=[{symbol:'TEST',at}];const before=JSON.parse(readFileSync(state));
+  e=applyLiveProfile(e,{...initial,tradingMode:'C'},file,at+20);
+  assert.equal(e.profile.tradingMode,'C');assert.equal(e.reserve(at+21),false);
+  assert.deepEqual(e.state.plan,before.plan);assert.deepEqual(e.observations,[{symbol:'TEST',at}]);
+  const saved=JSON.parse(readFileSync(state));
+  e=applyLiveProfile(e,{...e.profile,enabled:false},file,at+22);
+  assert.deepEqual(JSON.parse(readFileSync(state)),saved);
+  e=applyLiveProfile(e,{...e.profile,enabled:true,hunterVariation:3},file,at+23);
+  assert.equal(e.reserve(at+24),false);assert.deepEqual(e.state.sends,before.sends);
+  assert.equal(e.state.plan.variation,3);
+  assert.deepEqual(e.state.plan.decisions.filter(d=>d.slot!==20),before.plan.decisions.filter(d=>d.slot!==20));
+ }finally{rmSync(dir,{recursive:true,force:true})}
+});
+
+test('failed profile persistence rolls back the Hunter state and leaves the active profile unchanged',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'failed-profile-')),state=join(dir,'state'),file=join(dir,'profile'),at=day+20*blockMs;
+ const initial={version:1,enabled:true,tradingMode:'B',hunterVariation:1};
+ try{const e=new ExperimentProfiles(initial,state,at);e.reserve(at);writeState(file,initial);
+  const before=JSON.parse(readFileSync(state));
+  assert.throws(()=>applyLiveProfile(e,{...initial,tradingMode:'C',hunterVariation:4},file,at+1,{saveProfile:()=>{throw Error('disk failure')}}),/disk failure/);
+  assert.deepEqual(JSON.parse(readFileSync(state)),before);assert.deepEqual(e.profile,initial);assert.deepEqual(JSON.parse(readFileSync(file)),initial);
+  assert.throws(()=>applyLiveProfile(e,{...initial,tradingMode:'X'},file,at+2));
+  assert.deepEqual(JSON.parse(readFileSync(state)),before);
+ }finally{rmSync(dir,{recursive:true,force:true})}
+});
 
 test('all variations cover 12 hours without overlap inside their own plan, including Pacific midnight', () => {
   for(let variation=1;variation<=4;variation++) {

@@ -1041,7 +1041,7 @@ function renderExperiment(state) {
   }
   for (const id of ['experimentEnabled','experimentTrading']) $(id).disabled = !state.canSetExperiment;
   for (const id of ['experimentHunter','saveExperiment']) $(id).disabled = !(state.canSetExperiment || state.canSetHunterLive);
-  set('saveExperiment', state.canSetHunterLive ? 'Apply Hunter schedule now' : 'Save modes');
+  set('saveExperiment', state.canSetExperimentLive ? 'Apply live' : 'Save modes');
   set('experimentSaved', `Saved: ${p.enabled ? 'enabled' : 'disabled'} · trading ${p.tradingMode} · Hunter ${p.hunterVariation}`);
   const plan = state.hunterState?.plan, slot = Math.floor(Date.now()/1800000)%48;
   const today = plan?.day === Math.floor(Date.now()/86400000);
@@ -1049,6 +1049,8 @@ function renderExperiment(state) {
   set('hunterStatus', !p.enabled ? 'Existing manual schedule applies.' :
     `${p.tradingMode === 'C' ? 'Smart Selector live entries. ' : ''}${d ? (d.active ? 'Eligible' : 'Resting') + ' · ' + d.reason.replaceAll('_',' ') : 'Waiting for runner schedule evaluation.'}`);
   if (p.enabled) {
+    hoursZone.disabled=true;
+    for(const button of hourButtons)button.disabled=true;
     if (!state.entrySchedule?.alwaysActive) {
       set('entryHoursMode', 'Opportunity Hunter ' + p.hunterVariation);
       set('entryHoursNext', 'UTC · see account experiment status');

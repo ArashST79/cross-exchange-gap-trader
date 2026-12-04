@@ -2,7 +2,7 @@
 import { createResearchRecorder } from './research/recorder.mjs';
 import { entryPriceWeightFile, readEntryPriceWeight, validEntryPriceWeight } from './live/jump-gap-entry.mjs';
 import { jumpGapEntry } from './live/jump-gap-entry.mjs';
-import { ExperimentProfiles, profileFile, profileStateFile, readProfile, validateProfile, entryFeatures, tradingDecision } from './live/experiment-profiles.mjs';
+import { ExperimentProfiles, profileFile, profileStateFile, readProfile, validateProfile, applyLiveProfile, entryFeatures, tradingDecision } from './live/experiment-profiles.mjs';
 import { confirmedJumpPolicy, jumpThresholdFile, readJumpThreshold, validJumpThreshold } from './live/confirmed-jump-signals.mjs';
 import { entriesActive, entryOverrideFile, entryScheduleFile, readEntryOverride, readEntrySchedule } from './live/entry-hours.mjs';
 import { validateDailySchedule } from './live/daily-entry-schedule.mjs';
@@ -28,6 +28,7 @@ import { LbankFuturesBroker } from './live/lbank-broker.mjs';
 let experimentProfile = readProfile(profileFile);
 let experiment;
 let experimentError = null;
+let entryPolicyRevision=0;
 let operatorDrain = false;
 let entryOverride = null;
 let dailyEntrySchedule = null;
@@ -142,15 +143,21 @@ function updateMajorCycle(update) {
   return work;
 }
 
-async function changeControls({ id, action, threshold, schedule }) {
+async function changeControls({ id, action, threshold, schedule, profile }) {
   const reply = status => process.connected && process.send({ type: 'lbank-controls-result', id, status }, () => {});
-  if (!strategyRef || operatorDrain || changingControls || (action !== 'set-gap' && checkingSchedule)) {
+  if (!strategyRef || operatorDrain || changingControls || (!['set-gap','set-experiment-profile'].includes(action) && checkingSchedule)) {
     reply('The runner is busy with another change or a major entry. Try again shortly.');
     return;
   }
   changingControls = true;
   try {
-    if (action === 'set-gap' && validJumpThreshold(threshold)) {
+    if(action==='set-experiment-profile'){
+      try{
+        const next=applyLiveProfile(experiment,profile,profileFile);
+        experiment=next;experimentProfile=next.profile;experimentError=null;entryPolicyRevision++;
+        await durable.append({event:'experiment_profile_changed',experimentProfile,entryPolicyRevision,at:{wallMs:Date.now()}});
+      }catch(error){experimentError='experiment_profile_persistence_failed';throw error}
+    } else if (action === 'set-gap' && validJumpThreshold(threshold)) {
       await saveSchedule(jumpThresholdFile, threshold);
       strategyRef.signals.setThreshold(threshold);
     } else if (action === 'set-entry-price-weight' && validEntryPriceWeight(threshold)) {
@@ -377,8 +384,8 @@ try {
   if (!receivedEntryOverride) entryOverride = persistedEntryOverride;
   experiment = new ExperimentProfiles(experimentProfile, profileStateFile);
   const allowNewEntries = (at = Date.now()) => {
+    if(changingControls||experimentError)return false;
     if (!experimentProfile.enabled) return entriesActive(at, entryOverride, dailyEntrySchedule);
-    if (experimentError) return false;
     if (entryOverride?.alwaysActive === true) return true;
     try { return experiment.active(at); }
     catch { experimentError = 'experiment_persistence_failed'; return false; }
@@ -388,7 +395,7 @@ try {
     moveThresholdBps, globalCooldownMs: 60000, pairCooldownMs: 60000, minAttemptGapMs: 20000,
     cooldownJitter: 0.3,
     readyMaxAgeMs: 15_000,
-    canEnter: signal => !operatorDrain && !rotationPending && !checkingSchedule &&
+    canEnter: signal => !changingControls && !operatorDrain && !rotationPending && !checkingSchedule &&
       !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
       balance > 0 && orderReady(signal.symbol),
     risk: { maxNotionalUsdt: 100000, marginPlan,
@@ -403,13 +410,15 @@ try {
       gapEntryOrderKind: 'ioc', entryReferenceShare,
       cycleRetries: false, cycleEntryCancelDelayMs: 1000, cachedOnlyPreflight: true, manualClosePollMs: 10_000,
       entriesActive: allowNewEntries,
+      entryPolicyRevision:()=>entryPolicyRevision,
       observeCandidate: (signal, quote) => {
         if (experimentProfile.enabled) {
           const plan = jumpGapEntry(signal, quote, broker.cachedRules(signal.symbol), strategy.risk.entryReferenceShare);
           if (plan.ok && Number.isFinite(plan.price)) experiment.observe(signal.symbol, signal.at.wallMs, quote, signal.side, plan.price);
         }
       },
-      entryExperiment: experimentProfile.enabled ? ({ order, quote, at }) => {
+      entryExperiment: ({ order, quote, at }) => {
+        if(!experimentProfile.enabled)return {allowed:true};
         const features = order.random ? null : entryFeatures(quote, order);
         const decision = order.random ? { allowed: true, reason: 'scheduled_major_entry' }
           : tradingDecision(experimentProfile.tradingMode, features);
@@ -422,7 +431,7 @@ try {
           return { allowed: false, reason: experimentError, audit };
         }
         return { ...decision, audit };
-      } : undefined,
+      },
       requireDepth: true } });
   strategy.signals.setThreshold(jumpThreshold);
   strategyRef = strategy;

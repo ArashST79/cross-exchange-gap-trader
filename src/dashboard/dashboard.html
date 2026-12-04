@@ -69,7 +69,7 @@
 
     <section class="panel" id="experimentPanel">
       <h2>Account experiment</h2>
-      <p>Choose trading rules and active-time preference independently. Save while stopped, then start normally.</p>
+      <p>Change trading mode or schedule while running, then click Apply live. Changes govern new entries; open positions keep their existing exit plans.</p>
       <form id="experimentForm">
         <label><input type="checkbox" id="experimentEnabled"> Use experimental modes (replaces manual trading hours)</label>
         <label>Trading mode <select id="experimentTrading"><option value="A">A · Broad Control</option><option value="B">B · Liquid Window · $30,000 depth</option><option value="C">C · Smart Selector · live entries</option></select></label>
@@ -78,7 +78,7 @@
       </form>
       <p id="experimentSaved" role="status"></p>
       <p id="hunterStatus" role="status"></p>
-      <p class="muted">12 planned hours: 8 preferred + 4 flexible. Strong recent opportunities can replace future fallback blocks or extend to 16 planned hours. Restarting does not reset budgets. Downtime and safety blocks can reduce actual eligible hours. Mode C evaluates candidates without sending new entries. Exits remain managed.</p>
+      <p class="muted">12 planned hours: 8 preferred + 4 flexible. Strong recent opportunities can replace future fallback blocks or extend to 16 planned hours. Mode changes preserve hourly limits and spent Hunter blocks. Downtime and safety blocks can reduce actual eligible hours. Mode C sends entries selected by its score. Exits remain managed.</p>
       <p class="muted">Research settings, not proven profit or restriction protection. This dashboard controls one account/runtime; it does not coordinate other servers.</p>
     </section>
 
