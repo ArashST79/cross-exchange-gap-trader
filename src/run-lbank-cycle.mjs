@@ -394,7 +394,7 @@ try {
     risk: { maxNotionalUsdt: 100000, marginPlan,
       maxBaseQuantity: 1e9, slippageBps: 10,
       holdMsMin: 3000, holdMsMax: 5000, leveragePolicy: 'accept_current', leverage: entrySizingLeverage,
-      maxHoldMinMs: 300000, maxHoldMaxMs: 1200000, lateExitMinHoldMs: 10_000, lateExitMaxHoldMs: 60_000,
+      lbankStagedExits: true,
       emergencySlippageBps: 30, feeRate: 0.0006,
       marketStopExit: true, closeIocFallbackMs: 1000,
       stopPolicyFor: (symbol, at) => volatility.plan(symbol, at),

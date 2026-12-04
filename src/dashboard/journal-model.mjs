@@ -45,6 +45,7 @@ export function journalModel(files) {
         if (row.event === 'exit_plan') {
           linked.opened = true;
           linked.exitPolicy = row.timerOnly === true ? 'Timed 10–30 seconds'
+            : row.gapSteps ? (row.gapMode === 'fast' ? 'Fast · 60/30/15 bps · 10–30 min deadline' : 'Standard · 60/30/15 bps · 30–60 min deadline')
             : row.gapMode === 'late' ? (row.maxHoldMs === 60_000 ? 'Short hold · up to 1 minute' : 'Late reverse-gap exit')
             : row.random === true ? 'Major entry exit' : 'Standard exit policy';
           linked.plannedHoldMs = numeric(row.maxHoldMs);

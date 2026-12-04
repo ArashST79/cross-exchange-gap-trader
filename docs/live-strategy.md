@@ -13,10 +13,14 @@ Binance USD-M futures supplies the reference price. LBank and Bitbase independen
 
 | Policy | LBank | Bitbase |
 | --- | --- | --- |
-| Fast exit | Reverse gap of 15 bps after 10 seconds, or a 60-second hold limit | Same policy for live entries |
-| Standard exit | Randomly selected for regular entries. After 10 seconds, requires a 60 bps reverse gap for the first ten minutes and 15 bps thereafter. The hold limit varies from 5 to 20 minutes. | Fast exit only |
+| Fast exit | No gap exit before 1 minute; 60 bps from 1 minute, 30 bps from 3 minutes, 15 bps from 5 minutes. Random maximum hold of 10–30 minutes. | Reverse gap of 15 bps after 10 seconds, or a 60-second hold limit |
+| Standard exit | No gap exit before 3 minutes; 60 bps from 3 minutes, 30 bps from 5 minutes, 15 bps from 10 minutes. Random maximum hold of 30–60 minutes. | Fast exit only |
 | Stop | Reduce-only market exit. The loss threshold uses the mean high-to-low range of ten completed Binance one-minute candles, rounded up to a 10 bps step and clamped to 100–400 bps. The fallback is 100 bps. | 100 bps stop under the fast policy. The runner uses the venue's market close and verifies the position. |
 | Idle periods | Toronto-time schedule with a dashboard override until the next scheduled state change. Existing orders and positions continue to be managed. | Dashboard-managed live control |
+
+For regular LBank gap positions, Fast and Standard are selected with equal probability. The maximum hold is drawn uniformly once per position and retained through in-process recovery; the clock starts at the first confirmed fill observation. Gap checks continue after the final tier until the deadline. The stop applies immediately, even before the first gap tier, and takes priority over both gaps and the deadline when a usable quote is available. The watch-level loss annotation never suppresses these exits. Scheduled major entries retain their separate hold policy.
+
+Normal closes send a reduce-only IOC first, then a reduce-only market close of the verified remainder one second after dispatch. Stops go directly to market. As before, evaluating an exit requires a usable LBank quote; a feed outage can delay the decision.
 
 LBank applies randomized cooldowns after attempts and verified closes. Its position reconciliation can identify a verified manual close and record it in the dashboard.
 
