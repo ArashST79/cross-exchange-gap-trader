@@ -26,6 +26,8 @@ LBank applies randomized cooldowns after attempts and verified closes. Its posit
 
 ## Changing trading mode and schedule while running
 
+Before using **Restart** or **Restart Project** on an active LBank runner, verify in LBank that the account has no positions or open orders. For a normal restart, the runner finishes its current work and the replacement uses the operator's flat check instead of running a separate flat check at shutdown and startup. If the runner has an unresolved order or exposure, its existing reconciliation still applies. A fresh **Start** and a normal **Stop** still verify account state with LBank.
+
 The dashboard's **Apply live** control can switch trading modes A/B/C, change Hunter variations 1–4, and enable or disable experimental scheduling while the runner is ready. Disabling experiments restores the saved manual hours; those hours can then be edited live. Applying settings does not restart the runner or close a position. Existing positions retain their selected exit plans, and orders already dispatched continue to be reconciled.
 
 New entries pause briefly while the profile and Hunter state are saved. An entry prepared under a different profile revision is rejected before submission. The rolling experimental order cap, spent Hunter blocks, and recent opportunity observations are preserved, including across disable/enable changes. A persistence failure blocks new entries and reports an error; exit management continues.

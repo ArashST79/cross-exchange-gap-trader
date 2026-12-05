@@ -41,10 +41,11 @@ test('full restart replaces the dashboard and resumes a running bot only after c
     await mkdir(runtime);
     await writeFile(join(root, 'scripts/run-lbank-cycle.mjs'), `
       import { appendFileSync, existsSync, readFileSync } from 'node:fs';
-      appendFileSync('launches', process.pid + ' ' + process.env.RESTART_MARKER + '\\n');
+      appendFileSync('launches', process.pid + ' ' + process.env.RESTART_MARKER + ' ' +
+        process.argv.includes('--operator-verified-flat') + '\\n');
       process.on('disconnect', () => process.exit(0));
       process.on('message', msg => {
-        if (msg === 'drain') setInterval(() => {
+        if (msg === 'drain-for-restart') setInterval(() => {
           if (existsSync('release-drain')) process.exit(Number(readFileSync('release-drain', 'utf8')));
         }, 25);
       });
@@ -72,11 +73,19 @@ test('full restart replaces the dashboard and resumes a running bot only after c
     const [a, b] = await launches();
     assert.equal(a.split(' ')[1], 'first');
     assert.equal(b.split(' ')[1], 'second');
+    assert.equal(a.split(' ')[2], 'false');
+    assert.equal(b.split(' ')[2], 'true');
     assert.notEqual(a.split(' ')[0], b.split(' ')[0]);
     const activePid = await waitFor(async () => {
       const pid = await dashboardPid();
       return pid !== first.pid && pid;
     });
+
+    assert.equal((await post('restart-live')).status, 202);
+    await waitFor(async () => (await launches()).length === 3 && (await get())?.canStop);
+    const [, , c] = await launches();
+    assert.equal(c.split(' ')[2], 'true');
+    assert.notEqual(c.split(' ')[0], b.split(' ')[0]);
 
     await writeFile(permit, '1');
     assert.equal((await post('restart-project')).status, 202);
@@ -94,7 +103,7 @@ test('full restart replaces the dashboard and resumes a running bot only after c
       return s?.canStart && s.instance !== stopped.instance;
     });
     await waitFor(async () => (await dashboardPid()) !== stoppedPid);
-    assert.equal((await launches()).length, 2);
+    assert.equal((await launches()).length, 3);
   } finally {
     // The detached successor records its PID in this fixture's setup file.
     const pid = await dashboardPid().catch(() => null);

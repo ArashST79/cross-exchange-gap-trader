@@ -96,8 +96,9 @@ function sendRunnerControl(child, action, threshold, schedule, profile) {
   });
 }
 
-function startLbankRunner() {
-  const child = spawn(process.execPath, [fileURLToPath(new URL('../../scripts/run-lbank-cycle.mjs', assetRoot))], {
+function startLbankRunner(restarting = false) {
+  const script = fileURLToPath(new URL('../../scripts/run-lbank-cycle.mjs', assetRoot));
+  const child = spawn(process.execPath, [script, ...(restarting ? ['--operator-verified-flat'] : [])], {
     cwd: fileURLToPath(new URL('../../', assetRoot)),
     env: { ...process.env, LBANK_ENABLE_LIVE: '1' },
     stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
@@ -123,7 +124,7 @@ function startLbankRunner() {
     runner = null;
     drainAction = null;
     if (action === 'restart-live' && code === 0) {
-      startLbankRunner();
+      startLbankRunner(true);
       return;
     }
     if (action === 'restart-project') {
@@ -435,9 +436,9 @@ const server = createServer(async (req, res) => {
       if ((!runnerReady && action !== 'restart-project') || !runner?.connected || drainAction) return reply(409, { status: runnerStatus });
       const child = runner;
       drainAction = action;
-      runnerStatus = action !== 'stop-live' ? 'Restart queued. Waiting for a flat account.' :
+      runnerStatus = action !== 'stop-live' ? 'Restart queued. Finishing current runner work.' :
         'Stopping after active orders and positions are resolved.';
-      child.send('drain', error => {
+      child.send(action === 'stop-live' ? 'drain' : 'drain-for-restart', error => {
         if (!error || runner !== child) return;
         drainAction = null;
         runnerStatus = 'Could not send stop request';
@@ -475,5 +476,5 @@ server.listen(port, '127.0.0.1', () => {
   if (previous && process.connected) process.send('dashboard-listening', () => {
     if (process.connected) process.disconnect();
   });
-  if (runnerConfigured && process.argv.includes('--resume-live')) startLbankRunner();
+  if (runnerConfigured && process.argv.includes('--resume-live')) startLbankRunner(true);
 });

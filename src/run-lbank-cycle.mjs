@@ -30,12 +30,17 @@ let experiment;
 let experimentError = null;
 let entryPolicyRevision=0;
 let operatorDrain = false;
+let restartDrain = false;
+const operatorVerifiedFlat = Boolean(process.connected && process.argv.includes('--operator-verified-flat'));
 let entryOverride = null;
 let dailyEntrySchedule = null;
 let receivedEntryOverride = false;
 let changingControls = false;
 process.on('message', message => {
-  if (message === 'drain') operatorDrain = true;
+  if (message === 'drain' || message === 'drain-for-restart') {
+    operatorDrain = true;
+    restartDrain = message === 'drain-for-restart';
+  }
   if (message?.type === 'entry-override') {
     entryOverride = message.override;
     receivedEntryOverride = true;
@@ -331,11 +336,14 @@ try {
     volumeMultiple: 1, entryFillGraceMs: 800, ruleTtlMs: 30 * 60_000,
     venueSymbols: new Map(pairs.map(pair => [pair.symbol, pair.lbank.symbol])) });
   console.error('live-multi: broker ready');
-  const startup = await broker.account(pairs[0].symbol);
-  if (startup.flat !== true || startup.openOrderCount !== 0) {
-    throw new Error('account_not_flat_at_startup');
+  if (!operatorVerifiedFlat) {
+    const startup = await broker.account(pairs[0].symbol);
+    if (startup.flat !== true || startup.openOrderCount !== 0) {
+      throw new Error('account_not_flat_at_startup');
+    }
   }
-  console.error('live-multi: startup flat verified');
+  const startupExposureSource = operatorVerifiedFlat ? 'operator_verified_flat_for_restart' : 'startup_flat_verified';
+  console.error('live-multi: ' + startupExposureSource);
   if (!await refreshMargin('startup')) throw new Error('margin_balance_unavailable');
   const previousMajorCycle = await readMajorEntryCycle(majorEntryCycleFile);
   majorEntryCycle = prepareMajorEntryCycle(previousMajorCycle,
@@ -442,9 +450,8 @@ try {
     pending.add(work);
     work.catch(() => { failure = 'dispatch_error'; stop.abort(); }).finally(() => pending.delete(work));
   }
-  // The startup check just proved flat with zero open orders: that is the only
-  // point at which local exposure knowledge may be seeded from the venue.
-  strategy.markExposureReady('startup_flat_verified');
+  strategy.markExposureReady(startupExposureSource);
+  await durable.append({ event: 'startup_exposure_ready', source: startupExposureSource });
   await durable.append({ event: 'entry_signal_policy', signalMode: 'confirmed_binance_jump',
     ...confirmedJumpPolicy, thresholdBps: jumpThreshold, confirmations: strategy.signals.confirmations,
     maxAttempts: 1, orderKind: 'ioc', entryReferenceShare });
@@ -841,8 +848,13 @@ try {
   const deadline = maxSeconds > 0 ? started + maxSeconds * 1000 : Infinity;
   if (!operatorDrain && process.connected) process.send('running');
   let drainVerified = false;
+  let operatorRestartCompleted = false;
   while (!stop.signal.aborted && Date.now() < deadline) {
     if (operatorDrain && !strategy.busy && !checkingSchedule && !rotationWork && pending.size === 0) {
+      if (restartDrain && !strategy.halted && !strategy.entriesBlocked) {
+        operatorRestartCompleted = true;
+        break;
+      }
       const account = await broker.account(pairs[0].symbol).catch(() => null);
       if (account?.flat === true && account.openOrderCount === 0) {
         drainVerified = true;
@@ -863,7 +875,7 @@ try {
   // Verify the account is genuinely flat before claiming success. A dispatch
   // error must never be masked by an earlier completed trade.
   let finalAccount = null;
-  for (let attempt = 0; attempt < 4 && finalAccount === null; attempt++) {
+  for (let attempt = 0; !operatorRestartCompleted && attempt < 4 && finalAccount === null; attempt++) {
     try { finalAccount = await broker.account(pairs[0].symbol); }
     catch { if (attempt < 3) await new Promise(r => setTimeout(r, 600 * (attempt + 1))); }
   }
@@ -873,9 +885,11 @@ try {
     await new Promise(r => setTimeout(r, 800));
     try { finalAccount = await broker.account(pairs[0].symbol); } catch { /* keep last reading */ }
   }
-  if (finalAccount === null) failure = failure ?? 'final_account_unverified';
-  else if (finalAccount.flat !== true || finalAccount.openOrderCount !== 0) failure = 'exposure_at_exit';
-  success = (completedTrades > 0 || drainVerified) && failure === null;
+  if (!operatorRestartCompleted) {
+    if (finalAccount === null) failure = failure ?? 'final_account_unverified';
+    else if (finalAccount.flat !== true || finalAccount.openOrderCount !== 0) failure = 'exposure_at_exit';
+  }
+  success = (completedTrades > 0 || drainVerified || operatorRestartCompleted) && failure === null;
   if (!success && failure === null) failure = 'no_trade_before_deadline';
   stop.abort();
   for (const t of socketTimers) clearTimeout(t);
@@ -888,7 +902,7 @@ try {
     completedTrades, lastFlatAt, balance,
     marginRange: marginPlan(),
     sizingLeverage: entrySizingLeverage,
-    flat: flatRow, finalAccount, journal: journalPath, authorization: { approvalId: authorization.approvalId,
+    flat: flatRow, finalAccount, operatorRestartCompleted, journal: journalPath, authorization: { approvalId: authorization.approvalId,
       symbols: symbols.length, maxOrderNotionalUsdt: authorization.scope.maxOrderNotionalUsdt,
       moveThresholdBps, leveragePolicy: authorization.scope.leveragePolicy,
       holdMsMin: authorization.exit.holdMsMin, holdMsMax: authorization.exit.holdMsMax } };
