@@ -5,6 +5,16 @@ import { traceOrderLatency } from './order-latency.mjs';
 import { entryMarginPlan, entryMarginPolicy } from '../live/entry-margin.mjs';
 import { createOrderUpdates } from './order-updates.mjs';
 const symbolPattern = /^[a-z0-9]+_usdt$/;
+const readShownMargin = String.raw`lines => {
+  const index = lines.indexOf('Available');
+  const match = index < 0 ? null : lines[index + 1]?.match(/^([\d,.]+)\s*USDT$/);
+  return match ? Number(match[1].replaceAll(',', '')) : null;
+}`;
+const readShownLeverage = String.raw`(() => {
+  const buttons = [...document.querySelectorAll('button[class*="orderForm_btn-control"]')]
+    .filter(button => button.offsetWidth && /^\d+X$/i.test(button.innerText.trim()));
+  return buttons.length === 1 ? Number.parseInt(buttons[0].innerText, 10) : null;
+})()`;
 
 // Browser session: connect() attaches a child debugger session on the existing
 // tab. Plain page-target attachment tests fine on a fresh tab, but hangs on this
@@ -33,14 +43,14 @@ const createSession = ({ onConnect } = {}) => {
 
 // Quantity is in whole venue contracts. Round down so the selected budget is a cap.
 export function sizeEntry({ availableMargin, leverage, price, contractSize, minQty, minNotional, maxNotional,
-  marginDraw }) {
+  marginDraw, leverageMaxNotional = Infinity }) {
   if (![availableMargin, leverage, price, contractSize, minQty, minNotional, maxNotional]
     .every(value => Number.isFinite(value) && value > 0) ||
-    !(marginDraw >= 0 && marginDraw <= 1)) return null;
+    !(marginDraw >= 0 && marginDraw <= 1) || !(leverageMaxNotional > 0)) return null;
   const { minUsdt, maxUsdt } = entryMarginPlan(availableMargin, leverage);
   const budget = minUsdt + (maxUsdt - minUsdt) * marginDraw;
   const contractValue = price * contractSize;
-  const quantity = Math.floor(Math.min(budget * leverage, maxNotional) / contractValue);
+  const quantity = Math.floor(Math.min(budget * leverage, maxNotional, leverageMaxNotional) / contractValue);
   const notional = quantity * contractValue;
   return Number.isSafeInteger(quantity) && quantity >= minQty && notional >= minNotional
     ? { quantity, notional, marginBudget: budget, estimatedMargin: notional / leverage } : null;
@@ -125,10 +135,15 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
       const usdt = Array.isArray(balance) ? balance.find(b => String(b.coin).toLowerCase() === 'usdt') : null;
       const rows = Array.isArray(open?.items) ? open.items : [];
       const setting = (Array.isArray(lev) ? lev : []).find(r => r.symbol === tabSymbol);
+      const walletBalance = usdt ? Number(usdt.walletBalance) : null;
+      const availableMargin = usdt ? walletBalance - Number(usdt.openOrderMarginFrozen || 0) : null;
+      window.__bitbaseMarginSnapshot = { availableMargin, at: Date.now() };
       return {
         symbol: tabSymbol,
-        availableMargin: usdt ? Number(usdt.walletBalance) - Number(usdt.openOrderMarginFrozen || 0) : null,
-        leverage: setting ? Number(setting.leverage) : null,
+        availableMargin,
+        walletBalance,
+        orderPanelAvailableMargin: (${readShownMargin})(document.body.innerText.split('\\n').map(line => line.trim())),
+        leverage: Number(setting?.leverage) > 0 ? Number(setting.leverage) : ${readShownLeverage},
         positions: Array.isArray(active) ? active.length : NaN,
         openOrders: rows.filter(r => ['NEW', 'PARTIALLY_FILLED'].includes(r.state)).length,
         reconnecting: false,
@@ -145,12 +160,27 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
         defaultLeverage: Number(row.initLeverage),
       }));
     `),
+    leverageBrackets: () => inPage(`
+      const rows = await client.get('/fapi/user/v1/leverage/bracket/list');
+      if (!Array.isArray(rows)) throw Error('Bitbase leverage brackets unavailable');
+      return rows.filter(row => Array.isArray(row.leverageBrackets)).map(row => [row.symbol,
+        row.leverageBrackets.map(tier => ({
+          minLeverage: Number(tier.minLeverage), maxLeverage: Number(tier.maxLeverage),
+          maxNotional: Number(tier.maxNominalValue),
+        }))]);
+    `),
     leverageSettings: () => inPage(`
       const rows = await client.get(paths.POSITION_LEVERAGE_LIST);
       if (!Array.isArray(rows)) throw Error('Bitbase leverage settings unavailable');
-      return rows.map(row => ({ symbol: row.symbol, side: row.positionSide, leverage: Number(row.leverage) }));
+      const settings = rows.map(row => ({ symbol: row.symbol, side: row.positionSide, leverage: Number(row.leverage) }));
+      const symbol = location.pathname.split('/').at(-1);
+      if (!settings.some(row => row.symbol === symbol && row.leverage > 0)) {
+        const shown = ${readShownLeverage};
+        if (shown > 0) settings.push({ symbol, side: 'LONG', leverage: shown }, { symbol, side: 'SHORT', leverage: shown });
+      }
+      return settings;
     `),
-    async limitEntry({ symbol, side, price, quantity, leverage, requiredMargin, expiresAt, recordTiming, timeInForce = 'GTC' }) {
+    async limitEntry({ symbol, side, price, quantity, leverage, requiredMargin, expiresAt, recordTiming, recordSkip, timeInForce = 'GTC' }) {
       if (!symbolPattern.test(symbol) || !['long', 'short'].includes(side) ||
           !Number.isFinite(price) || price <= 0 || !Number.isSafeInteger(quantity) || quantity < 1 ||
           !(Number.isFinite(leverage) && leverage > 0) || !(Number.isFinite(requiredMargin) && requiredMargin > 0) ||
@@ -159,26 +189,46 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
       const attempt = randomUUID();
       let trace;
       try {
-        return await inPage(`
+        const result = await inPage(`
         const { leverage, requiredMargin, expiresAt, attempt, marginPolicy, ...order } = args;
         const outcomes = window.__bitbaseOrderOutcomes ??= new Map();
         while (outcomes.size >= 50) outcomes.delete(outcomes.keys().next().value);
-        const skip = () => { outcomes.set(attempt, { status: 'skipped' }); return null; };
-        if (Date.now() > expiresAt) return skip();
+        const skip = reason => {
+          const outcome = { status: 'skipped', reason };
+          outcomes.set(attempt, outcome);
+          return outcome;
+        };
+        if (Date.now() > expiresAt) return skip('browser_entry_expired');
         const lines = document.body.innerText.split('\\n').map(line => line.trim());
-        const index = lines.indexOf('Available');
-        const balance = index < 0 ? null : lines[index + 1]?.match(/^([\\d,.]+)\\s*USDT$/);
-        const available = Number(balance?.[1].replaceAll(',', ''));
+        const margin = window.__bitbaseMarginSnapshot;
+        const available = margin && Date.now() - margin.at <= 15_000 ? margin.availableMargin : null;
         const tabSymbol = location.pathname.split('/').at(-1);
-        const shown = [...document.querySelectorAll('button[class*="orderForm_btn-control"]')]
-          .find(button => button.offsetWidth && /^\\d+X$/i.test(button.innerText.trim()));
-        if (!lines.includes('Position (0)') || !lines.includes('Open Orders(0)') ||
-            lines.includes('Reconnecting...') ||
-            (tabSymbol === order.symbol && Number.parseInt(shown?.innerText, 10) !== leverage) ||
-            !(Math.min(available * marginPolicy.maxFraction, marginPolicy.capUsdt) >= requiredMargin) ||
-            Date.now() > expiresAt) return skip();
+        const shown = tabSymbol === order.symbol ? ${readShownLeverage} : null;
+        if (lines.includes('Reconnecting...')) return skip('browser_reconnecting');
+        if (!lines.includes('Position (0)')) return skip('browser_zero_positions_not_confirmed');
+        if (!lines.includes('Open Orders(0)')) return skip('browser_zero_open_orders_not_confirmed');
+        if (tabSymbol === order.symbol && shown === null) return skip('browser_leverage_unavailable');
+        if (tabSymbol === order.symbol && shown !== leverage) return skip('browser_leverage_mismatch');
+        if (!Number.isFinite(available)) return skip('browser_wallet_margin_unavailable_or_stale');
+        if (!(Math.min(available * marginPolicy.maxFraction, marginPolicy.capUsdt) >= requiredMargin))
+          return skip('browser_margin_budget_insufficient');
+        if (Date.now() > expiresAt) return skip('browser_entry_expired');
         outcomes.set(attempt, { status: 'pending' });
-        const result = await client.post(paths.ORDER_CREATE, order, {});
+        let result;
+        try {
+          result = await client.post(paths.ORDER_CREATE, order, {});
+        } catch (error) {
+          const detail = error?.response?.data ?? error;
+          const code = detail?.code ?? detail?.errorCode;
+          const message = detail?.message ?? detail?.msg;
+          if (typeof message === 'string' &&
+              message.trim() === 'Exceeds the maximum amount under this leverage ratio') {
+            return skip('venue_leverage_limit');
+          }
+          const summary = [code, message].filter(value =>
+            typeof value === 'string' || typeof value === 'number').join(' ').slice(0, 160);
+          throw Error('Bitbase entry submission failed' + (summary ? ': ' + summary : ''));
+        }
         if (typeof result !== 'string' || !/^\\d+$/.test(result)) throw Error('Bitbase order ID unavailable');
         outcomes.set(attempt, { status: 'acknowledged', orderId: result });
         return result;
@@ -190,6 +240,11 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
             trace = traceOrderLatency(cdp, { symbol, side, price, quantity });
           } : undefined,
         });
+        if (result?.status === 'skipped') {
+          recordSkip?.(result.reason);
+          return null;
+        }
+        return result;
       } catch (error) {
         // A lost DevTools reply does not justify submitting again. Read the
         // exact attempt's result from the original page when it becomes usable.
@@ -200,7 +255,10 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
             outcome = await Promise.race([read(), wait(1000).then(() => null)]);
           } catch { /* original result still unknown */ }
           if (outcome?.status === 'acknowledged') return outcome.orderId;
-          if (outcome?.status === 'skipped') return null;
+          if (outcome?.status === 'skipped') {
+            recordSkip?.(outcome.reason);
+            return null;
+          }
         }
         throw error;
       } finally {

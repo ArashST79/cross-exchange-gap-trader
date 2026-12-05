@@ -6,6 +6,8 @@ import { sizeEntry } from './adapter.mjs';
 const BITBASE_MAX_AGE_MS = 2000;
 const BINANCE_MAX_AGE_MS = 500;
 const GROUP_SIZE = 45;
+const FALLBACK_SIZING_LEVERAGE = 20;
+const BRACKET_MAX_AGE_MS = 90_000;
 
 const fresh = (book, time, limit) => book &&
   time - book.exchangeMs >= -500 && time - book.exchangeMs <= limit &&
@@ -24,7 +26,7 @@ export async function loadUniverse(adapter, loadBinance = async () => {
     .filter(row => supported.has(row.binanceSymbol));
 }
 
-export function startBitbasePaper(adapter, { onCandidate = () => {} } = {}) {
+export function startBitbasePaper(adapter, { onCandidate = () => {}, priceWindows } = {}) {
   const volatility = new MinuteVolatility();
   const detector = new ConfirmedJumpSignals({ confirmations: 1 });
   detector.setThreshold(100);
@@ -34,7 +36,7 @@ export function startBitbasePaper(adapter, { onCandidate = () => {} } = {}) {
   const venueBooks = new Map(), referenceBooks = new Map(), referenceTrades = new Map(), rules = new Map();
   const sockets = new Set(), timers = new Set();
   let entryReferenceShare = 0.40;
-  let account, leverage = null, stopped = false, loading = false;
+  let account, leverage = null, brackets = new Map(), bracketsAt = 0, stopped = false, loading = false;
 
   const now = () => ({ wallMs: Date.now(), monoMs: performance.now() });
 
@@ -48,10 +50,16 @@ export function startBitbasePaper(adapter, { onCandidate = () => {} } = {}) {
 
   function candidateSize(market, side, price) {
     const position = side === 'buy' ? 'LONG' : 'SHORT';
-    const effectiveLeverage = leverage?.get(market.symbol + '/' + position);
+    const effectiveLeverage = leverage?.get(market.symbol + '/' + position) ?? FALLBACK_SIZING_LEVERAGE;
     const currentMargin = Date.now() - (account?.at ?? 0) <= 15_000 ? account.availableMargin : null;
-    return { leverage: effectiveLeverage, size: sizeEntry({ ...market, availableMargin: currentMargin,
-      leverage: effectiveLeverage, price, marginDraw: Math.random() }) };
+    const tiers = Date.now() - bracketsAt <= BRACKET_MAX_AGE_MS ? brackets.get(market.symbol) ?? [] : [];
+    let leverageMaxNotional = 0;
+    for (const tier of tiers) {
+      if (effectiveLeverage >= tier.minLeverage && effectiveLeverage <= tier.maxLeverage &&
+          Number.isFinite(tier.maxNotional)) leverageMaxNotional = Math.max(leverageMaxNotional, tier.maxNotional);
+    }
+    return { leverage: effectiveLeverage, leverageMaxNotional, size: sizeEntry({ ...market, availableMargin: currentMargin,
+      leverage: effectiveLeverage, leverageMaxNotional, price, marginDraw: Math.random() }) };
   }
 
   function evaluate(market, at) {
@@ -125,6 +133,8 @@ export function startBitbasePaper(adapter, { onCandidate = () => {} } = {}) {
       const book = { bid, ask, exchangeMs, receivedAt: at.wallMs, version };
       if (!fresh(book, at.wallMs, BITBASE_MAX_AGE_MS)) return;
       venueBooks.set(market.symbol, book);
+      priceWindows?.push({ symbol: market.symbol, venue: 'bitbase', kind: 'book',
+        receiptMs: at.wallMs, exchangeMs, bid, ask });
 
       state.lastBitbaseBookAt = at.wallMs;
       evaluate(market, at);
@@ -146,7 +156,8 @@ export function startBitbasePaper(adapter, { onCandidate = () => {} } = {}) {
       const price = Number(row.p);
       if (price > 0 && Number.isFinite(row.T)) {
         referenceTrades.set(market.symbol, { price, exchangeMs: row.T, receivedAt: at.wallMs });
-
+        priceWindows?.push({ symbol: market.symbol, venue: 'binance', kind: 'trade',
+          receiptMs: at.wallMs, exchangeMs: row.T, price });
       }
       if (Math.abs(at.wallMs - row.T) <= 500) volatility.observe(market.symbol, price, row.T);
       detector.observe(market.binanceSymbol, { id: row.a, price, exchangeMs: row.T, at });
@@ -160,6 +171,15 @@ export function startBitbasePaper(adapter, { onCandidate = () => {} } = {}) {
       const rows = await adapter.leverageSettings();
       leverage = new Map(rows.filter(row => row.leverage > 0).map(row => [row.symbol + '/' + row.side, row.leverage]));
     } catch { leverage = null; }
+  }
+
+  async function refreshBrackets() {
+    try {
+      const rows = await adapter.leverageBrackets();
+      const updated = new Map(rows);
+      brackets = updated;
+      bracketsAt = Date.now();
+    } catch { /* keep the last verified brackets until they expire */ }
   }
 
   async function begin() {
@@ -183,12 +203,16 @@ export function startBitbasePaper(adapter, { onCandidate = () => {} } = {}) {
   }
   void begin();
   void refreshLeverage();
+  void refreshBrackets();
   const statsTimer = setInterval(() => {
     const time = Date.now();
     state.bitbaseBookPairs = [...venueBooks.values()].filter(book => fresh(book, time, BITBASE_MAX_AGE_MS)).length;
     state.binanceBookPairs = [...referenceBooks.values()].filter(book => fresh(book, time, BINANCE_MAX_AGE_MS)).length;
   }, 1000);
-  const leverageTimer = setInterval(refreshLeverage, 30_000);
+  const leverageTimer = setInterval(() => {
+    void refreshLeverage();
+    void refreshBrackets();
+  }, 30_000);
   return {
     state,
     quote,
@@ -196,9 +220,7 @@ export function startBitbasePaper(adapter, { onCandidate = () => {} } = {}) {
     setThreshold(value) { detector.setThreshold(value); state.thresholdBps = detector.thresholdBps; },
     setEntryPriceWeight(value) { entryReferenceShare = value / 100; },
     symbols: () => [...rules.values()].map(market => market.binanceSymbol),
-    tradingSymbols: () => [...rules.values()]
-      .filter(({ symbol }) => leverage?.has(symbol + '/LONG') || leverage?.has(symbol + '/SHORT'))
-      .map(market => market.binanceSymbol),
+    tradingSymbols: () => [...rules.values()].map(market => market.binanceSymbol),
     setAccount: value => { account = { ...value, at: Date.now() }; },
     stop() {
       stopped = true;

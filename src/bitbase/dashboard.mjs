@@ -4,6 +4,7 @@ import { createBitbaseAdapter } from './adapter.mjs';
 import { entryMarginPlan, entryMarginPolicy } from '../live/entry-margin.mjs';
 import { startBitbasePaper } from './paper-runner.mjs';
 import { createBitbaseLive } from './live-runner.mjs';
+import { PriceWindows } from '../live/price-window.mjs';
 import { readJournal } from '../live/journal.mjs';
 import { bitbaseJournal, executionSnapshot } from './journal-model.mjs';
 
@@ -37,15 +38,16 @@ const assets = new Map(await Promise.all([
   ['/position-timeline.js', 'position-timeline.js', 'text/javascript'],
   ['/position-stats.js', 'position-stats.js', 'text/javascript'],
 ].map(async ([path, file, type]) => [path, { type, body: await readFile(new URL(file, viewRoot)) }])));
+const priceWindows = new PriceWindows(join(directory, 'price-windows'), { afterMs: 1000 });
 const candidates = [];
-const paper = startBitbasePaper(adapter, { onCandidate: entry => {
+const paper = startBitbasePaper(adapter, { priceWindows, onCandidate: entry => {
   candidates.push(entry);
   if (candidates.length > 150) candidates.shift();
   void live.candidate(entry);
 } });
 paper.setThreshold(await readJumpThreshold(thresholdPath));
 paper.setEntryPriceWeight(weight);
-const live = createBitbaseLive(adapter, paper.quote, { directory, stopPolicy: paper.stopPolicy });
+const live = createBitbaseLive(adapter, paper.quote, { directory, priceWindows });
 const journalPath = 'journals/bitbase/live-orders.jsonl';
 const recovery = await readJournal(journalPath);
 const incident = recovery.events.findLast(row => row.event === 'entry_intent' || row.event === 'trade_terminal');

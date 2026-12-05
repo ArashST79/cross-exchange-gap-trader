@@ -9,7 +9,7 @@ async function fixture(t, { loseAck = false, majorCycle = null, referenceBid = 1
   const directory = await mkdtemp(join(tmpdir(), 'bitbase-live-'));
   if (majorCycle) await writeFile(join(directory, 'live-orders.jsonl'),
     JSON.stringify({ seq: 1, event: 'trade_terminal', majorCycle }) + '\n');
-  let at = 1_000_000, open = false, orders = 0, cancels = 0, closed = 0, sent = 0;
+  let at = 1_000_000, open = false, orders = 0, cancels = 0, closed = 0, sent = 0, closedAt;
   const adapter = {
     status: async () => ({ symbol: 'btc_usdt', availableMargin: 50, leverage: 20,
       positions: Number(open), openOrders: orders }),
@@ -30,6 +30,7 @@ async function fixture(t, { loseAck = false, majorCycle = null, referenceBid = 1
     closePosition: async request => {
       assert.deepEqual(request, { symbol: 'eth_usdt', side: 'LONG', quantity: 1 });
       closed++;
+      closedAt = at;
       open = false;
     },
   };
@@ -43,15 +44,16 @@ async function fixture(t, { loseAck = false, majorCycle = null, referenceBid = 1
   await runner.start();
   return { runner, entry: { at, symbol: 'eth_usdt', side: 'buy', price: 100, leverage: 20,
     size: { quantity: 2, estimatedMargin: 10 } },
-    stats: () => ({ sent, cancels, closed, open }), journal: () => readFile(join(directory, 'live-orders.jsonl'), 'utf8') };
+    closedAt: () => closedAt, stats: () => ({ sent, cancels, closed, open }), journal: () => readFile(join(directory, 'live-orders.jsonl'), 'utf8') };
 }
 
 test('IOC verifies a partial fill without a timed cancel and closes the verified position', async t => {
   const f = await fixture(t);
   await f.runner.candidate(f.entry);
   assert.deepEqual(f.stats(), { sent: 1, cancels: 0, closed: 1, open: false });
-  assert.equal(f.runner.state.lastReason, 'stop_loss_100bps');
-  assert.match(await f.journal(), /"policy":"Fast exit","plannedHoldMs":60000/);
+  assert.equal(f.runner.state.lastReason, 'timed_market_close');
+  assert.equal(f.closedAt() - f.entry.at, 1000);
+  assert.match(await f.journal(), /"policy":"Timed market close","plannedHoldMs":1000/);
   assert.match(await f.journal(), /"event":"trade_terminal"/);
 });
 

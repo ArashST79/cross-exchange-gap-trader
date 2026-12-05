@@ -1,17 +1,14 @@
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
-import { decideExit, HOLD_SKEW, EXIT_LATE_GAP_SHARE } from '../strategy.mjs';
 import { DurableJournal, readJournal } from '../live/journal.mjs';
 import { acquireLock } from '../live/lock.mjs';
 import { reconcileLimitEntry } from './entry-reconciliation.mjs';
 import { ENTRY_GAP_BPS } from '../live/jump-gap-entry.mjs';
 
-const feeRate = 0.0006;
 const now = () => Date.now();
-const fastExit = Object.freeze({ maxHoldMs: 60_000, gapGateMs: 10_000, gapBpsOverride: 15, gapBeforeWatch: true });
 
-export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbase', clock = now, sleep = wait, stopPolicy = () => ({}), random = Math.random } = {}) {
+export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbase', clock = now, sleep = wait, random = Math.random, priceWindows } = {}) {
   const state = { status: 'off', orderId: null, lastReason: null, busy: false, lastAck: null };
   const path = join(directory, 'live-orders.jsonl');
   let lock, journal, nextEntryAt = 0, draining = false, flattenOnDrain = false;
@@ -55,59 +52,44 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
     }
   }
 
-  async function managePosition(candidate, fill) {
+  async function managePosition(candidate, fill, openedAt) {
     const symbol = candidate.symbol;
     const side = candidate.side === 'buy' ? 'LONG' : 'SHORT';
+    const verifyPosition = positions => {
+      if (positions.length !== 1 || positions[0].side !== side ||
+          positions[0].quantity !== fill.filled) throw Error('Bitbase position differs from verified fill');
+    };
     let confirmed = false;
     for (let attempt = 0; attempt < 8; attempt++) {
       const positions = await adapter.positions(symbol);
       if (positions.length > 0) {
-        if (positions.length !== 1 || positions[0].side !== side ||
-            positions[0].quantity !== fill.filled) throw Error('Bitbase position differs from verified fill');
+        verifyPosition(positions);
         confirmed = true;
         break;
       }
       await sleep(250);
     }
     if (!confirmed) throw Error('Bitbase fill did not reconcile to an open position');
-    const openedAt = clock();
-    const fast = random() < EXIT_LATE_GAP_SHARE;
-    const exitPolicy = fast ? fastExit : {
-      maxHoldMs: Math.round(300_000 + 900_000 * Math.pow(random(), HOLD_SKEW)),
-      gapGateMs: 10_000,
-    };
-    const { stopBps } = stopPolicy(symbol, openedAt);
+
+    const plannedHoldMs = Math.round(1000 + random() * 1000);
+    const closeAt = openedAt + plannedHoldMs;
     await journal.append({ event: 'exit_plan', orderId: fill.orderId, symbol,
-      policy: fast ? 'Fast exit' : 'Standard exit', plannedHoldMs: exitPolicy.maxHoldMs, stopBps });
-    let nextPositionCheck = 0;
-    while (true) {
-      const elapsedMs = clock() - openedAt;
-      const { venue, reference } = quote(symbol);
-      const exitPrice = candidate.side === 'buy' ? venue?.bid : venue?.ask;
-      const decision = decideExit({ side: candidate.side, entryPrice: fill.fillPrice,
-        quantity: fill.filled, entryFees: fill.fillPrice * fill.filled * feeRate, feeRate, exitPrice,
-        lbankBid: venue?.bid, lbankAsk: venue?.ask, binanceBid: reference?.bid, binanceAsk: reference?.ask,
-        elapsedMs, stopBps, ...exitPolicy });
-      const reason = draining && flattenOnDrain ? 'operator_stop' :
-        decision?.watchBps != null ? null : decision?.reason;
-      if (reason || clock() >= nextPositionCheck) {
-        const positions = await adapter.positions(symbol);
-        if (positions.length === 0) return 'manual_close';
-        if (positions.length !== 1 || positions[0].side !== side ||
-            positions[0].quantity !== fill.filled) throw Error('Bitbase position differs from verified fill');
-        nextPositionCheck = clock() + 10_000;
-        if (reason) {
-          await journal.append({ event: 'close_intent', symbol, side, quantity: fill.filled, reason });
-          await adapter.closePosition({ symbol, side, quantity: fill.filled });
-          for (let attempt = 0; attempt < 12; attempt++) {
-            if ((await adapter.positions(symbol)).length === 0) return reason;
-            await sleep(250);
-          }
-          throw Error('Bitbase close did not verify flat');
-        }
-      }
-      await sleep(100);
+      policy: 'Timed market close', plannedHoldMs });
+    while (!(draining && flattenOnDrain) && clock() < closeAt) {
+      await sleep(Math.min(100, closeAt - clock()));
     }
+
+    const positions = await adapter.positions(symbol);
+    if (!positions.length) return 'manual_close';
+    verifyPosition(positions);
+    const reason = draining && flattenOnDrain ? 'operator_stop' : 'timed_market_close';
+    await journal.append({ event: 'close_intent', symbol, side, quantity: fill.filled, reason });
+    await adapter.closePosition({ symbol, side, quantity: fill.filled });
+    for (let attempt = 0; attempt < 12; attempt++) {
+      if ((await adapter.positions(symbol)).length === 0) return reason;
+      await sleep(250);
+    }
+    throw Error('Bitbase close did not verify flat');
   }
 
   async function candidate(entry) {
@@ -124,9 +106,10 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
         baseline: entry.baseline, signalPrice: entry.signalPrice, thresholdBps: entry.thresholdBps,
         windowMs: entry.windowMs, observedDurationMs: entry.observedDurationMs, touch: entry.touch,
         referencePrice: entry.referencePrice, retainedGapBps: entry.retainedGapBps, offsetBps: entry.offsetBps,
-        marginBudget: size.marginBudget, source: entry.source,
+        marginBudget: size.marginBudget, leverageMaxNotional: entry.leverageMaxNotional, source: entry.source,
         estimatedMargin: size.estimatedMargin, leverage: entry.leverage });
       intentWritten = true;
+      priceWindows?.event({ event: 'signal', signalId: entry.id, symbol, at: entry.at });
       if (draining || clock() - entry.at > 300) {
         await journal.append({ event: 'trade_terminal', reason: 'entry_expired' });
         return;
@@ -140,26 +123,32 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
         await journal.append({ event: 'trade_terminal', reason: 'entry_quote_changed' });
         return;
       }
-      let wire = null;
+      priceWindows?.event({ event: 'entry_dispatch', signalId: entry.id, at: dispatch, price, quantity: size.quantity });
+      let wire = null, browserSkip;
       const orderId = await adapter.limitEntry({ symbol, side: side === 'buy' ? 'long' : 'short',
         price, quantity: size.quantity, leverage: entry.leverage, requiredMargin: size.estimatedMargin,
-        expiresAt: entry.at + 300, timeInForce, recordTiming: value => { wire = value; } });
+        expiresAt: entry.at + 300, timeInForce, recordTiming: value => { wire = value; },
+        recordSkip: reason => { browserSkip = reason; } });
       if (orderId === null) {
-        await journal.append({ event: 'trade_terminal', reason: 'entry_skipped_in_browser' });
-        state.lastReason = 'entry_skipped_in_browser';
+        const reason = browserSkip ?? 'entry_skipped_in_browser';
+        await journal.append({ event: 'trade_terminal', reason });
+        state.lastReason = reason;
         return;
       }
       state.orderId = orderId;
       const ackAt = clock(), ackTrade = quote(symbol).trade;
       const acknowledgement = { symbol, orderId, ackAt, dispatchAt: dispatch, latencyMs: ackAt - dispatch,
         referencePriceAtAck: ackTrade?.price, referenceExchangeAtAck: ackTrade?.exchangeMs, wire };
+      priceWindows?.event({ event: 'entry_ack', signalId: entry.id, at: ackAt });
       state.lastAck = acknowledgement;
       await journal.append({ event: 'entry_ack', ...acknowledgement });
       const fill = await reconcileLimitEntry(adapter, { symbol, orderId, side, quantity: size.quantity,
         nativeIoc: true },
       { sleep, clock, journal: row => journal.append(row) });
+      const venueFillAt = Number(fill.updatedAt);
+      const openedAt = venueFillAt >= dispatch && venueFillAt <= clock() ? venueFillAt : ackAt;
       await journal.append({ event: 'entry_terminal', ...fill });
-      const reason = fill.filled > 0 ? await managePosition(entry, fill) : 'entry_unfilled';
+      const reason = fill.filled > 0 ? await managePosition(entry, fill, openedAt) : 'entry_unfilled';
       let flat = false;
       const flatDeadline = clock() + 45_000;
       for (let attempt = 0; attempt < 40 && clock() < flatDeadline; attempt++) {

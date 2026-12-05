@@ -17,6 +17,17 @@ test('Bitbase sizing uses the LBank balance range and high-balance caps', () => 
   assert.equal(sizeEntry({ ...contract, marginDraw: 1 }).marginBudget, 45);
 });
 
+test('Bitbase floors the order quantity at the leverage bracket cap', () => {
+  const sizing = sizeEntry({ availableMargin: 400, leverage: 20, price: 0.5535,
+    contractSize: 10, minQty: 1, minNotional: 5, maxNotional: 35568,
+    leverageMaxNotional: 5000, marginDraw: 1 });
+  assert.equal(sizing.quantity, 903);
+  assert(sizing.notional <= 5000);
+  assert((sizing.quantity + 1) * 0.5535 * 10 > 5000);
+  assert.equal(sizeEntry({ availableMargin: 400, leverage: 20, price: 1, contractSize: 10,
+    minQty: 1, minNotional: 5, maxNotional: 35568, leverageMaxNotional: 0, marginDraw: 1 }), null);
+});
+
 for (const [status, expected] of [['acknowledged', '9001'], ['skipped', null]]) {
   test('an interrupted browser submission recovers a ' + status + ' result without posting again', async () => {
     let attemptId, submissions = 0, reads = 0;

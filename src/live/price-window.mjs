@@ -11,8 +11,9 @@ function sameLevels(left, right) {
 }
 
 export class PriceWindows {
-  constructor(dir = 'price-windows', { maxRows = Infinity, maxCaptures = Infinity, sampleEvery = 1 } = {}) {
+  constructor(dir = 'price-windows', { maxRows = Infinity, maxCaptures = Infinity, sampleEvery = 1, afterMs = 1500 } = {}) {
     this.dir = dir;
+    this.afterMs = afterMs;
     this.maxRows = maxRows;
     this.maxCaptures = maxCaptures;
     if (!Number.isSafeInteger(sampleEvery) || sampleEvery < 1) throw Error('Invalid price-window sample interval');
@@ -72,7 +73,7 @@ export class PriceWindows {
       if (this.active.size + this.saving >= this.maxCaptures) return;
       const symbol = row.signal?.symbol ?? row.symbol;
       const start = at - 1000;
-      const end = at + 1500;
+      const end = at + this.afterMs;
       const capture = { signalId: id, originalSignalId: rootId, symbol, anchor: at, start, end,
         basis: 'local receipt time; exchange timestamps shown separately',
         ...(this.sampleEvery > 1 && { priceSampling: { every: this.sampleEvery, per: ['symbol', 'venue', 'kind'] } }),
@@ -85,7 +86,7 @@ export class PriceWindows {
         this.activeBySymbol.set(symbol, captures);
       }
       captures.add(capture);
-      setTimeout(() => void this.save(capture), 1650);
+      setTimeout(() => void this.save(capture), this.afterMs + 150);
     }
     for (const capture of this.active.values()) {
       if (capture.originalSignalId === rootId && at >= capture.start && at <= capture.end) {
