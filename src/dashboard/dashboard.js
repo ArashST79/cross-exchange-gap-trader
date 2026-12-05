@@ -1030,6 +1030,7 @@ void refreshLbankRunner();
 setInterval(refreshLbankRunner, 3000);
 
 let experimentDirty = false;
+let hunterResetPending = false;
 $('experimentForm').addEventListener('input', () => { experimentDirty = true; });
 function renderExperiment(state) {
   const p = state.experimentProfile;
@@ -1042,6 +1043,7 @@ function renderExperiment(state) {
   for (const id of ['experimentEnabled','experimentTrading']) $(id).disabled = !state.canSetExperiment;
   for (const id of ['experimentHunter','saveExperiment']) $(id).disabled = !(state.canSetExperiment || state.canSetHunterLive);
   set('saveExperiment', state.canSetExperimentLive ? 'Apply live' : 'Save modes');
+  $('resetHunterUsage').disabled = hunterResetPending || !state.canResetHunterUsage;
   set('experimentSaved', `Saved: ${p.enabled ? 'enabled' : 'disabled'} · trading ${p.tradingMode} · Hunter ${p.hunterVariation}`);
   const plan = state.hunterState?.plan, slot = Math.floor(Date.now()/1800000)%48;
   const today = plan?.day === Math.floor(Date.now()/86400000);
@@ -1058,6 +1060,21 @@ function renderExperiment(state) {
     for (const id of ['hoursActive','hoursIdle','saveDailyHours']) if ($(id)) $(id).disabled = true;
   }
 }
+$('resetHunterUsage').addEventListener('click', async () => {
+  hunterResetPending = true;
+  $('resetHunterUsage').disabled = true;
+  set('hunterResetStatus', 'Resetting Hunter usage…');
+  try {
+    const response = await fetch(runnerEndpoint, { method: 'POST', headers: { 'X-LBank-Action': 'reset-hunter-usage' } });
+    const result = await response.json();
+    set('hunterResetStatus', result.status);
+  } catch {
+    set('hunterResetStatus', 'Could not reach the dashboard to reset Hunter usage.');
+  } finally {
+    hunterResetPending = false;
+    await refreshLbankRunner();
+  }
+});
 $('experimentForm').addEventListener('submit', async event => {
   event.preventDefault();
   $('saveExperiment').disabled = true;

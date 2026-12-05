@@ -294,16 +294,19 @@ const server = createServer(async (req, res) => {
       // Reconcile a runner save even if its acknowledgement arrived after the request timed out.
       try { dailyEntrySchedule = await readEntrySchedule(dailySchedulePath); }
       catch { return reply(500, { status: 'Could not read the saved daily schedule.' }); }
+      const experimentProfile = readProfile(join(runtimeDirectory, profileFile));
       return reply(200, { instance, canStart: runnerConfigured && !runner && !restartingProject,
       canRestartProject: runnerConfigured && !drainAction && !restartingProject && (!runner || runner.connected),
       canStop: Boolean(runnerReady && runner?.connected && !drainAction), status: runnerStatus,
       researchUpload: await readFile(join(runtimeDirectory, 'research-upload/status.json'), 'utf8').then(JSON.parse).catch(() => null),
       canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
-      experimentProfile: readProfile(join(runtimeDirectory, profileFile)),
+      experimentProfile,
       canSetExperiment: runnerConfigured && !restartingProject && !savingEntryOverride && !drainAction && (!runner || (runnerReady && runner.connected)),
       canSetExperimentLive: Boolean(runnerReady && runner?.connected && !drainAction && !savingEntryOverride && !restartingProject),
+      canResetHunterUsage: Boolean(experimentProfile.enabled && runnerReady && runner?.connected && !drainAction &&
+        !savingEntryOverride && !restartingProject),
       canSetHunterLive: Boolean(runnerReady && runner?.connected && !drainAction && !savingEntryOverride &&
-        readProfile(join(runtimeDirectory, profileFile)).enabled),
+        experimentProfile.enabled),
       hunterState: await readFile(join(runtimeDirectory, profileStateFile), 'utf8').then(JSON.parse).catch(() => null),
       dailyEntrySchedule: dailyEntrySchedule ?? defaultDailySchedule(),
       customEntrySchedule: Boolean(dailyEntrySchedule),
@@ -343,6 +346,18 @@ const server = createServer(async (req, res) => {
       } finally {
         savingEntryPriceWeight = false;
       }
+    }
+    if (action === 'reset-hunter-usage') {
+      if (savingEntryOverride || !runnerReady || !runner?.connected || drainAction ||
+          !readProfile(join(runtimeDirectory, profileFile)).enabled) {
+        return reply(409, { status: 'Hunter can be reset while it is enabled and the runner is ready.' });
+      }
+      savingEntryOverride = true;
+      try {
+        const error = await sendRunnerControl(runner, action);
+        if (error) return reply(409, { status: error });
+        return reply(200, { status: 'Hunter usage reset. The current schedule was recalculated.' });
+      } finally { savingEntryOverride = false; }
     }
     if (action === 'set-experiment-profile') {
       if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending.' });

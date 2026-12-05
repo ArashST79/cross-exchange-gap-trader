@@ -138,8 +138,19 @@ export class ExperimentProfiles {
     if (!this.state.plan || this.state.plan.day !== day) this.state.plan=dayPlan(at,this.profile.hunterVariation);
     const changed = this.state.plan.variation !== this.profile.hunterVariation;
     if (changed) this.state.plan = reschedulePlan(this.state.plan, at, this.profile.hunterVariation);
-    const recent=this.observations.filter(o=>at-o.at<=300000 && at>=o.at);
-    if (stepPlan(this.state.plan,at,{count:recent.length,coins:new Set(recent.map(o=>o.symbol)).size}) || changed) this.save();
+    if (stepPlan(this.state.plan,at,this.recentOpportunity(at)) || changed) this.save();
+  }
+  recentOpportunity(at) {
+    const recent = this.observations.filter(o => at - o.at <= 300000 && at >= o.at);
+    return { count: recent.length, coins: new Set(recent.map(o => o.symbol)).size };
+  }
+  resetUsage(at = Date.now()) {
+    if (!this.profile.enabled) throw Error('Opportunity Hunter is disabled');
+    const plan = dayPlan(at, this.profile.hunterVariation);
+    stepPlan(plan, at, this.recentOpportunity(at));
+    const state = { ...this.state, plan };
+    if (this.persist) writeState(this.path, state);
+    this.state = state;
   }
   active(at=Date.now()) {
     if (!this.profile.enabled) return true;

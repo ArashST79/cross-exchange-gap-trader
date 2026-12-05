@@ -162,6 +162,11 @@ async function changeControls({ id, action, threshold, schedule, profile }) {
         experiment=next;experimentProfile=next.profile;experimentError=null;entryPolicyRevision++;
         await durable.append({event:'experiment_profile_changed',experimentProfile,entryPolicyRevision,at:{wallMs:Date.now()}});
       }catch(error){experimentError='experiment_profile_persistence_failed';throw error}
+    } else if (action === 'reset-hunter-usage' && experiment?.profile.enabled) {
+      const at = Date.now();
+      experiment.resetUsage(at);
+      entryPolicyRevision++;
+      await durable.append({ event: 'hunter_usage_reset', experimentProfile, entryPolicyRevision, at });
     } else if (action === 'set-gap' && validJumpThreshold(threshold)) {
       await saveSchedule(jumpThresholdFile, threshold);
       strategyRef.signals.setThreshold(threshold);

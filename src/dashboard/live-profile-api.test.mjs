@@ -31,6 +31,7 @@ test('dashboard applies all profiles through runner acknowledgement without repl
    process.on('message',m=>{if(m==='drain')process.exit(0);if(m?.type!=='lbank-controls')return;
     try{if(existsSync('reject'))throw Error('fixture rejection');
      if(m.action==='set-experiment-profile')e=applyLiveProfile(e,m.profile,'experiment-profile.json');
+     else if(m.action==='reset-hunter-usage')e.resetUsage();
      else if(m.action==='set-entry-schedule')writeState('entry-hours-schedule.json',m.schedule);
      else throw Error('unknown fixture action');
      process.send({type:'lbank-controls-result',id:m.id,status:null});
@@ -43,6 +44,7 @@ test('dashboard applies all profiles through runner acknowledgement without repl
   await writeFile(join(runtime,'ready'),'1');await wait(async()=> (await get()).canStop);
   const initial=await get(),pid=await readFile(join(runtime,'runner-pid'),'utf8');
   assert.equal(initial.canSetExperimentLive,true);assert.equal(initial.canSetExperiment,true);
+  assert.equal((await post('reset-hunter-usage')).status,409);
   assert.equal((await post('set-experiment-profile',enabled,'http://other.invalid')).status,403);
   assert.equal((await post('set-experiment-profile',{...enabled,tradingMode:'X'})).status,400);
   for(const profile of [enabled,{...enabled,tradingMode:'C',hunterVariation:3},{...enabled,tradingMode:'A',hunterVariation:4},manual]){
@@ -50,6 +52,15 @@ test('dashboard applies all profiles through runner acknowledgement without repl
    const current=await get();assert.deepEqual(current.experimentProfile,profile);assert.equal(current.instance,initial.instance);assert.equal(current.canStop,true);
    assert.equal(await readFile(join(runtime,'runner-pid'),'utf8'),pid);
    assert.equal(JSON.parse(await readFile(join(runtime,'experiment-profile-state.json'))).sends.length,12);
+   if(profile.enabled){
+    assert.equal((await post('reset-hunter-usage')).status,200);
+    const state=JSON.parse(await readFile(join(runtime,'experiment-profile-state.json')));
+    assert.equal(state.plan.variation,profile.hunterVariation);
+    assert.equal(state.plan.processed.length,1);
+    assert.equal(state.plan.usedBase,undefined);
+    assert.equal(state.sends.length,12);
+    assert.equal(await readFile(join(runtime,'runner-pid'),'utf8'),pid);
+   }
   }
   assert.equal((await post('set-entry-schedule',{version:1,timeZone:'UTC',ranges:[]})).status,200);
   await writeFile(join(runtime,'reject'),'1');

@@ -32,6 +32,8 @@ The dashboard's **Apply live** control can switch trading modes A/B/C, change Hu
 
 New entries pause briefly while the profile and Hunter state are saved. An entry prepared under a different profile revision is rejected before submission. The rolling experimental order cap, spent Hunter blocks, and recent opportunity observations are preserved, including across disable/enable changes. A persistence failure blocks new entries and reports an error; exit management continues.
 
+**Reset Hunter usage** rebuilds today's schedule for the selected Hunter variation and evaluates the current block immediately. Use it while Hunter is enabled and the runner is ready. The reset keeps the rolling order cap, recent opportunities, and existing exit plans.
+
 ## BTC, ETH and SOL entries
 
 Accepted regular gap orders advance the major-entry counter. Reaching the target queues a major entry after a random delay of two to four minutes, subject to the runner's entry guards. LBank defaults to 10 regular orders. Its dashboard changes that target; LBank retains the venue's existing contract leverage and uses a 20× sizing assumption. Bitbase uses a target of 20. The scheduled Bitbase entry uses a price-capped resting limit with explicit cancellation and reconciliation.
