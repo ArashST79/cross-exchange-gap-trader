@@ -87,7 +87,8 @@ function sendRunnerControl(child, action, threshold, schedule, profile) {
       if (message?.type === 'lbank-controls-result' && message.id === id) finish(message.status);
     }
     const onExit = () => finish('Runner exited while applying the change');
-    const timeout = setTimeout(() => finish('Runner did not confirm the change. Check the current value.'), 3000);
+    const timeout = setTimeout(() => finish('Runner did not confirm the change. Check the current value.'),
+      action.startsWith('fee-mode-on') ? 15000 : 3000);
     child.on('message', onMessage);
     child.once('exit', onExit);
     child.send({ type: 'lbank-controls', id, action, threshold, schedule, profile }, error => {
@@ -391,7 +392,7 @@ const server = createServer(async (req, res) => {
       } catch { return reply(500, { status: 'Could not save the daily schedule.' }); }
       finally { savingEntryOverride = false; }
     }
-    if (['set-gap', 'defer-major', 'set-major'].includes(action)) {
+    if (['set-gap', 'defer-major', 'set-major', 'fee-mode-on', 'fee-mode-on-large', 'fee-mode-off'].includes(action)) {
       if (!runnerReady || !runner?.connected || drainAction) return reply(409, { status: runnerStatus });
       const threshold = Number(req.headers[action === 'set-major' ? 'x-lbank-major-count' : 'x-lbank-gap-bps']);
       if (action === 'set-gap' && !validJumpThreshold(threshold)) {

@@ -17,7 +17,8 @@ import { discover } from './universe.mjs';
 import { selectLiveMovers } from './live-movers.mjs';
 import { scanHotCoins } from './scan-hot-coins.mjs';
 import { saveSchedule } from './live/random-schedule.mjs';
-import { countGapOrder, deferMajorEntry, majorEntryCycleFile, ordersPerMajor, prepareMajorEntryCycle, readMajorEntryCycle, setMajorOrderCount, validMajorCount, verifyMajorEntryExposure } from './live/major-entry-cycle.mjs';
+import { countMajorSend, disableFeeMode, enableFeeMode, entryCooldownMultiplier, hourlyMajorDue, updateFeeBalance,
+  countGapOrder, deferMajorEntry, majorEntryCycleFile, ordersPerMajor, prepareMajorEntryCycle, readMajorEntryCycle, setMajorOrderCount, validMajorCount, verifyMajorEntryExposure } from './live/major-entry-cycle.mjs';
 import { createMarketCapture } from './live/market-capture.mjs';
 import { entryMarginPlan, entrySizingLeverage } from './live/entry-margin.mjs';
 import { MinuteVolatility, prefillMinuteVolatility } from './live/minute-volatility.mjs';
@@ -169,6 +170,18 @@ async function changeControls({ id, action, threshold, schedule, profile }) {
       experimentProfile = next;
       experiment.profile = next;
       experiment.tick();
+    } else if (action === 'fee-mode-off') {
+      await updateMajorCycle(disableFeeMode);
+    } else if (action === 'fee-mode-on' || action === 'fee-mode-on-large') {
+      if (!majorEntryCycle.feeMode) {
+        if (strategyRef.busy || rotationPending) return reply('Enable Fee mode when the account is flat and idle.');
+        await ruleRefresh;
+        const account = await broker.account('BTCUSDT');
+        if (account.flat !== true || account.openOrderCount !== 0) return reply('Fee mode needs a flat account to capture its target.');
+        if (!await refreshMargin('fee_mode_start')) return reply('Could not read the current available margin.');
+        const target = balance;
+        await updateMajorCycle(state => enableFeeMode(state, target, action === 'fee-mode-on-large'));
+      }
     } else if (action === 'defer-major') {
       await updateMajorCycle(deferMajorEntry);
     } else if (action === 'set-entry-schedule') {
@@ -225,7 +238,10 @@ async function tap(row) {
   if (row.event === 'order_send_returned' && row.reduceOnly === false && row.code === 26001) {
     conservativeSizing.add(row.symbol);
   }
-  if (!experimentProfile.enabled && majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
+  if (row.event === 'order_send_returned' && row.majorEntrySource && majorEntryCycle?.feeMode?.hour) {
+    await updateMajorCycle(state => countMajorSend(state, row.majorSentAt));
+  }
+  if ((!experimentProfile.enabled || majorEntryCycle?.feeMode) && majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
       row.status === 'accepted' && row.orderId) {
     await updateMajorCycle(state => countGapOrder(state, row));
   }
@@ -302,6 +318,10 @@ async function refreshMargin(reason) {
   await durable.append({ event: 'margin_balance_refreshed', reason, previousBalance, balance: refreshed });
   balance = refreshed;
   lastMarginReadAt = Date.now();
+  if (majorEntryCycle?.feeMode && (reason === 'confirmed_close' ||
+      (!strategyRef?.busy && strategyRef?.exposureState === 'ready'))) {
+    await updateMajorCycle(state => updateFeeBalance(state, refreshed));
+  }
   return true;
 }
 console.error('live-multi: transport created');
@@ -338,8 +358,9 @@ try {
   console.error('live-multi: startup flat verified');
   if (!await refreshMargin('startup')) throw new Error('margin_balance_unavailable');
   const previousMajorCycle = await readMajorEntryCycle(majorEntryCycleFile);
-  majorEntryCycle = prepareMajorEntryCycle(previousMajorCycle,
-    previousMajorCycle?.customOrderCount ? previousMajorCycle.ordersPerMajor : ordersPerMajor);
+  const normalCycle = disableFeeMode(previousMajorCycle);
+  majorEntryCycle = prepareMajorEntryCycle(normalCycle,
+    normalCycle?.customOrderCount ? normalCycle.ordersPerMajor : ordersPerMajor);
   if (majorEntryCycle !== previousMajorCycle) {
     await saveSchedule(majorEntryCycleFile, majorEntryCycle);
     await durable.append({ event: 'major_entry_cycle_reset', ordersPerMajor: majorEntryCycle.ordersPerMajor });
@@ -391,6 +412,8 @@ try {
     catch { experimentError = 'experiment_persistence_failed'; return false; }
   };
   strategyRef = null;
+  const hourlyMajorAllowed = () => !changingControls && !operatorDrain && !stop.signal.aborted &&
+    allowNewEntries() && hourlyMajorDue(majorEntryCycle, balance);
   const strategy = new Strategy({ market, broker, journal: tap, now: clock,
     moveThresholdBps, globalCooldownMs: 60000, pairCooldownMs: 60000, minAttemptGapMs: 20000,
     cooldownJitter: 0.3,
@@ -398,7 +421,10 @@ try {
     canEnter: signal => !changingControls && !operatorDrain && !rotationPending && !checkingSchedule &&
       !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
       balance > 0 && orderReady(signal.symbol),
-    risk: { maxNotionalUsdt: 100000, marginPlan,
+    risk: { maxNotionalUsdt: 100000, marginPlan, hourlyMajorAllowed,
+      entryCooldownMultiplier: () => entryCooldownMultiplier(majorEntryCycle),
+      majorMarginPlan: () => majorEntryCycle.feeMode?.largeSizing
+        ? { minUsdt: balance * 0.70, maxUsdt: balance } : marginPlan(),
       maxBaseQuantity: 1e9, slippageBps: 10,
       holdMsMin: 3000, holdMsMax: 5000, leveragePolicy: 'accept_current', leverage: entrySizingLeverage,
       lbankStagedExits: true,
@@ -785,8 +811,9 @@ try {
     checkingSchedule = true;
     try {
       const now = Date.now();
-      const slot = majorEntryCycle.pending[0];
-      if (rotationPending || !slot || slot.ordersRemaining > 0 || now < slot.at ||
+      const head = majorEntryCycle.pending[0];
+      const slot = head && !head.ordersRemaining && now >= head.at ? head : null;
+      if (rotationPending || (!slot && !hourlyMajorDue(majorEntryCycle, balance, now)) ||
           now < nextMajorEntryAttemptAt || !(balance > 0) || !strategyRef ||
           strategyRef.busy || strategyRef.halted || strategyRef.entriesBlocked) return;
       const checkedAt = clock();
@@ -794,6 +821,9 @@ try {
         !strategyRef.entryCooldownReason(symbol, checkedAt));
       if (!eligible.length) return;
       const symbol = eligible[Math.floor(Math.random() * eligible.length)];
+      if (!slot && now - lastMarginReadAt >= marginRefreshIntervalMs) {
+        if (ruleRefresh || !await refreshMargin('fee_hourly_check') || !hourlyMajorAllowed()) return;
+      }
       if (strategyRef.exposureState !== 'ready') {
         if (now < nextMajorAccountCheckAt) return;
         const verified = await verifyMajorEntryExposure(strategyRef, symbol);
@@ -803,21 +833,18 @@ try {
         if (stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
       }
       const orderKind = Math.random() < 0.5 ? 'market' : 'ioc';
-      const queued = majorEntryCycle;
       if (stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
-      const claimed = { ...queued, pending: queued.pending.slice(1) };
-      await saveSchedule(majorEntryCycleFile, claimed);
-      if (operatorDrain || !allowNewEntries()) {
-        await saveSchedule(majorEntryCycleFile, queued);
+      if (slot) await updateMajorCycle(state => ({ ...state, pending: state.pending.slice(1) }));
+      const restoreSlot = () => slot && updateMajorCycle(state => ({ ...state, pending: [slot, ...state.pending] }));
+      if (stop.signal.aborted || operatorDrain || !allowNewEntries() || (!slot && !hourlyMajorAllowed())) {
+        await restoreSlot();
         return;
       }
-      majorEntryCycle = claimed;
-      if (stop.signal.aborted) return;
       console.error('random_entry ' + symbol + ' ' + orderKind);
-      const result = await strategyRef.randomEntry({ symbol, orderKind, holdMsMin: 300_000, holdMsMax: 900_000 });
+      const majorEntrySource = slot ? 'gap_count' : 'fee_hourly';
+      const result = await strategyRef.randomEntry({ symbol, orderKind, majorEntrySource, holdMsMin: 300_000, holdMsMax: 900_000 });
       if (result.skipped && result.skipped !== 'unfilled') {
-        await saveSchedule(majorEntryCycleFile, queued);
-        majorEntryCycle = queued;
+        await restoreSlot();
         nextMajorEntryAttemptAt = Date.now() + 5000;
         await durable.append({ event: 'major_entry_deferred', symbol, reason: result.skipped });
       }

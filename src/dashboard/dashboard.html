@@ -105,6 +105,11 @@
         <button id="applyMajorSettings" type="submit" disabled>Apply</button>
         <span id="majorSettingsCurrent" class="muted"></span>
       </form>
+      <div id="feeControls" class="entry-hours" hidden>
+        <button type="button" id="feeMode" aria-pressed="false" disabled>Turn on Fee mode</button>
+        <label><input id="feeLarge" type="checkbox" disabled> Use 70–100% of available margin for major entries (no $500 cap)</label>
+        <span id="feeStatus" class="muted"></span>
+      </div>
     </section>
 
     <section class="metrics" aria-label="Performance summary">

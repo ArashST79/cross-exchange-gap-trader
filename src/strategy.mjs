@@ -638,7 +638,7 @@ export class Strategy {
   // A deliberately random position on a major pair: direction is a coin flip,
   // the entry ignores the momentum gates, and it is held 10-30 minutes before the
   // deadline closes it. One position at a time and the stop still apply.
-  async randomEntry({ symbol, orderKind = 'market', holdMsMin = 600000, holdMsMax = 1200000, majorLeverage }) {
+  async randomEntry({ symbol, orderKind = 'market', holdMsMin = 600000, holdMsMax = 1200000, majorLeverage, majorEntrySource = 'gap_count' }) {
     if (this.risk?.entriesActive?.(this.now().wallMs) === false) return { skipped: 'schedule_idle' };
     const cooldown = this.entryCooldownReason(symbol, this.now());
     if (cooldown) return { skipped: cooldown };
@@ -661,7 +661,7 @@ export class Strategy {
       const quote = this.market.snapshot(symbol, side, this.now().wallMs);
       if (!quote?.lbankUsable || !positive(quote.lbank?.executablePrice)) return { skipped: 'quote_unusable' };
       const leverage = majorLeverage ?? (positive(this.risk.leverage) ? this.risk.leverage : 20);
-      const plan = typeof this.risk.marginPlan === 'function' ? this.risk.marginPlan() : null;
+      const plan = this.risk.majorMarginPlan ? this.risk.majorMarginPlan() : this.risk.marginPlan?.();
       const margin = plan ? randomInt(Math.ceil(plan.minUsdt * 100), Math.floor(plan.maxUsdt * 100) + 1) / 100 : 20;
       const notional = margin * leverage;
       const price = quote.lbank.executablePrice;
@@ -678,13 +678,13 @@ export class Strategy {
       }
       const signal = { id: randomUUID(), symbol, side, at: this.now(), moveBps: 0, random: true };
       const holdMs = randomInt(Math.max(holdMsMin, 60000), holdMsMax + 1);
-      await this.journal({ event: 'random_entry_planned', signalId: signal.id, symbol, side, orderKind,
+      await this.journal({ event: 'random_entry_planned', signalId: signal.id, symbol, side, orderKind, majorEntrySource,
         marginUsdt: margin, notionalUsdt: +notional.toFixed(2), quantity, leverage, maxHoldMs: holdMs, at: this.now() });
       this.exposureState = 'entry_pending';
       entryState = { signal, side, quantity, rules, entry: null, orderId: null,
         holdPolicy: { maxHoldMs: holdMs, gapMode: 'none' }, exitSide: side === 'buy' ? 'sell' : 'buy' };
       const entry = await this.order(signal, 'open', { price: limit, quantity, side, reduceOnly: false,
-        contractMultiplier: rules.contractMultiplier, guardBps: 50, random: true, orderKind });
+        contractMultiplier: rules.contractMultiplier, guardBps: 50, random: true, orderKind, majorEntrySource });
       const filledQty = entry.fills.reduce((sum, f) => sum + f.quantity, 0);
       if (!(filledQty > 0)) {
         this.markExposureReady('random_entry_unfilled');
@@ -761,6 +761,7 @@ export class Strategy {
   }
 
   drawCooldown(ms) {
+    ms *= this.risk?.entryCooldownMultiplier?.() ?? 1;
     const spread = this.cooldownJitter;
     return ms > 0 && spread > 0
       ? randomInt(Math.ceil(ms * (1 - spread)), Math.floor(ms * (1 + spread)) + 1) : ms;
@@ -1516,6 +1517,9 @@ export class Strategy {
       dispatch = this.now();
       if (duration(signal.at, dispatch) > 500) refuse('experiment_signal_stale');
       if (confirmedJumpEntry && !this.signals.canDispatch(signal, dispatch)) refuse('binance_confirmation_expired');
+    }
+    if (phase === 'open' && order.majorEntrySource === 'fee_hourly' && !this.risk.hourlyMajorAllowed?.()) {
+      throw Object.assign(new Error('fee_hourly_no_longer_due'), { entryNotSent: true });
     }
     if(phase==='open'){
       const refuse=reason=>{const error=new Error(reason);error.entryNotSent=true;throw error};

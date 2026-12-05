@@ -341,11 +341,13 @@ export class LbankFuturesBroker {
       orderPriceType: body.OrderPriceType, offsetFlag: body.OffsetFlag, direction: body.Direction,
       timeInForce });
     const started = this.now();
+    const majorSend = request.random === true && request.phase === 'open' && !reduceOnly
+      ? { majorEntrySource: request.majorEntrySource ?? 'gap_count', majorSentAt: Math.trunc(started.wallMs) } : {};
     let response;
     try {
       response = await this.transport.request({ path: SEND, method: 'POST', body });
     } catch (error) {
-      await this.journal({ event: 'order_send_returned', clientOrderId, ok: false,
+      await this.journal({ event: 'order_send_returned', clientOrderId, ok: false, ...majorSend,
         reason: 'transport_outcome_unknown', durationMs: this.now().monoMs - started.monoMs });
       const gateError = new GateError('order_transport_outcome_unknown');
       gateError.definitive = false;
@@ -374,7 +376,7 @@ export class LbankFuturesBroker {
     }
     const accepted = response?.code === 200;
     const orderId = orderIdOf(response?.data) ?? orderIdOf(response?.data?.data);
-    await this.journal({ event: 'order_send_returned', clientOrderId, symbol, reduceOnly,
+    await this.journal({ event: 'order_send_returned', clientOrderId, symbol, reduceOnly, ...majorSend,
       ok: accepted && Boolean(orderId),
       code: response?.code ?? null, httpStatus: response?.status ?? null, orderId, timing,
       durationMs: returned.monoMs - started.monoMs });

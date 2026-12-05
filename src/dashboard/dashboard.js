@@ -840,10 +840,32 @@ async function refreshLbankRunner() {
     const gapInput = $('lbankGap');
     if (!gapInput.value && Number.isFinite(currentLbankGap)) gapInput.value = currentLbankGap;
     set('lbankGapCurrent', Number.isFinite(currentLbankGap) ? 'Current: ' + currentLbankGap + ' bps' : '');
-    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings']) $(id).disabled =
+    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings', 'feeMode', 'feeLarge']) $(id).disabled =
       !state.canChangeControls || lbankStartPending;
+    if (!isBitbase) {
+      const settings = state.majorSettings;
+      const fee = state.canChangeControls && settings?.feeMode;
+      $('feeControls').hidden = false;
+      $('feeMode').disabled = !state.canChangeControls || !settings || lbankStartPending;
+      $('feeMode').setAttribute('aria-pressed', String(Boolean(fee)));
+      $('feeMode').textContent = fee ? 'Turn off Fee mode' : 'Turn on Fee mode';
+      $('feeLarge').disabled = $('feeMode').disabled || Boolean(fee);
+      if (fee) $('feeLarge').checked = fee.largeSizing;
+      const hourly = fee?.hour;
+      let hourlyStatus = 'Hourly minimum starts above target';
+      if (hourly) {
+        const periods = Math.max(0, Math.floor((Date.now() - hourly.start) / 3_600_000));
+        const start = hourly.start + periods * 3_600_000;
+        const sent = periods ? 0 : hourly.sent;
+        hourlyStatus = sent + ' major orders sent since ' + utcClock(start) + ' UTC · minimum 2/hour';
+      }
+      set('feeStatus', fee
+        ? 'Target ' + fee.target.toFixed(2) + ' USDT · ' + settings.ordersPerMajor + ' gap orders per major entry · ' + hourlyStatus
+        : 'After 4 gap orders near target, 2 at +10%, or 8 at −10%. Above target, aim for at least 2 major orders per hour.');
+    }
     if (state.majorSettings) {
-      if (!$('majorCount').value) $('majorCount').value = state.majorSettings.ordersPerMajor ?? 10;
+      const standardCount = state.majorSettings.feeMode?.standardOrders ?? state.majorSettings.ordersPerMajor ?? 10;
+      if (!$('majorCount').value) $('majorCount').value = standardCount;
       set('majorSettingsCurrent', (state.majorSettings.ordersPerMajor ?? 10) + ' orders · 20× sizing assumption');
     }
     renderEntryHours(state.entrySchedule, state.canSetHours);
@@ -862,7 +884,7 @@ async function refreshLbankRunner() {
     stopLbankButton.disabled = true;
     restartLbankButton.disabled = true;
     if ($('restartProject')) $('restartProject').disabled = true;
-    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings']) $(id).disabled = true;
+    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings', 'feeMode', 'feeLarge']) $(id).disabled = true;
     $('lbankEntryPriceWeight').disabled = $('applyLbankEntryPrice').disabled = true;
     lbankRunnerStatus.textContent = 'Live runner status unavailable';
   }
@@ -880,7 +902,7 @@ async function sendLbankAction(action, threshold) {
   hoursIdle.disabled = true;
   hoursScheduled.disabled = true;
   if (hoursAlways) hoursAlways.disabled = true;
-  for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings']) $(id).disabled = true;
+  for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings', 'feeMode', 'feeLarge']) $(id).disabled = true;
   $('lbankEntryPriceWeight').disabled = $('applyLbankEntryPrice').disabled = true;
   lbankRunnerStatus.textContent = 'Sending request…';
   try {
@@ -909,6 +931,10 @@ $('lbankEntryPriceForm').addEventListener('submit', event => {
   event.preventDefault();
   const weight = $('lbankEntryPriceWeight').valueAsNumber;
   if (Number.isInteger(weight) && weight >= 0 && weight <= 100) void sendLbankAction('set-entry-price-weight', weight);
+});
+if (!isBitbase) $('feeMode').addEventListener('click', () => {
+  const active = $('feeMode').getAttribute('aria-pressed') === 'true';
+  void sendLbankAction(active ? 'fee-mode-off' : $('feeLarge').checked ? 'fee-mode-on-large' : 'fee-mode-on');
 });
 $('deferMajor').addEventListener('click', () => void sendLbankAction('defer-major'));
 $('majorSettings').addEventListener('submit', event => {
