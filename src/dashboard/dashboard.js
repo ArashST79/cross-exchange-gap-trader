@@ -1032,6 +1032,13 @@ setInterval(refreshLbankRunner, 3000);
 let experimentDirty = false;
 let hunterResetPending = false;
 $('experimentForm').addEventListener('input', () => { experimentDirty = true; });
+function hunterUsageText(plan, slot) {
+  const used = new Set([...plan.usedBase ?? [],
+    ...plan.decisions.filter(d => d.active && !plan.extra.includes(d.slot)).map(d => d.slot)]);
+  const remaining = Math.max(0, 24 - used.size);
+  const scheduled = new Set([...plan.preferred, ...plan.fallback].filter(s => s > slot && !plan.processed.includes(s)));
+  return `Daily base budget · ${remaining / 2} h remaining of 12 h · ${scheduled.size / 2} h scheduled after this block`;
+}
 function renderExperiment(state) {
   const p = state.experimentProfile;
   if (!p) return;
@@ -1045,8 +1052,10 @@ function renderExperiment(state) {
   set('saveExperiment', state.canSetExperimentLive ? 'Apply live' : 'Save modes');
   $('resetHunterUsage').disabled = hunterResetPending || !state.canResetHunterUsage;
   set('experimentSaved', `Saved: ${p.enabled ? 'enabled' : 'disabled'} · trading ${p.tradingMode} · Hunter ${p.hunterVariation}`);
-  const plan = state.hunterState?.plan, slot = Math.floor(Date.now()/1800000)%48;
-  const today = plan?.day === Math.floor(Date.now()/86400000);
+  const now = Date.now(), plan = state.hunterState?.plan, slot = Math.floor(now/1800000)%48;
+  const today = plan?.day === Math.floor(now/86400000);
+  $('hunterUsage').hidden = !p.enabled;
+  set('hunterUsage', today ? hunterUsageText(plan, slot) : 'Waiting for today’s Hunter budget.');
   const d = today ? plan.decisions.find(x => x.slot === slot) : null;
   set('hunterStatus', !p.enabled ? 'Existing manual schedule applies.' :
     `${p.tradingMode === 'C' ? 'Smart Selector live entries. ' : ''}${d ? (d.active ? 'Eligible' : 'Resting') + ' · ' + d.reason.replaceAll('_',' ') : 'Waiting for runner schedule evaluation.'}`);
