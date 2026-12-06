@@ -816,7 +816,7 @@ async function refreshLbankRunner() {
     dashboardInstance = state.instance ?? null;
     const restartProjectButton = $('restartProject');
     if (restartProjectButton) {
-      restartProjectButton.hidden = isBitbase;
+      restartProjectButton.hidden = false;
       restartProjectButton.disabled = lbankStartPending || !state.canRestartProject;
     }
     const uploadLabel = $('researchUploadStatus');

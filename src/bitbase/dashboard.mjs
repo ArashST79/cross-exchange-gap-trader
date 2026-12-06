@@ -1,4 +1,7 @@
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { createResearchRecorder } from '../research/recorder.mjs';
 import { mkdir, readFile, stat } from 'node:fs/promises';
@@ -23,6 +26,7 @@ let saving = false;
 
 const port = Number(process.argv[2] ?? 8794);
 if (!Number.isSafeInteger(port) || port < 1024 || port > 65535) throw Error('Invalid dashboard port');
+const instance = randomUUID();
 const adapter = createBitbaseAdapter();
 const viewRoot = new URL('../dashboard/', import.meta.url);
 const template = await readFile(new URL('dashboard.html', viewRoot), 'utf8');
@@ -90,6 +94,8 @@ setInterval(refreshAccount, 5000).unref();
 function runnerStatus() {
   const status = live.state.status;
   return {
+    instance,
+    canRestartProject: ['off', 'live'].includes(status) && !restarting && !saving,
     canStart: status === 'off' && !restarting, canStop: ['live', 'starting'].includes(status) && !restarting,
     canChangeControls: ['off', 'live'].includes(status) && !restarting && !saving,
     canSetHours: false,
@@ -101,14 +107,49 @@ function runnerStatus() {
   };
 }
 
-async function restartWhenFlat() {
+async function restartWhenFlat({ project = false, resumeLive = true } = {}) {
   try {
-    await live.stop({ flatten: false });
-    while (live.state.busy || live.state.status === 'stopping')
-      await new Promise(resolve => setTimeout(resolve, 1000));
-    await live.start();
+    if (resumeLive) {
+      await live.stop({ flatten: false });
+      while (live.state.busy || live.state.status === 'stopping') await delay(250);
+      if (live.state.status !== 'off') throw Error('Bitbase halted while draining. Check the account before restarting.');
+    }
+    if (project) await replaceDashboard(resumeLive);
+    else await live.start();
   } catch (error) { restartError = error.message; }
   finally { restarting = false; }
+}
+
+async function replaceDashboard(resumeLive) {
+  await new Promise((resolve, reject) => {
+    server.close(error => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [fileURLToPath(import.meta.url), String(port),
+        '--restart-child', ...(resumeLive ? ['--resume-live'] : [])], {
+        cwd: process.cwd(), detached: true, windowsHide: true,
+        stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+      });
+      const timeout = setTimeout(() => {
+        child.kill();
+        reject(Error('Bitbase dashboard replacement timed out'));
+      }, 15_000);
+      const failed = error => { clearTimeout(timeout); reject(error); };
+      child.once('error', failed);
+      child.once('close', () => failed(Error('Could not restart the Bitbase dashboard')));
+      child.once('message', message => {
+        if (message !== 'dashboard-listening') return;
+        clearTimeout(timeout);
+        resolve();
+      });
+    });
+    process.exit(0);
+  } catch (error) {
+    server.listen(port, '127.0.0.1');
+    throw error;
+  }
 }
 
 async function readOrderJournal() {
@@ -124,7 +165,7 @@ async function readOrderJournal() {
   return journalSnapshot;
 }
 
-createServer(async (request, response) => {
+const server = createServer(async (request, response) => {
   if (request.url === '/api/bitbase-runner' && request.method === 'GET') {
     const researchUpload = await readFile(join(directory, 'research-upload', 'status.json'), 'utf8')
       .then(JSON.parse).catch(() => null);
@@ -161,7 +202,15 @@ createServer(async (request, response) => {
         } finally { saving = false; }
       }
       if (saving && ['start', 'start-live', 'restart-live'].includes(action)) return reply(409, { error: 'Wait for the current setting to save.' });
+      if (restarting) return reply(409, { error: 'Bitbase restart is already in progress.' });
       restartError = null;
+      if (action === 'restart-project') {
+        if (!runnerStatus().canRestartProject) return reply(409, { error: 'Bitbase is not ready to restart.' });
+        const resumeLive = live.state.status === 'live';
+        restarting = true;
+        response.once('finish', () => void restartWhenFlat({ project: true, resumeLive }));
+        return reply(202, runnerStatus());
+      }
       if (action === 'start' || action === 'start-live') await live.start();
       else if (action === 'stop' || action === 'stop-live') await live.stop({ flatten: action === 'stop' });
       else if (action === 'restart-live' && runnerStatus().canStop) {
@@ -215,4 +264,18 @@ createServer(async (request, response) => {
       .end(JSON.stringify({ marginPolicy: entryMarginPolicy, paper: paper.state, live: live.state,
         status: 'Cannot read the signed-in Bitbase tab' }));
   }
-}).listen(port, '127.0.0.1', () => console.log(`Bitbase dashboard http://127.0.0.1:${port}`));
+});
+server.listen(port, '127.0.0.1', () => {
+  console.log(`Bitbase dashboard http://127.0.0.1:${port}`);
+  const resume = () => {
+    if (process.argv.includes('--resume-live') && live.state.status === 'off') {
+      void live.start().catch(error => { restartError = error.message; });
+    }
+  };
+  if (process.argv.includes('--restart-child') && process.connected) {
+    process.send('dashboard-listening', () => {
+      if (process.connected) process.disconnect();
+      resume();
+    });
+  } else resume();
+});
