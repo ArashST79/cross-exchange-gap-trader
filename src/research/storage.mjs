@@ -1,5 +1,6 @@
 import { readFile, mkdir, writeFile, rename, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { homedir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { gzip } from 'node:zlib';
 import { promisify } from 'node:util';
@@ -7,7 +8,9 @@ import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 const zip = promisify(gzip);
 export const sha256 = body => createHash('sha256').update(body).digest('hex');
 export async function storageConfig() {
-  const config = JSON.parse(await readFile(process.env.RESEARCH_STORAGE_CONFIG || new URL('../../config/research-storage.json', import.meta.url), 'utf8'));
+  const path = process.env.RESEARCH_STORAGE_CONFIG ||
+    join(homedir(), '.config', 'cross-exchange-gap-trader', 'research-storage.json');
+  const config = JSON.parse(await readFile(path, 'utf8'));
   if (process.env.RESEARCH_UPLOAD_ENABLED === '0') config.enabled = false;
   return config;
 }

@@ -41,3 +41,5 @@ live-rotation.request
 
 # Local investigation scratch (never committed)
 /scratch/
+/config/research-storage.json
+**/research-upload/

@@ -1,8 +1,0 @@
-{
-  "enabled": true,
-  "endpoint": "https://09882f4c3aafc1ea28201a66fe94395b.r2.cloudflarestorage.com",
-  "bucket": "lbank-binance-research",
-  "region": "auto",
-  "accessKeyId": "bee8c30a430f956d2958e7d836a1e838",
-  "secretAccessKey": "fe16deb8831699ea4e2c4b7f7b1081fc0ea1491f199fe9a3b1f54a0ce20798f3"
-}

@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "region": "auto",
+  "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
+  "bucket": "<bucket-name>",
+  "accessKeyId": "",
+  "secretAccessKey": ""
+}
