@@ -1,6 +1,6 @@
 # Automatic LBank–Binance research uploads
 
-The LBank live runner starts its research worker automatically. Configure storage first, update the checkout,
+The LBank live runner starts its research worker automatically. Update the checkout,
 run `npm ci`, then start the bot normally. No Cloudflare login is required on a VPS.
 Existing running processes must use the updated version before they can upload.
 Installing this change does not start a trading session.
@@ -8,15 +8,10 @@ Installing this change does not start a trading session.
 ## Destination and access
 
 Private Cloudflare R2 bucket: `lbank-binance-research`.
-Before updating any existing installation, provision the worker's configuration
-outside the checkout under `~/.config/cross-exchange-gap-trader/research-storage.json`
-for the account running the bot. You can also set `RESEARCH_STORAGE_CONFIG` to
-an absolute file path. Restrict file permissions to the service account.
-Use the fields in `config/research-storage.example.json`. Supply a separate
-bucket-scoped key for each installation through your secure provisioning process.
-Never commit a populated configuration. Earlier commits contain a shared key.
-Rotate it in Cloudflare once each installation can upload with a replacement.
-Check the last successful upload on each machine after restarting its recorder.
+Configuration: `config/research-storage.json`. At the owner's explicit request,
+this private repository includes a permanent bucket-scoped S3 credential. Repository
+readers can read, overwrite and delete this bucket's objects with that credential.
+It has no bucket-administration access. Do not make the repository public.
 Exchange session tokens, cookies, headers and signing keys are not uploaded.
 
 R2 is usage-billed; this does not reserve or impose a 20 GB limit. No automatic
