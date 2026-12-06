@@ -14,7 +14,8 @@ try { installation = JSON.parse(await readFile(join(root, 'installation.json'), 
 catch { installation = { id: randomUUID() }; await atomicJson(join(root, 'installation.json'), installation); }
 const sessionId = workerData.sessionId;
 const accountKey = workerData.accountUid ? encodeURIComponent(workerData.accountUid) : 'unattributed';
-const prefix = `v1/accounts/${accountKey}/installations/${installation.id}/sessions/${sessionId}`;
+const accountPrefix = workerData.venue === 'bitbase' ? 'v1/venues/bitbase/accounts' : 'v1/accounts';
+const prefix = `${accountPrefix}/${accountKey}/installations/${installation.id}/sessions/${sessionId}`;
 const metadata = { schemaVersion: 1, sessionId, accountUid: workerData.accountUid,
   accountLabel: workerData.accountLabel || null, identityBasis: 'session-start observation; restart runner after account switch',
   installationId: installation.id, startedAt: workerData.startedAt,
@@ -22,9 +23,9 @@ const metadata = { schemaVersion: 1, sessionId, accountUid: workerData.accountUi
   coverage: 'accepted feed updates in existing Market buffers; not exchange-wide tick completeness',
   fundingHistory: 'not fetched by this recorder', ...workerData.settings };
 const manifestPath = join(root, sessionId + '.session.json');
-await atomicJson(manifestPath, { prefix, journal: workerData.journalPath, metadata });
+if (workerData.journalPath) await atomicJson(manifestPath, { prefix, journal: workerData.journalPath, metadata });
 await queue.enqueue(prefix + '/session.json.gz', metadata);
-if (workerData.accountUid) await queue.enqueue(`v1/accounts/${accountKey}/account.json.gz`,
+if (workerData.accountUid) await queue.enqueue(`${accountPrefix}/${accountKey}/account.json.gz`,
   { accountUid: workerData.accountUid, accountLabel: workerData.accountLabel || null, observedAt: Date.now() });
 let uploaded = 0, lastUploadAt = null, error = null, uploading;
 async function tail(manifestName) {

@@ -820,7 +820,7 @@ async function refreshLbankRunner() {
       restartProjectButton.disabled = lbankStartPending || !state.canRestartProject;
     }
     const uploadLabel = $('researchUploadStatus');
-    if (uploadLabel && !isBitbase) {
+    if (uploadLabel) {
       const upload = state.researchUpload;
       const stale = upload && Date.now() - upload.updatedAt > 60_000;
       uploadLabel.textContent = !upload ? 'Research uploads: no session recorded yet' :

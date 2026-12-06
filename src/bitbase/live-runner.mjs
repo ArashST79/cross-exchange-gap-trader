@@ -8,10 +8,15 @@ import { ENTRY_GAP_BPS } from '../live/jump-gap-entry.mjs';
 
 const now = () => Date.now();
 
-export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbase', clock = now, sleep = wait, random = Math.random, priceWindows } = {}) {
+export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbase', clock = now, sleep = wait, random = Math.random, priceWindows, startResearch } = {}) {
   const state = { status: 'off', orderId: null, lastReason: null, busy: false, lastAck: null };
   const path = join(directory, 'live-orders.jsonl');
-  let lock, journal, nextEntryAt = 0, draining = false, flattenOnDrain = false;
+  let lock, journal, research, nextEntryAt = 0, draining = false, flattenOnDrain = false;
+
+  async function append(row) {
+    const saved = await journal.append(row);
+    research?.journal(saved);
+  }
 
   async function stop({ flatten = true } = {}) {
     draining = true;
@@ -19,6 +24,11 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
     if (state.busy || state.status === 'starting' || state.status === 'stopping') return;
     state.status = 'stopping';
     await journal?.close();
+    if (research) {
+      await priceWindows?.flush();
+      await research.close().catch(() => {});
+      research = null;
+    }
     await lock?.release();
     journal = null;
     lock = null;
@@ -42,6 +52,13 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
           !(account.leverage > 0)) throw Error('Bitbase startup requires a verified flat account');
       if (draining) throw Error('Bitbase start canceled');
       journal = await new DurableJournal(path).open();
+      try { research = await startResearch?.(); }
+      catch (error) { console.error('Bitbase research recorder startup failed:', error.code || error.name); }
+      if (draining) {
+        state.status = 'off';
+        await stop();
+        throw Error('Bitbase start canceled');
+      }
       state.status = 'live';
       state.lastReason = null;
     } catch (error) {
@@ -73,7 +90,7 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
 
     const plannedHoldMs = Math.round(1000 + random() * 1000);
     const closeAt = openedAt + plannedHoldMs;
-    await journal.append({ event: 'exit_plan', orderId: fill.orderId, symbol,
+    await append({ event: 'exit_plan', orderId: fill.orderId, symbol,
       policy: 'Timed market close', plannedHoldMs });
     while (!(draining && flattenOnDrain) && clock() < closeAt) {
       await sleep(Math.min(100, closeAt - clock()));
@@ -83,7 +100,7 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
     if (!positions.length) return 'manual_close';
     verifyPosition(positions);
     const reason = draining && flattenOnDrain ? 'operator_stop' : 'timed_market_close';
-    await journal.append({ event: 'close_intent', symbol, side, quantity: fill.filled, reason });
+    await append({ event: 'close_intent', symbol, side, quantity: fill.filled, reason });
     await adapter.closePosition({ symbol, side, quantity: fill.filled });
     for (let attempt = 0; attempt < 12; attempt++) {
       if ((await adapter.positions(symbol)).length === 0) return reason;
@@ -101,7 +118,7 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
     let intentWritten = false;
     try {
       const { symbol, size, price, side } = entry;
-      await journal.append({ event: 'entry_intent', symbol, side, price, quantity: size.quantity, timeInForce,
+      await append({ event: 'entry_intent', symbol, side, price, quantity: size.quantity, timeInForce,
         signalAt: entry.at, signalId: entry.id, gapBps: entry.gapBps, moveBps: entry.moveBps,
         baseline: entry.baseline, signalPrice: entry.signalPrice, thresholdBps: entry.thresholdBps,
         windowMs: entry.windowMs, observedDurationMs: entry.observedDurationMs, touch: entry.touch,
@@ -109,9 +126,9 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
         marginBudget: size.marginBudget, leverageMaxNotional: entry.leverageMaxNotional, source: entry.source,
         estimatedMargin: size.estimatedMargin, leverage: entry.leverage });
       intentWritten = true;
-      priceWindows?.event({ event: 'signal', signalId: entry.id, symbol, at: entry.at });
+      priceWindows?.event({ event: 'signal', signalId: entry.id, symbol, at: entry.at }, research?.window);
       if (draining || clock() - entry.at > 300) {
-        await journal.append({ event: 'trade_terminal', reason: 'entry_expired' });
+        await append({ event: 'trade_terminal', reason: 'entry_expired' });
         return;
       }
       const dispatch = clock();
@@ -120,7 +137,7 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
       const retainedGap = buy ? reference?.bid / price - 1 : price / reference?.ask - 1;
       if (!venue || !(retainedGap * 10_000 >= ENTRY_GAP_BPS - 1e-8) ||
           (buy ? price < venue.ask : price > venue.bid)) {
-        await journal.append({ event: 'trade_terminal', reason: 'entry_quote_changed' });
+        await append({ event: 'trade_terminal', reason: 'entry_quote_changed' });
         return;
       }
       priceWindows?.event({ event: 'entry_dispatch', signalId: entry.id, at: dispatch, price, quantity: size.quantity });
@@ -131,7 +148,7 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
         recordSkip: reason => { browserSkip = reason; } });
       if (orderId === null) {
         const reason = browserSkip ?? 'entry_skipped_in_browser';
-        await journal.append({ event: 'trade_terminal', reason });
+        await append({ event: 'trade_terminal', reason });
         state.lastReason = reason;
         return;
       }
@@ -141,13 +158,13 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
         referencePriceAtAck: ackTrade?.price, referenceExchangeAtAck: ackTrade?.exchangeMs, wire };
       priceWindows?.event({ event: 'entry_ack', signalId: entry.id, at: ackAt });
       state.lastAck = acknowledgement;
-      await journal.append({ event: 'entry_ack', ...acknowledgement });
+      await append({ event: 'entry_ack', ...acknowledgement });
       const fill = await reconcileLimitEntry(adapter, { symbol, orderId, side, quantity: size.quantity,
         nativeIoc: true },
-      { sleep, clock, journal: row => journal.append(row) });
+      { sleep, clock, journal: row => append(row) });
       const venueFillAt = Number(fill.updatedAt);
       const openedAt = venueFillAt >= dispatch && venueFillAt <= clock() ? venueFillAt : ackAt;
-      await journal.append({ event: 'entry_terminal', ...fill });
+      await append({ event: 'entry_terminal', ...fill });
       const reason = fill.filled > 0 ? await managePosition(entry, fill, openedAt) : 'entry_unfilled';
       let flat = false;
       const flatDeadline = clock() + 45_000;
@@ -160,13 +177,13 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
         await sleep(1000);
       }
       if (!flat) throw Error('Bitbase exposure did not verify flat');
-      await journal.append({ event: 'trade_terminal', orderId, reason });
+      await append({ event: 'trade_terminal', orderId, reason });
       state.lastReason = reason;
       nextEntryAt = clock() + (fill.filled > 0 ? 42_000 + Math.random() * 36_000 : 14_000 + Math.random() * 12_000);
     } catch (error) {
       state.status = 'halted';
       state.lastReason = error.message;
-      await journal?.append({ event: 'runner_halted', orderId: state.orderId, intentWritten,
+      await append({ event: 'runner_halted', orderId: state.orderId, intentWritten,
         reason: state.lastReason }).catch(() => {});
     } finally {
       state.busy = false;

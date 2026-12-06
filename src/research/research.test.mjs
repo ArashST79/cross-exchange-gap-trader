@@ -7,7 +7,8 @@ import { gunzipSync } from 'node:zlib';
 import { Worker } from 'node:worker_threads';
 import { once } from 'node:events';
 import { UploadQueue, redact, sha256 } from './storage.mjs';
-import { marketWindow } from './recorder.mjs';
+import { createResearchRecorder, marketWindow } from './recorder.mjs';
+import { PriceWindows } from '../live/price-window.mjs';
 
 test('offline queue survives restart, retries identical key, and strips login material', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'research-test-'));
@@ -83,4 +84,45 @@ test('worker persists per-account chunks, recovers journal cursor, ignores torn 
   const journals = records.filter(r => r.key.includes('/journal/'));
   assert.equal(journals.length, 2);
   assert.equal(JSON.parse(gunzipSync(Buffer.from(journals[0].body, 'base64'))).rows.length, 1);
+});
+
+test('Bitbase queues session journals and saved windows under its own account namespace', async t => {
+  const runtime = await mkdtemp(join(tmpdir(), 'bitbase-research-'));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const configPath = join(runtime, 'config.json');
+  await writeFile(configPath, JSON.stringify({ enabled: false, region: 'auto', endpoint: 'https://example.invalid',
+    bucket: 'fixture', accessKeyId: 'test', secretAccessKey: 'test' }));
+  const startedAt = Date.now();
+  const windows = new PriceWindows(join(runtime, 'price-windows'), { afterMs: 1000 });
+  const original = process.env.RESEARCH_STORAGE_CONFIG;
+  process.env.RESEARCH_STORAGE_CONFIG = configPath;
+  let recorder;
+  try {
+    recorder = createResearchRecorder({ venue: 'bitbase', runtime, sessionId: 'session-bb',
+      accountUid: '12345', startedAt, settings: { venue: 'bitbase', afterMs: 1000 } });
+  } finally {
+    if (original === undefined) delete process.env.RESEARCH_STORAGE_CONFIG;
+    else process.env.RESEARCH_STORAGE_CONFIG = original;
+  }
+  recorder.journal({ event: 'entry_intent', signalId: 'signal-bb' });
+  windows.push({ symbol: 'btc_usdt', receiptMs: startedAt - 500, venue: 'binance', price: 20 });
+  windows.event({ event: 'signal', signalId: 'signal-bb', symbol: 'btc_usdt', at: startedAt }, recorder.window);
+  await windows.flush();
+  await recorder.close();
+
+  const root = join(runtime, 'research-upload');
+  const pending = join(root, 'pending');
+  const records = await Promise.all((await readdir(pending)).map(async name =>
+    JSON.parse(await readFile(join(pending, name), 'utf8'))));
+  assert.equal(records.length, 4);
+  assert(records.every(row => row.key.startsWith('v1/venues/bitbase/accounts/12345/')));
+  const readKind = kind => JSON.parse(gunzipSync(Buffer.from(
+    records.find(row => row.key.includes('/' + kind + '/')).body, 'base64')));
+  assert.deepEqual(readKind('journal').rows, [{ event: 'entry_intent', signalId: 'signal-bb' }]);
+  const window = readKind('market-windows');
+  assert.equal(window.signalId, 'signal-bb');
+  assert.equal(window.end - window.start, 2000);
+  assert.equal(window.rows[0].price, 20);
+  assert.equal(window.endedEarly, true);
+  assert(!(await readdir(root)).some(name => name.endsWith('.session.json')));
 });

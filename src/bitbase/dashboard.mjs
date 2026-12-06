@@ -1,4 +1,6 @@
 import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { createResearchRecorder } from '../research/recorder.mjs';
 import { mkdir, readFile, stat } from 'node:fs/promises';
 import { createBitbaseAdapter } from './adapter.mjs';
 import { entryMarginPlan, entryMarginPolicy } from '../live/entry-margin.mjs';
@@ -47,7 +49,17 @@ const paper = startBitbasePaper(adapter, { priceWindows, onCandidate: entry => {
 } });
 paper.setThreshold(await readJumpThreshold(thresholdPath));
 paper.setEntryPriceWeight(weight);
-const live = createBitbaseLive(adapter, paper.quote, { directory, priceWindows });
+const live = createBitbaseLive(adapter, paper.quote, { directory, priceWindows,
+  async startResearch() {
+    if (process.env.RESEARCH_UPLOAD_ENABLED === '0') return null;
+    const startedAt = Date.now();
+    const accountUid = await adapter.researchAccountUid().catch(() => null);
+    return createResearchRecorder({ venue: 'bitbase', runtime: directory,
+      sessionId: new Date(startedAt).toISOString().replaceAll(':', '-') + '-' + randomUUID(),
+      startedAt, accountUid, settings: { venue: 'bitbase', beforeMs: 1000, afterMs: 1000,
+        coverage: 'recorded Binance trades and Bitbase bid/ask around live entry attempts' } });
+  },
+});
 const journalPath = 'journals/bitbase/live-orders.jsonl';
 const recovery = await readJournal(journalPath);
 const incident = recovery.events.findLast(row => row.event === 'entry_intent' || row.event === 'trade_terminal');
@@ -114,8 +126,10 @@ async function readOrderJournal() {
 
 createServer(async (request, response) => {
   if (request.url === '/api/bitbase-runner' && request.method === 'GET') {
+    const researchUpload = await readFile(join(directory, 'research-upload', 'status.json'), 'utf8')
+      .then(JSON.parse).catch(() => null);
     return response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-      .end(JSON.stringify(runnerStatus()));
+      .end(JSON.stringify({ ...runnerStatus(), researchUpload }));
   }
   if (request.method === 'POST' && ['/api/live', '/api/bitbase-runner'].includes(request.url)) {
     const host = '127.0.0.1:' + port;

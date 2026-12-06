@@ -18,7 +18,13 @@ R2 is usage-billed; this does not reserve or impose a 20 GB limit. No automatic
 remote retention/deletion policy is configured. The uploader removes only its own
 local pending copies after successful upload; original journals are preserved.
 
-## What is collected
+## Bitbase uploads
+
+Bitbase archives new live entry journals and the same one-second-before to one-second-after price windows shown in its dashboard. It stores them in the configured bucket under `v1/venues/bitbase/accounts/<account-id>/installations/<id>/sessions/<session>/`, with separate `journal/` and `market-windows/` folders. Each session reads the Bitbase futures account ID at startup. Stop the runner before changing accounts, then start a new session. Sessions whose account ID cannot be read use `unattributed`.
+
+The Bitbase dashboard shows queue and upload status. Existing local journals and price-window files stay local. The worker persists new batches to its retry queue. If the runner or worker crashes before a batch reaches that queue, the original records remain in the local Bitbase journal and price-window files.
+
+## What is collected for LBank
 
 - Every completed line of the runner's durable order journal: submissions, responses,
   fills/reconciliation, cancellation, rejections, exit decisions, timing, settings

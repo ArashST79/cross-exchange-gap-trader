@@ -160,6 +160,12 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
         defaultLeverage: Number(row.initLeverage),
       }));
     `),
+    researchAccountUid: () => inPage(`
+      const { accountId } = await client.get('/fapi/user/v1/account/info');
+      const id = String(accountId);
+      return /^(?:[1-9][0-9]*)$/.test(id) &&
+        (typeof accountId === 'string' || Number.isSafeInteger(accountId)) ? id : null;
+    `),
     leverageBrackets: () => inPage(`
       const rows = await client.get('/fapi/user/v1/leverage/bracket/list');
       if (!Array.isArray(rows)) throw Error('Bitbase leverage brackets unavailable');

@@ -19,9 +19,9 @@ export function marketWindow(market, symbol, anchor, now = Date.now()) {
 // The existing Market holds recent accepted feeds. No second websocket, no
 // compression, network I/O or awaited research operation on the order path.
 export function createResearchRecorder({ market, ...options }) {
-  if (process.env.RESEARCH_UPLOAD_ENABLED === '0') return { event() {}, async close() {} };
+  if (process.env.RESEARCH_UPLOAD_ENABLED === '0') return { event() {}, journal() {}, window() {}, async close() {} };
   const worker = new Worker(new URL('./worker.mjs', import.meta.url), { workerData: options });
-  let alive = true, pending = 0, dropped = 0, diagnostics = [];
+  let alive = true, pending = 0, dropped = 0, diagnostics = [], journalRows = [];
   const captures = new Map();
   const report = error => console.error('Research upload:', error);
   worker.on('error', error => { alive = false; report(error.code || error.name); });
@@ -45,7 +45,13 @@ export function createResearchRecorder({ market, ...options }) {
     dropped = 0;
     send('diagnostics', { rows, droppedRecordsOrBatches: missing });
   }
-  const timer = setInterval(flush, 1000).unref();
+  function flushJournal() {
+    if (!journalRows.length) return;
+    const rows = journalRows;
+    journalRows = [];
+    send('journal', { rows });
+  }
+  const timer = setInterval(() => { flushJournal(); flush(); }, 1000).unref();
   function save(id, reason) {
     const capture = captures.get(id);
     if (!capture) return;
@@ -57,6 +63,11 @@ export function createResearchRecorder({ market, ...options }) {
     } catch (error) { dropped++; report(error.code || error.name); }
   }
   return {
+    journal(row) {
+      journalRows.push(row);
+      if (journalRows.length >= 100) flushJournal();
+    },
+    window(data) { send('market-windows', data); },
     event(row, { diagnostic = false } = {}) {
       if (!alive) return;
       // Deferral means serialization never runs before order dispatch resumes.
@@ -76,6 +87,7 @@ export function createResearchRecorder({ market, ...options }) {
     async close() {
       clearInterval(timer);
       for (const id of captures.keys()) save(id, 'runner_shutdown');
+      flushJournal();
       flush();
       if (!alive) return;
       await new Promise(resolve => {
