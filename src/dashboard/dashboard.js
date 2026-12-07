@@ -800,19 +800,28 @@ function resetLbankConfirmation() {
   lbankStartConfirmed = false;
   lbankRestartConfirmed = false;
   startLbankButton.textContent = 'Start live ' + managedVenue + ' bot';
-  restartLbankButton.textContent = 'Restart';
+  restartLbankButton.textContent = isBitbase ? 'Restart live' : 'Restart';
   cancelLbankStart.hidden = true;
 }
 
-let dashboardInstance = null;
+let dashboardInstance = document.body.dataset.dashboardInstance ?? null;
+let runnerPoll = null;
 async function refreshLbankRunner() {
+  const poll = runnerPoll = AbortSignal.timeout(8000);
   try {
-    const response = await fetch(runnerEndpoint);
+    const response = await fetch(runnerEndpoint, { cache: 'no-store', signal: poll });
     const state = await response.json();
+    if (poll !== runnerPoll) return;
+    if (state.venue && state.venue !== managedVenue) {
+      location.replace('/');
+      return;
+    }
     if (dashboardInstance && state.instance && state.instance !== dashboardInstance) {
       location.reload();
       return;
     }
+    if (!response.ok || typeof state.status !== 'string' || typeof state.canStart !== 'boolean' ||
+        typeof state.canStop !== 'boolean') throw Error('Invalid runner status response (' + response.status + ')');
     dashboardInstance = state.instance ?? null;
     const restartProjectButton = $('restartProject');
     if (restartProjectButton) {
@@ -846,17 +855,32 @@ async function refreshLbankRunner() {
       if (!$('majorCount').value) $('majorCount').value = state.majorSettings.ordersPerMajor ?? 10;
       set('majorSettingsCurrent', (state.majorSettings.ordersPerMajor ?? 10) + ' orders · 20× sizing assumption');
     }
-    renderEntryHours(state.entrySchedule, state.canSetHours);
-    refreshDailyHours(state);
-    renderExperiment(state);
+    try {
+      renderEntryHours(state.entrySchedule, state.canSetHours);
+      refreshDailyHours(state);
+      renderExperiment(state);
+    } catch (error) {
+      // A schedule display failure must not obscure the live runner or its stop button.
+      console.error('Could not display trading hours', error);
+      renderEntryHours(null);
+      dailyHoursAllowed = false;
+      hoursZone.disabled = true;
+      for (const button of hourButtons) button.disabled = true;
+    }
     startLbankButton.disabled = lbankStartPending || !state.canStart;
     stopLbankButton.disabled = lbankStartPending || !state.canStop;
     restartLbankButton.disabled = lbankStartPending || !state.canStop;
+    if (isBitbase) {
+      stopLbankButton.title = state.canStop ? 'Stop new entries and finish any open trade' : 'Live trading is stopped';
+      restartLbankButton.title = state.canStop ? 'Restart the live runner' : 'Use Restart project while live trading is stopped';
+    }
     if ((lbankStartConfirmed && !state.canStart) || (lbankRestartConfirmed && !state.canStop)) resetLbankConfirmation();
     if (!lbankStartConfirmed && !lbankRestartConfirmed && !lbankStartPending) {
       lbankRunnerStatus.textContent = lbankStartError || state.status;
     }
-  } catch {
+  } catch (error) {
+    if (poll !== runnerPoll) return;
+    console.error(managedVenue + ' runner status check failed', error);
     renderEntryHours(null);
     startLbankButton.disabled = true;
     stopLbankButton.disabled = true;
@@ -864,7 +888,9 @@ async function refreshLbankRunner() {
     if ($('restartProject')) $('restartProject').disabled = true;
     for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings']) $(id).disabled = true;
     $('lbankEntryPriceWeight').disabled = $('applyLbankEntryPrice').disabled = true;
-    lbankRunnerStatus.textContent = 'Live runner status unavailable';
+    lbankRunnerStatus.textContent = managedVenue + ' runner status unavailable. Retrying…';
+  } finally {
+    if (poll === runnerPoll) runnerPoll = null;
   }
 }
 
@@ -890,8 +916,15 @@ async function sendLbankAction(action, threshold) {
     } else if (action === 'set-entry-price-weight') {
       headers['X-LBank-Entry-Price-Weight'] = String(threshold);
     } else if (threshold !== undefined) headers['X-LBank-Gap-Bps'] = String(threshold);
-    const response = await fetch(runnerEndpoint, { method: 'POST', headers });
+    // Release the pending controls even when a dashboard replacement drops the response.
+    // Poll the new state below without replaying a possibly completed action.
+    const response = await fetch(runnerEndpoint, { method: 'POST', headers, signal: AbortSignal.timeout(30_000) });
     if (!response.ok) lbankStartError = (await response.json()).status || 'Request rejected';
+    else if (isBitbase && ['set-gap', 'set-entry-price-weight'].includes(action)) {
+      const applied = $(action === 'set-gap' ? 'applyLbankGap' : 'applyLbankEntryPrice');
+      applied.textContent = 'Saved';
+      setTimeout(() => { applied.textContent = 'Apply'; }, 2500);
+    }
   } catch {
     lbankStartError = 'Could not send the runner request';
   } finally {
@@ -1027,7 +1060,9 @@ async function saveDailyHours(buildSchedule) {
 }
 
 void refreshLbankRunner();
-setInterval(refreshLbankRunner, 3000);
+setInterval(() => {
+  if (!runnerPoll && !lbankStartPending) void refreshLbankRunner();
+}, 3000);
 
 let experimentDirty = false;
 let hunterResetPending = false;

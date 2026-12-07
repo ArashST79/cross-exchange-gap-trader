@@ -148,6 +148,9 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
         recordSkip: reason => { browserSkip = reason; } });
       if (orderId === null) {
         const reason = browserSkip ?? 'entry_skipped_in_browser';
+        // A definitive risk rejection ends this attempt and the live session.
+        // Do not retry, or mistake it for a lost acknowledgement on restart.
+        if (reason === 'venue_risk_control') draining = true;
         await append({ event: 'trade_terminal', reason });
         state.lastReason = reason;
         return;

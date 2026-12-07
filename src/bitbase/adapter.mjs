@@ -228,6 +228,10 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
           const code = detail?.code ?? detail?.errorCode;
           const message = detail?.message ?? detail?.msg;
           if (typeof message === 'string' &&
+              message.trim() === 'The current user triggers risk control, and your operation has been temporarily banned') {
+            return skip('venue_risk_control');
+          }
+          if (typeof message === 'string' &&
               message.trim() === 'Exceeds the maximum amount under this leverage ratio') {
             return skip('venue_leverage_limit');
           }

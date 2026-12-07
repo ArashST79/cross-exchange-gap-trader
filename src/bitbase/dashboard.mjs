@@ -9,6 +9,7 @@ import { createBitbaseAdapter } from './adapter.mjs';
 import { entryMarginPlan, entryMarginPolicy } from '../live/entry-margin.mjs';
 import { startBitbasePaper } from './paper-runner.mjs';
 import { createBitbaseLive } from './live-runner.mjs';
+import { bitbaseControls } from './dashboard-controls.mjs';
 import { PriceWindows } from '../live/price-window.mjs';
 import { readJournal } from '../live/journal.mjs';
 import { bitbaseJournal, executionSnapshot } from './journal-model.mjs';
@@ -30,9 +31,11 @@ const instance = randomUUID();
 const adapter = createBitbaseAdapter();
 const viewRoot = new URL('../dashboard/', import.meta.url);
 const template = await readFile(new URL('dashboard.html', viewRoot), 'utf8');
-const html = template.replace('<body>', '<body data-trading-venue="Bitbase">')
+const html = template.replace('<body>', `<body data-trading-venue="Bitbase" data-dashboard-instance="${instance}">`)
   .replace('<title>Cross-Exchange Execution Monitor</title>', '<title>Bitbase Execution Monitor</title>')
   .replace('Start live LBank bot', 'Start live Bitbase bot')
+  .replace('id="restartLbank" disabled>Restart<', 'id="restartLbank" disabled>Restart live<')
+  .replace('id="experimentPanel"', 'id="experimentPanel" hidden')
   .replace('LBank margin balance', 'Bitbase available margin')
   .replace('0% targets LBank.', '0% targets Bitbase.')
   .replace('For LBank, the captured gap estimate compares the verified average entry fill with the latest Binance trade observed when the bot received LBank’s order acknowledgement.',
@@ -72,6 +75,8 @@ if (recovery.truncatedTail || incident?.event === 'entry_intent') {
   live.state.status = 'halted';
   live.state.lastReason = halted?.reason ?? 'Previous Bitbase trade is unresolved';
   live.state.orderId = halted?.orderId ?? null;
+} else if (incident?.reason === 'venue_risk_control') {
+  live.state.lastReason = incident.reason;
 }
 let journalSnapshot;
 let pending;
@@ -94,28 +99,33 @@ setInterval(refreshAccount, 5000).unref();
 function runnerStatus() {
   const status = live.state.status;
   return {
-    instance,
-    canRestartProject: ['off', 'live'].includes(status) && !restarting && !saving,
-    canStart: status === 'off' && !restarting, canStop: ['live', 'starting'].includes(status) && !restarting,
-    canChangeControls: ['off', 'live'].includes(status) && !restarting && !saving,
+    instance, venue: 'Bitbase',
+    ...bitbaseControls(live.state, { restarting, saving }),
     canSetHours: false,
     gapThreshold: paper.state.thresholdBps, entryPriceWeight: weight, entrySchedule: { active: true, nextAt: null, overridden: false },
     status: restartError ?? (restarting ? 'Restart queued. Waiting for a flat account.' :
       status === 'halted' ? 'Live runner halted · ' + live.state.lastReason :
       status === 'live' ? (live.state.busy ? 'Live runner managing a trade' : 'Live runner active') :
-      status === 'starting' ? 'Live runner starting' : 'Live runner stopped'),
+      status === 'starting' ? 'Live runner starting' :
+      status === 'stopping' ? 'Live runner stopping' :
+      live.state.lastReason === 'venue_risk_control' ?
+        'Stopped · Bitbase rejected the last entry under risk control. Check trading eligibility before starting.' :
+        'Live runner stopped'),
   };
 }
 
 async function restartWhenFlat({ project = false, resumeLive = true } = {}) {
   try {
-    if (resumeLive) {
+    // A halted runner can still own a journal, upload worker and live lock.
+    // Release them before replacement without resuming or clearing its incident.
+    if (resumeLive || live.state.status === 'halted') {
       await live.stop({ flatten: false });
       while (live.state.busy || live.state.status === 'stopping') await delay(250);
       if (live.state.status !== 'off') throw Error('Bitbase halted while draining. Check the account before restarting.');
     }
-    if (project) await replaceDashboard(resumeLive);
-    else await live.start();
+    const mayResume = resumeLive && live.state.lastReason !== 'venue_risk_control';
+    if (project) await replaceDashboard(mayResume);
+    else if (mayResume) await live.start();
   } catch (error) { restartError = error.message; }
   finally { restarting = false; }
 }
@@ -166,6 +176,13 @@ async function readOrderJournal() {
 }
 
 const server = createServer(async (request, response) => {
+  // A tab left open on the reused LBank port polls its old URL. Give it the
+  // new instance ID to trigger a reload, without offering any trading controls.
+  if (request.url === '/api/lbank-runner' && request.method === 'GET') {
+    return response.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      .end(JSON.stringify({ instance, venue: 'Bitbase', canStart: false, canStop: false,
+        status: 'This dashboard now runs Bitbase. Refresh the page.' }));
+  }
   if (request.url === '/api/bitbase-runner' && request.method === 'GET') {
     const researchUpload = await readFile(join(directory, 'research-upload', 'status.json'), 'utf8')
       .then(JSON.parse).catch(() => null);
@@ -225,7 +242,7 @@ const server = createServer(async (request, response) => {
     }
   }
   if (request.method !== 'GET') return response.writeHead(405).end();
-  if (request.url === '/') return response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8',
+  if (request.url === '/' || request.url === '/bitbase') return response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store' }).end(html);
   const asset = assets.get(request.url);
   if (asset) return response.writeHead(200, { 'Content-Type': asset.type, 'Cache-Control': 'no-store' }).end(asset.body);
@@ -268,7 +285,8 @@ const server = createServer(async (request, response) => {
 server.listen(port, '127.0.0.1', () => {
   console.log(`Bitbase dashboard http://127.0.0.1:${port}`);
   const resume = () => {
-    if (process.argv.includes('--resume-live') && live.state.status === 'off') {
+    if (process.argv.includes('--resume-live') && live.state.status === 'off' &&
+        live.state.lastReason !== 'venue_risk_control') {
       void live.start().catch(error => { restartError = error.message; });
     }
   };

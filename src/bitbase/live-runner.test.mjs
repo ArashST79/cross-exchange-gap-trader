@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { bitbaseControls } from './dashboard-controls.mjs';
 import { createBitbaseLive } from './live-runner.mjs';
 
-async function fixture(t, { loseAck = false, majorCycle = null, referenceBid = 101 } = {}) {
+async function fixture(t, { loseAck = false, riskRejected = false, majorCycle = null, referenceBid = 101 } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'bitbase-live-'));
   if (majorCycle) await writeFile(join(directory, 'live-orders.jsonl'),
     JSON.stringify({ seq: 1, event: 'trade_terminal', majorCycle }) + '\n');
@@ -18,6 +19,7 @@ async function fixture(t, { loseAck = false, majorCycle = null, referenceBid = 1
       assert.equal(request.symbol, 'eth_usdt');
       sent++;
       if (loseAck) throw Error('Order acknowledgement lost');
+      if (riskRejected) { request.recordSkip('venue_risk_control'); return null; }
       open = true;
       orders = request.timeInForce === 'GTC' ? 1 : 0;
       return '27';
@@ -62,9 +64,41 @@ test('lost acknowledgement halts, never resubmits and blocks restart', async t =
   await f.runner.candidate(f.entry);
   await f.runner.candidate(f.entry);
   assert.equal(f.runner.state.status, 'halted');
+  assert.deepEqual(bitbaseControls(f.runner.state, {}), {
+    canRestartProject: true, canChangeControls: true, canStart: false, canStop: false,
+  });
   assert.equal(f.stats().sent, 1);
   await f.runner.stop();
   await assert.rejects(f.runner.start(), /previous bitbase trade is unresolved/i);
+});
+
+test('explicit risk rejection stops the session, records no order and never retries', async t => {
+  const f = await fixture(t, { riskRejected: true });
+  await f.runner.candidate(f.entry);
+  await f.runner.candidate(f.entry);
+  assert.deepEqual(f.stats(), { sent: 1, cancels: 0, closed: 0, open: false });
+  assert.equal(f.runner.state.status, 'off');
+  assert.equal(f.runner.state.lastReason, 'venue_risk_control');
+  const rows = (await f.journal()).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(rows.map(r => r.event), ['entry_intent', 'trade_terminal']);
+  assert.equal(rows.at(-1).reason, 'venue_risk_control');
+  assert.deepEqual(bitbaseControls(f.runner.state, {}), {
+    canRestartProject: true, canChangeControls: true, canStart: true, canStop: false,
+  });
+  await f.runner.start();
+  assert.equal(f.stats().sent, 1);
+});
+
+test('restart and configuration wait for runner transitions and pending settings', () => {
+  for (const [state, flags] of [
+    [{ status: 'halted', busy: true }, {}], [{ status: 'halted' }, { restarting: true }],
+    [{ status: 'off' }, { saving: true }], [{ status: 'starting' }, {}], [{ status: 'stopping' }, {}],
+  ]) {
+    const controls = bitbaseControls(state, flags);
+    assert.equal(controls.canRestartProject, false);
+    assert.equal(controls.canChangeControls, false);
+    assert.equal(controls.canStart, false);
+  }
 });
 
 test('old scheduled trades cannot run or block an ordinary gap IOC', async t => {
