@@ -10,7 +10,7 @@ test('canceled and filled orders retain independent acknowledgements and timelin
     { seq: 4, event: 'entry_cancel_ack', at: 220, orderId: '1' },
     { seq: 5, event: 'entry_terminal', at: 230, orderId: '1', filled: 0 },
     { seq: 6, event: 'trade_terminal', at: 240, orderId: '1', reason: 'entry_unfilled' },
-    { seq: 7, event: 'entry_intent', at: 300, symbol: 'hmstr_usdt', quantity: 10 },
+    { seq: 7, event: 'entry_intent', preset: 'Kharaki', at: 300, symbol: 'hmstr_usdt', quantity: 10 },
     { seq: 8, event: 'entry_ack', at: 330, orderId: '2', latencyMs: 30 },
     { seq: 9, event: 'entry_terminal', at: 340, orderId: '2', filled: 4, fillPrice: 0.0001476, updatedAt: 335 },
     { seq: 10, event: 'trade_terminal', at: 500, orderId: '2', reason: 'manual_close' },
@@ -28,6 +28,8 @@ test('canceled and filled orders retain independent acknowledgements and timelin
   const result = executionSnapshot({ orders: rows, candidates: [], symbols: ['KOMAUSDT', 'HMSTRUSDT'],
     paper: { requiredObservations: 1 }, live: { status: 'live' }, now: 500 });
   assert.equal(result.attempts[0].venue, 'Bitbase');
+  assert.equal(result.attempts[0].preset, 'Kharaki');
+  assert.equal(result.attempts[1].preset, undefined);
   assert.equal(result.attempts[0].ackAt, 330);
   assert.equal(result.attempts[0].fillPrice, 0.0001476);
   assert.equal(result.attempts[0].flatConfirmed, true);

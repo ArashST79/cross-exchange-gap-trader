@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { createResearchRecorder } from '../research/recorder.mjs';
 import { mkdir, readFile, stat } from 'node:fs/promises';
 import { createBitbaseAdapter } from './adapter.mjs';
-import { entryMarginPlan, entryMarginPolicy } from '../live/entry-margin.mjs';
+import { entryMarginPlan, entryMarginPolicy } from './entry-sizing.mjs';
+import { kharaki } from './kharaki.mjs';
 import { startBitbasePaper } from './paper-runner.mjs';
 import { createBitbaseLive } from './live-runner.mjs';
 import { bitbaseControls } from './dashboard-controls.mjs';
@@ -37,6 +38,10 @@ const html = template.replace('<body>', `<body data-trading-venue="Bitbase" data
   .replace('id="restartLbank" disabled>Restart<', 'id="restartLbank" disabled>Restart live<')
   .replace('id="experimentPanel"', 'id="experimentPanel" hidden')
   .replace('LBank margin balance', 'Bitbase available margin')
+  .replace('id="entryHoursNext" class="muted"></span>', 'id="entryHoursNext" class="muted"></span>' +
+    '<strong id="bitbasePreset">' + kharaki.name + '</strong><span class="muted">Up to ' +
+    entryMarginPolicy.maxFraction * 100 + '% margin · ' + entryMarginPolicy.exchangeCapFraction * 100 +
+    '% of exchange cap · automatic leverage by tier</span><span class="muted" id="bitbaseLeverageProgress" role="status"></span>')
   .replace('0% targets LBank.', '0% targets Bitbase.')
   .replace('For LBank, the captured gap estimate compares the verified average entry fill with the latest Binance trade observed when the bot received LBank’s order acknowledgement.',
     'The captured gap estimate compares the verified average entry fill with the latest Binance trade observed when the bot received Bitbase’s order acknowledgement.');
@@ -56,14 +61,14 @@ const paper = startBitbasePaper(adapter, { priceWindows, onCandidate: entry => {
 } });
 paper.setThreshold(await readJumpThreshold(thresholdPath));
 paper.setEntryPriceWeight(weight);
-const live = createBitbaseLive(adapter, paper.quote, { directory, priceWindows,
+const live = createBitbaseLive(adapter, paper.quote, { directory, priceWindows, leveragePlanner: paper.leveragePlanner,
   async startResearch() {
     if (process.env.RESEARCH_UPLOAD_ENABLED === '0') return null;
     const startedAt = Date.now();
     const accountUid = await adapter.researchAccountUid().catch(() => null);
     return createResearchRecorder({ venue: 'bitbase', runtime: directory,
       sessionId: new Date(startedAt).toISOString().replaceAll(':', '-') + '-' + randomUUID(),
-      startedAt, accountUid, settings: { venue: 'bitbase', beforeMs: 1000, afterMs: 1000,
+      startedAt, accountUid, settings: { venue: 'bitbase', preset: kharaki.name, beforeMs: 1000, afterMs: 1000,
         coverage: 'recorded Binance trades and Bitbase bid/ask around live entry attempts' } });
   },
 });
@@ -98,19 +103,23 @@ setInterval(refreshAccount, 5000).unref();
 
 function runnerStatus() {
   const status = live.state.status;
+  const { entrySchedule } = kharaki;
+  const liveLabel = live.state.busy ? 'Live runner managing a trade' : 'Live runner active';
+  const exitLabel = live.state.activeExit ? 'Timed market close · ' + live.state.activeExit.plannedHoldMs + ' ms' : 'Timed market close · 1–2 seconds';
   return {
-    instance, venue: 'Bitbase',
+    instance, venue: 'Bitbase', preset: kharaki.name,
     ...bitbaseControls(live.state, { restarting, saving }),
-    canSetHours: false,
-    gapThreshold: paper.state.thresholdBps, entryPriceWeight: weight, entrySchedule: { active: true, nextAt: null, overridden: false },
+    canSetHours: false, leveragePlanner: paper.leveragePlanner.state, marginPolicy: entryMarginPolicy, exitPolicy: live.state.exitPolicy, activeExit: live.state.activeExit,
+    gapThreshold: paper.state.thresholdBps, entryPriceWeight: weight, entrySchedule,
     status: restartError ?? (restarting ? 'Restart queued. Waiting for a flat account.' :
       status === 'halted' ? 'Live runner halted · ' + live.state.lastReason :
-      status === 'live' ? (live.state.busy ? 'Live runner managing a trade' : 'Live runner active') :
+      status === 'live' ? liveLabel + ' · ' + exitLabel :
       status === 'starting' ? 'Live runner starting' :
       status === 'stopping' ? 'Live runner stopping' :
+      live.state.lastReason === 'account_changed' ? 'Stopped · Bitbase account changed. Check the signed-in account.' :
       live.state.lastReason === 'venue_risk_control' ?
-        'Stopped · Bitbase rejected the last entry under risk control. Check trading eligibility before starting.' :
-        'Live runner stopped'),
+        'Stopped · ' + exitLabel + ' · Bitbase rejected the last entry under risk control. Check trading eligibility before starting.' :
+        'Live runner stopped · ' + exitLabel),
   };
 }
 
@@ -123,7 +132,7 @@ async function restartWhenFlat({ project = false, resumeLive = true } = {}) {
       while (live.state.busy || live.state.status === 'stopping') await delay(250);
       if (live.state.status !== 'off') throw Error('Bitbase halted while draining. Check the account before restarting.');
     }
-    const mayResume = resumeLive && live.state.lastReason !== 'venue_risk_control';
+    const mayResume = resumeLive && !['venue_risk_control', 'account_changed'].includes(live.state.lastReason);
     if (project) await replaceDashboard(mayResume);
     else if (mayResume) await live.start();
   } catch (error) { restartError = error.message; }

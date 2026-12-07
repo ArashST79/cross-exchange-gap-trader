@@ -412,6 +412,7 @@ function details(row) {
       ]),
       ['Entry slippage',format(row.slippageBps,' bps')],
       ...(venue === 'Bitbase' ? [
+        ['Trading preset', row.preset ?? '—'],
         ['Requested contracts', row.requestedQuantity ?? '—'],
         ['Filled contracts', row.quantity ?? '—'],
         ['Initial margin budget', format(row.marginBudget, ' USDT', 2)],
@@ -782,7 +783,8 @@ function renderEntryHours(schedule, canSetHours = false) {
   mode.classList.toggle('good', known && schedule.active);
   mode.textContent = schedule?.alwaysActive ? 'Always active' : !known ? 'Trading hours unavailable' :
     (schedule.overridden ? 'Manual' : 'Schedule') + (schedule.active ? ' active' : ' idle');
-  next.textContent = schedule?.alwaysActive ? 'Until you select Follow schedule' : !known ? '' : schedule.nextAt === null ? 'No scheduled change · ' + schedule.timeZone :
+  next.textContent = isBitbase && schedule?.alwaysActive ? 'No scheduled breaks when live' :
+    schedule?.alwaysActive ? 'Until you select Follow schedule' : !known ? '' : schedule.nextAt === null ? 'No scheduled change · ' + schedule.timeZone :
     (schedule.active ? 'Idle' : 'Active') + ' at ' + new Intl.DateTimeFormat('en-CA', {
       timeZone: schedule.timeZone, weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
     }).format(schedule.nextAt) + ' · ' + schedule.timeZone;
@@ -823,6 +825,13 @@ async function refreshLbankRunner() {
     if (!response.ok || typeof state.status !== 'string' || typeof state.canStart !== 'boolean' ||
         typeof state.canStop !== 'boolean') throw Error('Invalid runner status response (' + response.status + ')');
     dashboardInstance = state.instance ?? null;
+    if (isBitbase && $('bitbaseLeverageProgress')) {
+      const planner = state.leveragePlanner;
+      set('bitbaseLeverageProgress', planner?.active
+        ? 'Leverage · ' + planner.ready + ' ready · ' + planner.pending + ' pending' +
+          (planner.error ? ' · ' + planner.error.replaceAll('_', ' ') : '')
+        : 'Leverage updates paused');
+    }
     const restartProjectButton = $('restartProject');
     if (restartProjectButton) {
       restartProjectButton.hidden = false;
@@ -954,7 +963,7 @@ startLbankButton.addEventListener('click', () => {
   lbankStartConfirmed = true;
   startLbankButton.textContent = 'Confirm live start';
   cancelLbankStart.hidden = false;
-  lbankRunnerStatus.textContent = isBitbase ? 'This can place real Bitbase futures orders.' :
+  lbankRunnerStatus.textContent = isBitbase ? 'This can change leverage and place real Bitbase futures orders using up to 90% of available margin.' :
     'This can place real futures orders using the signed-in account’s existing contract leverage.';
 });
 stopLbankButton.addEventListener('click', () => void sendLbankAction('stop-live'));

@@ -2,25 +2,33 @@
 
 Binance USD-M futures supplies the reference price. LBank and Bitbase independently evaluate their supported overlapping futures pairs and trade the execution venue in the direction of the Binance move. Each bot uses its signed-in Chrome session and keeps its own state and order journal.
 
+## Bitbase preset
+
+**Kharaki** uses automatic leverage, a 90% margin budget, a 10% buffer below exchange caps, continuous trading hours while live and a 1–2 second market exit. The dashboard and new trade records identify the preset by name. The jump threshold and entry price weight remain adjustable separately.
+
 ## Entry
 
 - The first qualifying Binance move triggers evaluation immediately. Both venues default to 100 basis points within 300 ms. LBank exposes the jump threshold in its dashboard.
-- A buy compares the execution venue's ask with Binance's bid. A sell compares the execution venue's bid with Binance's ask. The executable gap must be at least 30 bps. The limit defaults to 40% of the way from the execution quote to the Binance quote. On LBank, change that percentage in the dashboard with **Entry limit toward Binance (%)**. The limit and is constrained by the retained gap and venue tick size. For LBank at 1.00 and Binance at 1.10, the unconstrained buy limit is 1.04.
+- A buy compares the execution venue's ask with Binance's bid. A sell compares the execution venue's bid with Binance's ask. The executable gap must be at least 30 bps. The limit defaults to 40% of the way from the execution quote to the Binance quote. Change that percentage in the dashboard with **Entry limit toward Binance (%)**. The retained gap and venue tick size constrain the limit. For LBank at 1.00 and Binance at 1.10, the unconstrained buy limit is 1.04.
 - Regular gap entries use IOC limit orders. The bot reconciles the exact order, including partial fills. LBank can send a fallback cancel if an IOC unexpectedly rests. Bitbase uses private order updates and exact-order REST reconciliation.
-- Both venues size against available margin, with a randomized 60–90% target subject to the strategy cap and venue contract rules. LBank normally sizes regular entries at 20× subject to venue limits. Bitbase reads the contract's configured leverage.
+- LBank retains its capped margin range. Bitbase uses the smaller of 90% of available margin times leverage and 90% of the lower of the symbol and leverage-tier limits. It rounds down to whole contracts and skips orders below the exchange minimum. The two percentages apply independently. A cap-limited order uses less margin, and a margin-limited order can still use the full 90% budget. There is no local USDT ceiling.
+- Bitbase compares each leverage tier’s maximum order value against the margin budget times leverage and the symbol cap. The largest permitted order wins. The bot keeps the current leverage when it already achieves that size, otherwise it prefers the highest leverage among equal choices. While flat and idle, the live runner adjusts at most one setting every two seconds and verifies the result. Recently signalled pairs come first, then the largest increase in order value. Paper mode never changes venue settings.
+- A signal uses the current verified leverage and its applicable limit immediately. A successful settings list with no override uses the symbol’s published initial leverage. During an adjustment that symbol is unavailable until confirmed. Stale settings, expired quotes or an unknown leverage cannot authorize an entry.
 
 ## Position management
 
 | Policy | LBank | Bitbase |
 | --- | --- | --- |
-| Fast exit | No gap exit before 1 minute; 60 bps from 1 minute, 30 bps from 3 minutes, 15 bps from 5 minutes. Random maximum hold of 10–30 minutes. | Reverse gap of 15 bps after 10 seconds, or a 60-second hold limit |
-| Standard exit | No gap exit before 3 minutes; 60 bps from 3 minutes, 30 bps from 5 minutes, 15 bps from 10 minutes. Random maximum hold of 30–60 minutes. | Fast exit only |
-| Stop | Reduce-only market exit. The loss threshold uses the mean high-to-low range of ten completed Binance one-minute candles, rounded up to a 10 bps step and clamped to 100–400 bps. The fallback is 100 bps. | 100 bps stop under the fast policy. The runner uses the venue's market close and verifies the position. |
-| Idle periods | Toronto-time schedule with a dashboard override until the next scheduled state change. Existing orders and positions continue to be managed. | Dashboard-managed live control |
+| Fast exit | Reverse gap of 60 bps from minute 1, 30 bps from minute 3, 15 bps from minute 5. Random maximum hold of 10–30 minutes. | Timed market close after 1–2 seconds. |
+| Standard exit | Reverse gap of 60 bps from minute 3, 30 bps from minute 5, 15 bps from minute 10. Random maximum hold of 30–60 minutes. | Timed market close after 1–2 seconds. |
+| Stop | The loss threshold uses the mean high-to-low range of ten completed Binance one-minute candles, rounded up to a 10 bps step and clamped to 100–400 bps. The fallback is 100 bps. | The timed exit replaces the volatility stop. |
+| Idle periods | Toronto-time schedule with a dashboard override until the next scheduled state change. Existing orders and positions continue to be managed. | Always active when live. No scheduled breaks or post-trade cooldown. Only one trade can run at a time, and the previous trade must finish before another entry. |
 
-For regular LBank gap positions, Fast and Standard are selected with equal probability. The maximum hold is drawn uniformly once per position and retained through in-process recovery; the clock starts at the first confirmed fill observation. Gap checks continue after the final tier until the deadline. The stop applies immediately, even before the first gap tier, and takes priority over both gaps and the deadline when a usable quote is available. The watch-level loss annotation never suppresses these exits. Scheduled major entries retain their separate hold policy.
+LBank chooses Fast or Standard with equal probability for each regular gap position, including partial fills. The first confirmed fill observation starts the clock. The runner selects the maximum hold uniformly within the mode's range and records the deadline and stop once. The stop applies immediately and takes priority. Gap exits begin at the first tier and remain eligible at the final threshold until the deadline.
 
-Normal closes send a reduce-only IOC first, then a reduce-only market close of the verified remainder one second after dispatch. Stops go directly to market. As before, evaluating an exit requires a usable LBank quote; a feed outage can delay the decision.
+Bitbase draws one hold time from 1,000 to 2,000 ms for each full or partial fill. The timer starts at the exchange’s final order update when it falls between dispatch and local reconciliation. Otherwise it starts at acknowledgement. Bitbase verifies the position and sends a market close at the deadline or as soon as verification permits. It then checks that the position is flat. Network and exchange latency can extend the actual holding time.
+
+LBank retains its plan through in-process recovery. Scheduled major entries retain their separate hold policy. For normal closes LBank sends a reduce-only IOC first, then a reduce-only market close of the verified remainder one second after dispatch. Stops go directly to market.
 
 LBank applies randomized cooldowns after attempts and verified closes. Its position reconciliation can identify a verified manual close and record it in the dashboard.
 
