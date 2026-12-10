@@ -1,3 +1,4 @@
+param([ValidateSet('start.mjs', 'start-weex.mjs')][string]$EntryScript = 'start.mjs')
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -32,7 +33,7 @@ try {
         $nodeExe = Join-Path (Join-Path $nodeRoot ([IO.Path]::GetFileNameWithoutExtension($archive))) 'node.exe'
         if (-not (Test-Path -LiteralPath $nodeExe)) { throw 'Node.js extraction did not complete. Run setup again.' }
     }
-    & $nodeExe (Join-Path $PSScriptRoot 'start.mjs')
+    & $nodeExe (Join-Path $PSScriptRoot $EntryScript)
     exit $LASTEXITCODE
 } catch {
     Write-Host ('Setup: ' + $_.Exception.Message)

@@ -24,6 +24,54 @@ over CDP instead of holding API keys:
 
 ## Setup
 
+### Open Chrome on the Windows desktop for sign-in
+
+1. Pull the `weex` branch (or download and extract its ZIP). Install Google Chrome.
+2. Double-click **`START-WEEX-WINDOWS.bat`** in the project folder. The Windows
+   bootstrap finds Node.js or prepares a local, checksum-verified Node runtime.
+3. A **visible** dedicated Chrome window opens at `https://www.weex.com/futures/`,
+   with CDP listening on **127.0.0.1:18800**. Sign in to WEEX in that window.
+   If necessary, select a futures contract after the page loads.
+4. Keep that Chrome window open. The launcher only opens/activates a WEEX tab;
+   it does not place orders, set leverage, or start the live runner.
+5. To create a reusable desktop icon, run
+   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-weex-desktop.ps1`.
+   Thereafter double-click **WEEX Chrome Sign In** on the desktop.
+
+The profile is saved under `chrome-profile/` in this WEEX checkout and is ignored
+by Git. Keep it private: it contains the signed-in browser session. Do not use your
+ordinary Chrome profile or commit a profile, tokens, or cookies to GitHub.
+
+**Next time:** run the same shortcut or batch file. It reuses a running CDP browser,
+activates an existing WEEX futures tab, or creates one. Other venue tabs are not
+reloaded or closed. If the port is occupied by a non-CDP service, setup stops and
+asks you to choose another port rather than killing anything.
+
+For an already installed Node.js 22.18+, the equivalent command is:
+
+```powershell
+node scripts/start-weex.mjs
+```
+
+Optional settings are environment variables `CHROME_PATH`,
+`WEEX_CHROME_PROFILE_DIR`, and `WEEX_CDP_PORT`. Use the same `WEEX_CDP_PORT` when
+starting the dashboard. For example, to use a different port in PowerShell:
+
+```powershell
+$env:WEEX_CDP_PORT = '18810'
+node scripts/start-weex.mjs
+# Sign in in the Chrome window, then run the dashboard in this same shell.
+```
+
+**Troubleshooting:** `ECONNREFUSED 127.0.0.1:18800` means the CDP browser is not
+running, even if an ordinary Chrome window is open. Run the WEEX launcher.
+`weex_trade_tab_missing` means that browser needs a WEEX futures tab. If CDP never
+opens, close only the dedicated WEEX Chrome window and rerun its launcher. A
+Windows or endpoint policy may prohibit remote debugging; such a policy must be
+resolved by the machine administrator, not bypassed by setup.
+
+### Prepare the dashboard after signing in
+
 ```bash
 npm install
 ```
@@ -33,6 +81,12 @@ Log in to Weex in that Chrome profile, open any futures page, then:
 ```bash
 node src/weex/dashboard.mjs          # http://127.0.0.1:8795
 ```
+
+The dashboard starts with **live trading off**. Check the connected account and
+balance, then press **Start** when you want it to trade. Restarting the dashboard
+requires pressing Start again. `scripts/weex-run.mjs` is a separate auto-live
+runner, and `scripts/weex-smoke.mjs` places a real micro order; neither is part of
+the Chrome sign-in launcher.
 
 `WEEX_CDP_PORT` overrides the debugger port. `WEEX_DASHBOARD_PORT` overrides the page
 port.

@@ -6,6 +6,10 @@ The live gap runners evaluate the first qualifying Binance move and send a price
 
 ## Quick start on Windows
 
+**WEEX:** use **`START-WEEX-WINDOWS.bat`** to open its dedicated Chrome sign-in
+window. See [WEEX desktop Chrome and CDP setup](docs/weex.md#open-chrome-on-the-windows-desktop-for-sign-in).
+This launcher does not start trading.
+
 Install Google Chrome first, then:
 
 1. Download this project from GitHub (**Code → Download ZIP**) and extract it, or pull the latest changes in your existing checkout.

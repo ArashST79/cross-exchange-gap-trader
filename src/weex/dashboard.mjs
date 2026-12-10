@@ -18,7 +18,7 @@ async function readJournalTail(limit = 40) {
 const PORT = Number(process.env.WEEX_DASHBOARD_PORT ?? 8795);
 const adapter = createWeexAdapter({ directory: 'journals/weex' });
 const live = createWeexLive(adapter, {}, { directory: 'journals/weex' });
-let wanted = true;
+let wanted = false;
 const state = { feed: null, paper: null, error: null, balance: null, positions: null, candidates: [], started: Date.now() };
 
 const retry = async (fn, attempts = 8) => {
@@ -42,7 +42,7 @@ async function boot() {
   const status = await retry(() => adapter.status());
   state.balance = status.availableMargin;
   state.positions = status.positions;
-  if (status.positions === 0) await live.start().catch(error => { state.error = error.message; });
+  if (wanted && status.positions === 0) await live.start().catch(error => { state.error = error.message; });
   setInterval(async () => {
     const next = await adapter.status().catch(() => null);
     if (next) { state.balance = next.availableMargin; state.positions = next.positions; }
