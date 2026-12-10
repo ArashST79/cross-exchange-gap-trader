@@ -22,7 +22,7 @@ const isTradeUrl = url => { try { const u = new URL(url); return u.origin === OR
 const MD5 = `(function(){function m(s){function r(n,c){return n<<c|n>>>32-c}function a(x,y){var b=(x&65535)+(y&65535);return((x>>16)+(y>>16)+(b>>16)&65535)<<16|b&65535}
 var hx='0123456789abcdef';function t(n){var s='';for(var i=0;i<4;i++)s+=hx.charAt(n>>i*8+4&15)+hx.charAt(n>>i*8&15);return s}
 var bs=[];for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);if(c<128)bs.push(c);else if(c<2048){bs.push(192|c>>6,128|c&63)}else{bs.push(224|c>>12,128|c>>6&63,128|c&63)}}
-var bl=bs.length*8;bs.push(128);while(bs.length%64!=56)bs.push(0);for(var i=0;i<8;i++)bs.push(bl>>i*8&255);
+var bl=bs.length*8;bs.push(128);while(bs.length%64!=56)bs.push(0);for(var i=0;i<8;i++)bs.push(Math.floor(bl/2**(i*8))&255);
 var h0=1732584193,h1=-271733879,h2=-1732584194,h3=271733878;
 for(var o=0;o<bs.length;o+=64){var w=[];for(var i=0;i<16;i++)w.push(bs[o+i*4]|bs[o+i*4+1]<<8|bs[o+i*4+2]<<16|bs[o+i*4+3]<<24);
 var A=h0,B=h1,C=h2,D=h3,F,k;for(var i=0;i<64;i++){if(i<16){F=B&C|~B&D;k=i}else if(i<32){F=D&B|~D&C;k=5*i+1&15}else if(i<48){F=B^C^D;k=3*i+5&15}else{F=C^(B|~D);k=7*i&15}
@@ -124,7 +124,6 @@ export function createWeexAdapter({ port = Number(process.env.WEEX_CDP_PORT ?? 1
         let payload = null;
         try { payload = JSON.parse(text); } catch { throw Error('weex_bad_json_' + response.status); }
         if (response.status === 401 || payload.code === 'GLOBAL_SESSION_EXPIRED') {
-          attestation = null;
           throw Error('weex_session_expired');
         }
         return payload;
@@ -135,6 +134,7 @@ export function createWeexAdapter({ port = Number(process.env.WEEX_CDP_PORT ?? 1
     const result = message.result;
     if (result?.exceptionDetails) {
       const text = result.exceptionDetails.exception?.description ?? result.exceptionDetails.text;
+      if (String(text).includes('weex_session_expired')) attestation = null;
       if (retry && /weex_session_expired|cdp_timeout|Failed to fetch|NetworkError/.test(String(text))) {
         // A stale attestation shows up as a fetch failure, so force a fresh one.
         attestation = null;
