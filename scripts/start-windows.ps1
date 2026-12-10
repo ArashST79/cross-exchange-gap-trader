@@ -1,4 +1,4 @@
-param([ValidateSet('start.mjs', 'start-weex.mjs')][string]$EntryScript = 'start.mjs')
+param([ValidateSet('start.mjs', 'start-weex.mjs', 'start-weex-dashboard.mjs')][string]$EntryScript = 'start.mjs')
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $projectRoot = Split-Path -Parent $PSScriptRoot

@@ -80,8 +80,10 @@ function distributedPrices(data) {
 
 const $ = id => document.getElementById(id);
 const managedVenue = document.body.dataset.tradingVenue ?? 'LBank';
-const isBitbase = managedVenue === 'Bitbase';
-const runnerEndpoint = isBitbase ? '/api/bitbase-runner' : '/api/lbank-runner';
+const isWeex = managedVenue === 'WEEX';
+const isBitbase = managedVenue === 'Bitbase' || isWeex;
+const actionHeader = isWeex ? 'X-Weex-Action' : isBitbase ? 'X-Bitbase-Action' : 'X-LBank-Action';
+const runnerEndpoint = isWeex ? '/api/weex-runner' : isBitbase ? '/api/bitbase-runner' : '/api/lbank-runner';
 const count = new Intl.NumberFormat('en-US');
 const time = new Intl.DateTimeFormat('en-GB', {
   month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'UTC',
@@ -627,6 +629,7 @@ function render() {
   status(latest);
   renderLbankSchedule(snapshot.schedule, sessions.some(session => session.venue === managedVenue && session.mode === 'live'));
   if (isBitbase) {
+    $('scheduledPanel').hidden = true;
     $('deferMajor').hidden = true;
     $('majorSettings').hidden = true;
     $('majorSettings').style.display = 'none';
@@ -854,7 +857,7 @@ async function refreshLbankRunner() {
     set('lbankEntryPriceCurrent', Number.isInteger(entryPriceWeight)
       ? 'Current: ' + (100 - entryPriceWeight) + '% ' + managedVenue + ' / ' + entryPriceWeight + '% Binance' : '');
     entryPriceInput.disabled = $('applyLbankEntryPrice').disabled =
-      lbankStartPending || !(state.canStart || state.canChangeControls);
+      lbankStartPending || state.canSetEntryPriceWeight === false || !(state.canStart || state.canChangeControls);
     const gapInput = $('lbankGap');
     if (!gapInput.value && Number.isFinite(currentLbankGap)) gapInput.value = currentLbankGap;
     set('lbankGapCurrent', Number.isFinite(currentLbankGap) ? 'Current: ' + currentLbankGap + ' bps' : '');
@@ -919,7 +922,7 @@ async function sendLbankAction(action, threshold) {
   $('lbankEntryPriceWeight').disabled = $('applyLbankEntryPrice').disabled = true;
   lbankRunnerStatus.textContent = 'Sending request…';
   try {
-    const headers = { [isBitbase ? 'X-Bitbase-Action' : 'X-LBank-Action']: action };
+    const headers = { [actionHeader]: action };
     if (action === 'set-major') {
       headers['X-LBank-Major-Count'] = String(threshold);
     } else if (action === 'set-entry-price-weight') {
@@ -963,7 +966,7 @@ startLbankButton.addEventListener('click', () => {
   lbankStartConfirmed = true;
   startLbankButton.textContent = 'Confirm live start';
   cancelLbankStart.hidden = false;
-  lbankRunnerStatus.textContent = isBitbase ? 'This can change leverage and place real Bitbase futures orders using up to 90% of available margin.' :
+  lbankRunnerStatus.textContent = isBitbase ? 'This can change leverage and place real ' + managedVenue + ' futures orders using the configured margin policy.' :
     'This can place real futures orders using the signed-in account’s existing contract leverage.';
 });
 stopLbankButton.addEventListener('click', () => void sendLbankAction('stop-live'));
@@ -1052,7 +1055,7 @@ async function saveDailyHours(buildSchedule) {
   $('dailyHoursMessage').textContent = 'Saving schedule…';
   try {
     const response = await fetch(runnerEndpoint, { method: 'POST',
-      headers: { 'Content-Type': 'application/json', [isBitbase ? 'X-Bitbase-Action' : 'X-LBank-Action']: 'set-entry-schedule' },
+      headers: { 'Content-Type': 'application/json', [actionHeader]: 'set-entry-schedule' },
       body: JSON.stringify(buildSchedule()),
     });
     const result = await response.json();

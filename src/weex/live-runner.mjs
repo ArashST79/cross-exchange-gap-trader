@@ -171,6 +171,8 @@ export function createWeexLive(adapter, quote, { directory = 'journals/weex', cl
       marks.sized = clock();
       await append({ event: 'entry_intent', symbol, side: entry.side, price: rules.price, quantity: size.quantity,
         leverage, signalId: entry.signalId ?? null, gapBps: entry.gapBps ?? null, thresholdBps: entry.thresholdBps ?? null,
+        signalAt: entry.at ?? null, moveBps: entry.moveBps ?? null, referencePrice: entry.referencePrice ?? null,
+        touch: entry.touch ?? null, timeInForce: 'market', preset: state.preset,
         marginBudget: size.notional / leverage, estimatedMargin: size.notional / leverage });
       marks.appended = clock();
       let placed = await adapter.marketEntry({ symbol, side: entry.side, size: size.quantity, leverage });
@@ -196,7 +198,8 @@ export function createWeexLive(adapter, quote, { directory = 'journals/weex', cl
         toRules: marks.rules - marks.start, toSize: marks.sized - marks.rules,
         toAppend: marks.appended - marks.sized, toAck: marks.acked - marks.appended }).catch(() => {});
       state.orderId = placed.orderId;
-      await append({ event: 'entry_ack', symbol, orderId: state.orderId, leverage });
+      await append({ event: 'entry_ack', symbol, orderId: state.orderId, leverage,
+        dispatchAt: marks.appended, latencyMs: marks.acked - marks.appended });
 
       let fill = null;
       for (let attempt = 0; attempt < 20 && !fill; attempt++) {

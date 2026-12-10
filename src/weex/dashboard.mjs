@@ -1,182 +1,187 @@
-﻿// Weex dashboard: owns the feed, signal side and live runner, and serves the
-// control page on its own port so it runs beside Bitbase rather than inside it.
+// WEEX controller serving the same HTML, CSS, charts and tables as LBank/Bitbase.
 import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { readFile, mkdir, stat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createWeexAdapter } from './adapter.mjs';
 import { startWeexFeed } from './feed.mjs';
 import { startWeexPaper } from './paper-runner.mjs';
 import { createWeexLive } from './live-runner.mjs';
-import { readFile } from 'node:fs/promises';
+import { bitbaseJournal, executionSnapshot } from '../bitbase/journal-model.mjs';
+import { readJournal } from '../live/journal.mjs';
+import { readJumpThreshold, validJumpThreshold, jumpThresholdFile } from '../live/confirmed-jump-signals.mjs';
+import { saveSchedule } from '../live/random-schedule.mjs';
+import { PriceWindows } from '../live/price-window.mjs';
 
-const JOURNAL = 'journals/weex/live-orders.jsonl';
-async function readJournalTail(limit = 40) {
-  try {
-    const lines = (await readFile(JOURNAL, 'utf8')).trim().split('\n').slice(-limit * 4);
-    return lines.map(line => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
-  } catch { return []; }
-}
-
-const PORT = Number(process.env.WEEX_DASHBOARD_PORT ?? 8795);
-const adapter = createWeexAdapter({ directory: 'journals/weex' });
-const live = createWeexLive(adapter, {}, { directory: 'journals/weex' });
-let wanted = false;
-const state = { feed: null, paper: null, error: null, balance: null, positions: null, candidates: [], started: Date.now() };
-
-const retry = async (fn, attempts = 8) => {
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    try { return await fn(); } catch (error) { if (attempt === attempts - 1) throw error; await new Promise(r => setTimeout(r, 2000)); }
-  }
-};
-
-async function boot() {
-  await retry(() => adapter.attestation());
-  state.feed = await startWeexFeed(adapter, { log: message => console.log('feed', message) });
-  state.paper = startWeexPaper(adapter, state.feed, {
-    onCandidate: entry => {
-      state.candidates.unshift({ ...entry, at: Date.now() });
-      state.candidates = state.candidates.slice(0, 50);
-      const side = entry.side === 'buy' ? 'long' : 'short';
-      live.candidate({ ...entry, side, leverage: 50 }).catch(error => { state.error = error.message; });
-    },
+export function weexOrders(events) {
+  let timing, intent;
+  const normalized = events.map(row => {
+    if (row.event === 'entry_intent') { timing = null; intent = row; }
+    if (row.event === 'entry_timing') timing = row;
+    return { ...row,
+      ...(row.event === 'entry_intent' ? { side: row.side === 'long' ? 'buy' : row.side === 'short' ? 'sell' : row.side, timeInForce: 'market' } : {}),
+      ...(row.event === 'entry_ack' ? { latencyMs: row.latencyMs ?? timing?.toAck,
+        dispatchAt: row.dispatchAt ?? (Number.isFinite(timing?.toAck) ? row.at - timing.toAck : null),
+        signalAt: intent?.signalAt } : {}),
+    };
   });
-  await state.paper.start();
-  const status = await retry(() => adapter.status());
-  state.balance = status.availableMargin;
-  state.positions = status.positions;
-  if (wanted && status.positions === 0) await live.start().catch(error => { state.error = error.message; });
-  setInterval(async () => {
-    const next = await adapter.status().catch(() => null);
-    if (next) { state.balance = next.availableMargin; state.positions = next.positions; }
-    // Transient failures used to leave the runner off; re-arm it while it is wanted.
-    if (wanted && live.state.status === 'off' && !live.state.busy) {
-      await live.start().catch(error => { state.error = error.message; });
-    }
-  }, 6000).unref?.();
+  return bitbaseJournal(normalized, { venue: 'WEEX', entryLabel: 'Market entry prepared' });
 }
 
-const server = createServer(async (request, response) => {
-  const url = new URL(request.url, 'http://localhost');
-  const json = (body, code = 200) => { response.writeHead(code, { 'content-type': 'application/json' }); response.end(JSON.stringify(body)); };
-
-  if (url.pathname === '/api/status') {
-    const paper = state.paper?.state ?? {};
-    return json({ venue: 'weex', live: live.state.status, reason: live.state.lastReason,
-      balance: state.balance, positions: state.positions, weexBooks: paper.weexBookPairs ?? 0,
-      binanceBooks: paper.binanceBookPairs ?? 0, pairs: paper.pairs ?? 0,
-      evaluated: paper.evaluated ?? 0, candidates: paper.candidates ?? 0,
-      thresholdBps: paper.thresholdBps ?? null, error: state.error, recent: state.candidates.slice(0, 8),
-      contracts: adapter.contracts.map ? Object.keys(adapter.contracts.map).length : 0 });
+export async function createWeexDashboard({ port = Number(process.env.WEEX_DASHBOARD_PORT ?? 8795), directory = 'journals/weex',
+  adapter = createWeexAdapter({ directory }), feedFactory = startWeexFeed, paperFactory = startWeexPaper,
+  liveFactory = createWeexLive, autoBoot = true } = {}) {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('Invalid WEEX dashboard port');
+  const instance = randomUUID(), origin = 'http://127.0.0.1:' + port;
+  const viewRoot = new URL('../dashboard/', import.meta.url);
+  const template = await readFile(new URL('dashboard.html', viewRoot), 'utf8');
+  const html = template.replace('<body>', '<body data-trading-venue="WEEX" data-dashboard-instance="' + instance + '">')
+    .replaceAll('LBank', 'WEEX').replace('<title>Cross-Exchange Execution Monitor</title>', '<title>WEEX Execution Monitor</title>')
+    .replace('id="experimentPanel"', 'id="experimentPanel" hidden')
+    .replace('0% targets WEEX. 100% targets Binance, subject to the retained gap and tick size.', 'WEEX uses market entries; entry limit weighting is not applicable.')
+    .replace('id="entryHoursNext" class="muted"></span>', 'id="entryHoursNext" class="muted"></span><strong>WEEX</strong><span class="muted">Market entries · timed market close in 1–2 seconds</span>');
+  const assets = new Map(await Promise.all([
+    ['/style.css','dashboard.css','text/css'], ['/app.js','dashboard.js','text/javascript'],
+    ['/daily-entry-schedule.js','../live/daily-entry-schedule.mjs','text/javascript'],
+    ['/position-timeline.js','position-timeline.js','text/javascript'], ['/position-stats.js','position-stats.js','text/javascript'],
+  ].map(async ([path,file,type]) => [path, { type, body: await readFile(new URL(file,viewRoot)) }])));
+  const live = liveFactory(adapter, {}, { directory });
+  const priceWindows = new PriceWindows(join(directory,'price-windows'),{maxRows:2000,maxCaptures:32,afterMs:1500});
+  const state = { feed: null, paper: null, error: null, account: null, candidates: [], ready: false };
+  let wanted = false, closing = false, restarting = false, saving = false, accountTimer;
+  let journalSnapshot;
+  const accountStatus = async () => {
+    const next = await adapter.status();
+    state.account = { ...next, observedAt: Date.now() };
+    return next;
+  };
+  async function boot() {
+    await adapter.attestation();
+    state.feed = await feedFactory(adapter, { log: message => console.log('feed',message) });
+    state.paper = paperFactory(adapter,state.feed,{ priceWindows, onCandidate: entry => {
+      state.candidates.unshift({ ...entry, at: entry.at ?? Date.now() });
+      state.candidates.length = Math.min(state.candidates.length,150);
+      if(live.state.status==='live'&&!live.state.busy)priceWindows.event({event:'signal',signalId:entry.id,symbol:entry.symbol.replace('_','').toUpperCase(),at:entry.at});
+      void live.candidate({ ...entry, signalId: entry.id, side: entry.side === 'buy' ? 'long' : 'short', leverage: 50 })
+        .catch(error => { state.error = error.message; });
+    } });
+    state.paper.setThreshold(await readJumpThreshold(join(directory,jumpThresholdFile)));
+    await state.paper.start();
+    await accountStatus();
+    state.ready = true; state.error = null;
+    accountTimer = setInterval(() => { if (!closing) void accountStatus().catch(error => { state.error = error.message; }); },6000);
+    accountTimer.unref();
   }
-
-  if (url.pathname === '/api/live' && request.method === 'POST') {
-    const action = url.searchParams.get('action');
-    try {
-      if (action === 'start') { wanted = true; await live.start(); }
-      else if (action === 'stop') { wanted = false; await live.stop({ flatten: true }); }
-      return json({ ok: true, live: live.state.status });
-    } catch (error) { return json({ ok: false, error: error.message }, 409); }
-  }
-
-  if (url.pathname === '/api/trades') {
-    const rows = await readJournalTail();
-    const trades = [];
-    let open = null, fees = 0, latencies = [];
-    for (const row of rows) {
-      if (row.event === 'entry_intent') open = { at: row.at, symbol: row.symbol, side: row.side, gapBps: row.gapBps };
-      else if (row.event === 'entry_ack' && open && open.at) open.ackMs = row.at - open.at;
-      else if (row.event === 'entry_terminal' && open) { open.filled = row.filled; open.fillPrice = row.fillPrice; open.fee = row.fee; fees += row.fee ?? 0; if (open.ackMs) latencies.push(open.ackMs); }
-      else if (row.event === 'trade_terminal' && open) { open.result = row.reason; trades.push(open); open = null; }
-      else if (row.event === 'entry_timing') latencies.push(row.toAck);
+  const bootWork = autoBoot ? (async () => {
+    while (!closing) {
+      try { await boot(); return; }
+      catch(error) {
+        state.ready = false; state.error = error.message;
+        state.paper?.stop(); await state.feed?.close().catch(() => {});
+        console.error('WEEX boot failed:',error.message);
+        await delay(5000);
+      }
     }
-    latencies.sort((a, b) => a - b);
-    return json({ trades: trades.reverse().slice(0, 12), fees, medianAck: latencies[Math.floor(latencies.length / 2)] ?? null });
+  })() : Promise.resolve();
+  function runnerStatus() {
+    const active = live.state.status === 'live';
+    return { instance,venue:'WEEX', canStart:state.ready && !restarting && live.state.status === 'off',
+      canStop:!restarting && ['live','starting'].includes(live.state.status),
+      canRestartProject:!restarting && !saving,canChangeControls:state.ready && !restarting && !saving,
+      canSetHours:false,canSetEntryPriceWeight:false,entryPriceWeight:null,gapThreshold:state.paper?.state.thresholdBps ?? 100,
+      entrySchedule:{active:true,alwaysActive:true,timeZone:'Asia/Tokyo'}, researchUpload:null,
+      status:restarting ? 'Restart queued. Waiting for a flat account.' : !state.ready ? 'Connecting to WEEX · ' + (state.error ?? 'loading feeds') :
+        live.state.status === 'halted' ? 'Live runner halted · ' + live.state.lastReason :
+        active ? live.state.busy ? 'Live runner managing a trade' : 'Live runner active · timed market close · 1–2 seconds' :
+        live.state.status === 'off' ? 'Live runner stopped' : 'Live runner ' + live.state.status };
   }
-
-  if (url.pathname === '/api/threshold' && request.method === 'POST') {
-    const value = Number(url.searchParams.get('bps'));
-    if (!(value >= 5 && value <= 500)) return json({ ok: false, error: 'bps out of range' }, 400);
-    state.paper?.setThreshold?.(value);
-    return json({ ok: true, thresholdBps: value });
+  async function orders() {
+    const path=join(directory,'live-orders.jsonl'),info=await stat(path).catch(() => null);
+    const version=info ? info.mtimeMs+'/'+info.size : '';
+    if(journalSnapshot?.version!==version){ const data=await readJournal(path); journalSnapshot={version,orders:weexOrders(data.events)}; }
+    return journalSnapshot.orders;
   }
-
-  response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-  response.end(PAGE);
-});
-
-const PAGE = `<!doctype html><meta charset="utf-8"><title>Weex execution monitor</title>
-<style>
- body{font:13px/1.5 ui-monospace,monospace;background:#0d1117;color:#c9d1d9;margin:0;padding:16px}
- h1{font-size:15px;margin:0 0 12px} .row{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:12px}
- .card{background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px 12px;min-width:130px}
- .k{color:#8b949e;font-size:11px;text-transform:uppercase} .v{font-size:18px;font-weight:600}
- button{background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:7px 14px;cursor:pointer;margin-right:8px}
- button.on{background:#238636;border-color:#2ea043;color:#fff} button.off{background:#8b1f1f;border-color:#b62324;color:#fff}
- table{border-collapse:collapse;width:100%} td,th{border-bottom:1px solid #21262d;padding:4px 8px;text-align:left}
- .live{color:#3fb950} .halted{color:#f85149}
-</style>
-<h1>Weex execution monitor</h1>
-<div class="row">
- <div class="card"><div class="k">runner</div><div class="v" id="live">â€“</div></div>
- <div class="card"><div class="k">balance</div><div class="v" id="bal">â€“</div></div>
- <div class="card"><div class="k">position</div><div class="v" id="pos">â€“</div></div>
- <div class="card"><div class="k">weex books</div><div class="v" id="wb">â€“</div></div>
- <div class="card"><div class="k">binance books</div><div class="v" id="bb">â€“</div></div>
- <div class="card"><div class="k">evaluated</div><div class="v" id="ev">â€“</div></div>
- <div class="card"><div class="k">candidates</div><div class="v" id="cd">â€“</div></div>
- <div class="card"><div class="k">contracts</div><div class="v" id="ct">â€“</div></div>
-</div>
-<div class="row">
- <button id="start">Start</button><button id="stop">Stop</button>
- <span style="margin-left:12px;color:#8b949e">threshold</span>
- <input id="bps" type="number" min="5" max="500" step="1" style="width:70px;background:#0d1117;color:#c9d1d9;border:1px solid #30363d;border-radius:4px;padding:4px">
- <button id="set">Apply</button>
-</div>
-<div class="row"><div class="card" style="min-width:100%"><div class="k">last reason</div><div id="reason" style="margin-top:4px">â€“</div></div></div>
-<h3 style="font-size:12px;color:#8b949e">signals</h3>
-<table><thead><tr><th>time</th><th>symbol</th><th>side</th><th>gap bps</th></tr></thead><tbody id="cands"></tbody></table>
-<h3 style="font-size:12px;color:#8b949e;margin-top:16px">trades</h3>
-<table><thead><tr><th>time</th><th>symbol</th><th>side</th><th>fill</th><th>ack ms</th><th>fee</th><th>result</th></tr></thead><tbody id="trades"></tbody></table>
-<script>
- const get = async (p) => (await fetch(p)).json();
- const post = async (p) => (await fetch(p, { method: 'POST' })).json();
- async function tick() {
-  const s = await get('/api/status');
-  document.getElementById('live').textContent = s.live;
-  document.getElementById('live').className = 'v ' + (s.live === 'live' ? 'live' : s.live === 'halted' ? 'halted' : '');
-  document.getElementById('bal').textContent = s.balance?.toFixed(2) ?? 'â€“';
-  document.getElementById('pos').textContent = s.positions ?? 'â€“';
-  document.getElementById('wb').textContent = s.weexBooks;
-  document.getElementById('bb').textContent = s.binanceBooks;
-  document.getElementById('ev').textContent = s.evaluated;
-  document.getElementById('cd').textContent = s.candidates;
-  document.getElementById('ct').textContent = s.contracts;
-  const t = await get('/api/trades');
-  document.getElementById('lat').textContent = t.medianAck ? Math.round(t.medianAck) : '–';
-  document.getElementById('fees').textContent = t.fees.toFixed(2);
-  document.getElementById('trades').innerHTML = (t.trades || []).map(x =>
-    '<tr><td>' + new Date(x.at).toLocaleTimeString() + '</td><td>' + x.symbol + '</td><td>' + x.side +
-    '</td><td>' + (x.filled ?? '–') + '</td><td>' + (x.ackMs ?? '–') + '</td><td>' + (x.fee?.toFixed(4) ?? '–') +
-    '</td><td>' + (x.result ?? '') + '</td></tr>').join('');
-  document.getElementById('reason').textContent = s.reason ?? 'â€“';
-  if (document.activeElement !== document.getElementById('bps')) document.getElementById('bps').value = s.thresholdBps ?? '';
-  document.getElementById('cands').innerHTML = (s.recent || []).map(c =>
-    '<tr><td>' + new Date(c.at).toLocaleTimeString() + '</td><td>' + c.symbol + '</td><td>' + c.side +
-    '</td><td>' + (c.gapBps == null ? 'â€“' : Math.round(c.gapBps)) + '</td></tr>').join('');
- }
- document.getElementById('start').onclick = () => post('/api/live?action=start').then(tick);
- document.getElementById('stop').onclick = () => post('/api/live?action=stop').then(tick);
- document.getElementById('set').onclick = () => post('/api/threshold?bps=' + document.getElementById('bps').value).then(tick);
- setInterval(tick, 1500); tick();
-</script>`;
-
-server.listen(PORT, '127.0.0.1', () => console.log('weex dashboard on http://127.0.0.1:' + PORT));
-const bootWithRetry = async () => {
-  for (;;) {
-    try { await boot(); return; }
-    catch (error) { state.error = error.message; console.error('boot failed', error.message); await new Promise(r => setTimeout(r, 5000)); }
+  async function restart(project=false) {
+    const resume=live.state.status==='live';wanted=false;restarting=true;
+    try {
+      await live.stop({flatten:false});
+      while(live.state.busy||live.state.status==='stopping')await delay(200);
+      const account=await accountStatus();
+      if(live.state.status!=='off'||account.positions!==0||account.openOrders!==0)throw Error('WEEX restart requires a verified flat account');
+      if(project){
+        state.paper?.stop();await state.feed?.close();await priceWindows.flush();
+        await new Promise((resolve,reject)=>{server.close(error=>error?reject(error):resolve());server.closeAllConnections();});
+        const child=spawn(process.execPath,[fileURLToPath(import.meta.url),'--port='+port,...(resume?['--resume-live']:[])],{
+          cwd:process.cwd(),detached:true,windowsHide:true,stdio:['ignore','inherit','inherit','ipc'],env:{...process.env,WEEX_RUNTIME_DIR:directory}});
+        await new Promise((resolve,reject)=>{const timer=setTimeout(()=>{child.kill();reject(Error('WEEX dashboard restart timed out'))},15000);
+          child.once('error',error=>{clearTimeout(timer);reject(error)});
+          child.once('exit',()=>{clearTimeout(timer);reject(Error('WEEX dashboard replacement exited'))});
+          child.once('message',m=>{if(m==='dashboard-listening'){clearTimeout(timer);resolve()}})});
+        await adapter.close();process.exit(0);
+      }else if(resume){await live.start();wanted=true;}
+    }catch(error){state.error=error.message;if(!server.listening){server.listen(port,'127.0.0.1');state.ready=false;await boot();}}
+    finally{restarting=false;}
   }
-};
-bootWithRetry();
+  const server=createServer(async(request,response)=>{
+    const url=new URL(request.url,origin),path=url.pathname;
+    const json=(code,body)=>response.writeHead(code,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify(body));
+    try{
+      if(path==='/api/weex-runner'&&request.method==='GET')return json(200,runnerStatus());
+      if(path==='/api/status'&&request.method==='GET'){const p=state.paper?.state??{};return json(200,{
+        venue:'weex',live:live.state.status,reason:live.state.lastReason,busy:live.state.busy,
+        balance:state.account?.availableMargin??null,positions:state.account?.positions??null,
+        weexBooks:p.weexBookPairs??0,binanceBooks:p.binanceBookPairs??0,pairs:p.pairs??0,
+        evaluated:p.evaluated??0,candidates:p.candidates??0,thresholdBps:p.thresholdBps??100,error:state.error,recent:state.candidates.slice(0,8)});}
+      if(path==='/api/snapshot'&&request.method==='GET'){
+        const p=state.paper?.state??{};
+        const result=executionSnapshot({venue:'WEEX',session:'weex',orders:await orders(),candidates:state.candidates,
+          symbols:p.symbols??[],paper:{...p,lastBitbaseBookAt:p.lastWeexBookAt},live:live.state,account:state.account});
+        Object.assign(result.sessions[0],{moveBps:p.thresholdBps??100,minGapBps:0,sides:['buy','sell']});
+        return json(200,result);
+      }
+      if(path.startsWith('/api/price-window/')&&request.method==='GET'){
+        const id=path.slice('/api/price-window/'.length);
+        if(!/^[a-f0-9-]{36}$/i.test(id))return response.writeHead(404).end();
+        try{return json(200,JSON.parse(await readFile(join(directory,'price-windows',id+'.json'),'utf8')))}
+        catch{return response.writeHead(404).end()}
+      }
+      if(request.method==='POST'){
+        if(request.headers.host!==new URL(origin).host||request.headers.origin!==origin)return json(403,{status:'Use the local WEEX dashboard'});
+        const action=path==='/api/weex-runner'?request.headers['x-weex-action']:path==='/api/live'?url.searchParams.get('action'):path==='/api/threshold'?'set-gap':null;
+        if(restarting||saving)return json(409,{status:'Wait for the current change to finish'});
+        if(action==='restart-project'){response.once('finish',()=>void restart(true));return json(202,{status:'Restart queued'});}
+        if(!state.ready)return json(409,{status:'Wait for the WEEX connection and account check'});
+        if(['start','start-live'].includes(action)){await live.start();wanted=true;}
+        else if(['stop','stop-live'].includes(action)){wanted=false;await live.stop({flatten:false});}
+        else if(action==='restart-live'){response.once('finish',()=>void restart());return json(202,{status:'Restart queued'});}
+        else if(action==='set-gap'){
+          const value=Number(request.headers['x-lbank-gap-bps']??url.searchParams.get('bps'));
+          if(!validJumpThreshold(value))return json(400,{status:'Enter a positive Binance jump threshold'});
+          saving=true;try{await state.paper.setThreshold(value);await mkdir(directory,{recursive:true});await saveSchedule(join(directory,jumpThresholdFile),value);}finally{saving=false;}
+        }else return json(400,{status:'Unsupported WEEX control'});
+        return json(200,{ok:true,...runnerStatus()});
+      }
+      if(request.method!=='GET')return response.writeHead(405).end();
+      if(path==='/')return response.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'}).end(html);
+      const asset=assets.get(path);if(asset)return response.writeHead(200,{'Content-Type':asset.type,'Cache-Control':'no-store'}).end(asset.body);
+      return response.writeHead(404).end();
+    }catch(error){return json(409,{status:error.message,error:error.message});}
+  });
+  return {server,state,live,bootWork,runnerStatus,async close(){closing=true;clearInterval(accountTimer);wanted=false;
+    await live.stop({flatten:false});while(live.state.busy)await delay(100);state.paper?.stop();await state.feed?.close();await priceWindows.flush();await adapter.close();
+    if(server.listening)await new Promise(resolve=>{server.close(resolve);server.closeAllConnections()});}};
+}
 
-
-
-
+export async function runWeexDashboard(){
+  const arg=process.argv.find(a=>a.startsWith('--port='));
+  const dashboard=await createWeexDashboard({port:Number(arg?.slice(7)??process.env.WEEX_DASHBOARD_PORT??8795),directory:process.env.WEEX_RUNTIME_DIR??'journals/weex'});
+  dashboard.server.listen(Number(arg?.slice(7)??process.env.WEEX_DASHBOARD_PORT??8795),'127.0.0.1',()=>{
+    console.log('WEEX dashboard http://127.0.0.1:'+(arg?.slice(7)??process.env.WEEX_DASHBOARD_PORT??8795));
+    if(process.connected)process.send('dashboard-listening',()=>process.disconnect());
+  });
+  if(process.argv.includes('--resume-live'))void dashboard.bootWork.then(async()=>{if(dashboard.state.ready)await dashboard.live.start()}).catch(error=>console.error('WEEX resume:',error.message));
+}
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url))await runWeexDashboard();

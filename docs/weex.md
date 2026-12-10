@@ -72,6 +72,15 @@ resolved by the machine administrator, not bypassed by setup.
 
 ### Prepare the dashboard after signing in
 
+WEEX now uses the same dashboard template, styles, charts, filters, order tables
+and trade-detail components as LBank and Bitbase. Its data comes from the WEEX
+runner and journal. The Binance jump threshold is editable; limit-price weighting
+is disabled because WEEX currently submits market entries. LBank-only account
+experiment and major-entry controls are not offered as WEEX trading controls.
+
+On Windows, double-click **START-WEEX-DASHBOARD-WINDOWS.bat**, or use the command
+below. The dashboard starts with live trading off. Keep its terminal open.
+
 ```bash
 npm install
 ```
@@ -81,6 +90,17 @@ Log in to Weex in that Chrome profile, open any futures page, then:
 ```bash
 node src/weex/dashboard.mjs          # http://127.0.0.1:8795
 ```
+
+If an older dashboard is still listening on 8795, stop its live runner first and
+use `node src/weex/dashboard.mjs --port=8797`, then open
+`http://127.0.0.1:8797/`. Both versions use the same live-runner lock; do not try to
+start two trading runners. The shared dashboard includes Start, Stop, Restart live
+and Restart project. Restarts drain the active trade and check flatness first.
+
+New orders in this updated runner retain measured submission latency and signal
+metadata. Bounded price recordings are saved under `journals/weex/price-windows/`
+for the trade-detail price chart. Older journals remain readable; measurements or
+price windows that were never recorded are shown as unavailable.
 
 The dashboard starts with **live trading off**. Check the connected account and
 balance, then press **Start** when you want it to trade. Restarting the dashboard

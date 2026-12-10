@@ -11,7 +11,9 @@ const labels = {
   runner_halted: 'Live runner halted',
 };
 
-export function bitbaseJournal(events) {
+export function bitbaseJournal(events, { venue = 'Bitbase', entryLabel = 'Limit entry prepared' } = {}) {
+  const venueLabels = Object.fromEntries(Object.entries(labels).map(([key,value]) => [key, value.replaceAll('Bitbase', venue)]));
+  venueLabels.entry_intent = entryLabel;
   const orders = [];
   let current;
   for (const event of events) {
@@ -29,8 +31,8 @@ export function bitbaseJournal(events) {
       };
       orders.push(current);
     }
-    if (!current || !labels[event.event] || (event.orderId && current.orderId && event.orderId !== current.orderId)) continue;
-    current.timeline.push({ at: event.at, label: labels[event.event], reason: event.reason ?? event.state });
+    if (!current || !venueLabels[event.event] || (event.orderId && current.orderId && event.orderId !== current.orderId)) continue;
+    current.timeline.push({ at: event.at, label: venueLabels[event.event], reason: event.reason ?? event.state });
     if (event.event === 'entry_ack') {
       current.orderId = event.orderId;
       current.ackAt = event.ackAt ?? event.at;
@@ -86,11 +88,10 @@ export function bitbaseJournal(events) {
   return orders.reverse().slice(0, 300);
 }
 
-const session = 'bitbase';
 const triggerMode = 'confirmed_binance_jump';
 const pair = symbol => symbol.replace('_', '').toUpperCase();
 
-export function executionSnapshot({ orders, candidates, symbols, tradingSymbols = symbols, paper, live, account, now = Date.now() }) {
+export function executionSnapshot({ orders, candidates, symbols, tradingSymbols = symbols, paper, live, account, now = Date.now(), venue = 'Bitbase', session = 'bitbase' }) {
   const status = { Prepared: 'intent', Accepted: 'accepted', 'Cancel requested': 'cancel requested',
     'Confirming cancellation': 'cancel pending', Filled: 'filled', 'Partially filled': 'partially filled',
     Closing: 'closing', Closed: 'closed', Unfilled: 'unfilled', Skipped: 'skipped',
@@ -104,9 +105,9 @@ export function executionSnapshot({ orders, candidates, symbols, tradingSymbols 
     if (Number.isFinite(row.signalAt)) timeline.unshift({ at: row.signalAt, label: 'Bot detected the Binance jump.' });
     if (Number.isFinite(row.dispatchAt)) timeline.push({ at: row.dispatchAt, label: 'Entry order dispatched.' });
     if (fillVerified && Number.isFinite(row.venueUpdatedAt)) timeline.push({ at: row.venueUpdatedAt,
-      label: 'Bitbase final order update · ' + row.filled + ' contracts at average ' + row.fillPrice + '.' });
+      label: venue + ' final order update · ' + row.filled + ' contracts at average ' + row.fillPrice + '.' });
     return {
-      session, venue: 'Bitbase', preset: row.preset, symbol: pair(row.symbol), side: row.side, at: row.at,
+      session, venue, preset: row.preset, symbol: pair(row.symbol), side: row.side, at: row.at,
       signalId: row.signalId, entryClientOrderId: String(row.key), orderId: row.orderId,
       source: row.source, strategy: row.source === 'scheduled' ? 'scheduled' : 'gap',
       orderKind: row.timeInForce?.toLowerCase() ?? 'gtc',
@@ -141,7 +142,7 @@ export function executionSnapshot({ orders, candidates, symbols, tradingSymbols 
     reasons: row.size ? [] : ['sizing_unavailable'] }));
   const heartbeatAt = Math.min(paper.lastTradeAt ?? 0, paper.lastBitbaseBookAt ?? 0);
   return {
-    sessions: [{ id: session, venue: 'Bitbase', referenceVenue: 'Binance',
+    sessions: [{ id: session, venue, referenceVenue: 'Binance',
       mode: live.status === 'live' || live.status === 'halted' ? 'live' : 'paper',
       symbols, tradingSymbols, signalMode: triggerMode,
       signalConfirmations: paper.requiredObservations, signalThresholdBps: paper.thresholdBps,

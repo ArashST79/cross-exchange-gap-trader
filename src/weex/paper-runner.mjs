@@ -27,7 +27,7 @@ export async function loadWeexUniverse(adapter, loadBinance = async () => {
       tick: row.tick, binanceSymbol: String(row.symbol).toUpperCase() }));
 }
 
-export function startWeexPaper(adapter, feed, { onCandidate = () => {}, loadBinance, gateOnGap = false } = {}) {
+export function startWeexPaper(adapter, feed, { onCandidate = () => {}, loadBinance, gateOnGap = false, priceWindows } = {}) {
   const volatility = new MinuteVolatility();
   const detector = new ConfirmedJumpSignals({ confirmations: 1 });
   detector.setThreshold(100);
@@ -88,6 +88,7 @@ export function startWeexPaper(adapter, feed, { onCandidate = () => {}, loadBina
       rules.set(market.symbol, { minQty: 0.0001, maxLeverage: 50 });
     }
     state.pairs = universe.length;
+    state.symbols = universe.map(row => row.symbol);
 
     // Binance groups start first so the reference side is warm while the venue
     // subscriptions stream in (each one is a CDP round trip).
@@ -104,6 +105,9 @@ export function startWeexPaper(adapter, feed, { onCandidate = () => {}, loadBina
       venueBooks.set(market.symbol, { bid: book.bid, ask: book.ask,
         exchangeMs: book.exchangeMs, receivedAt: book.receivedAt });
       state.weexBookPairs = venueBooks.size;
+      state.lastWeexBookAt = book.receivedAt;
+      priceWindows?.push({symbol:market.symbol,venue:'weex',kind:'book',bid:book.bid,ask:book.ask,
+        receiptMs:book.receivedAt,exchangeMs:book.exchangeMs});
     };
   }
 
@@ -122,8 +126,12 @@ export function startWeexPaper(adapter, feed, { onCandidate = () => {}, loadBina
       const at = { wallMs: Date.now(), monoMs: performance.now() };
       // Trade prints drive the detector; depth only refreshes the reference book.
       if (row.e === 'trade') {
+        state.lastTradeAt = at.wallMs;
         const price = Number(row.p);
         if (!(price > 0)) return;
+        referenceTrades.set(market.symbol,{price,exchangeMs:Number(row.T),receivedAt:at.wallMs});
+        priceWindows?.push({symbol:market.symbol,venue:'binance',kind:'trade',price,
+          receiptMs:at.wallMs,exchangeMs:Number(row.T)});
         if (Math.abs(at.wallMs - row.T) <= 500) volatility.observe(market.symbol, price, row.T);
         state.observed = (state.observed ?? 0) + 1;
         state.stats = { ...detector.stats };

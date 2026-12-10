@@ -18,3 +18,16 @@ $chromePath = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
 if (Test-Path -LiteralPath $chromePath) { $shortcut.IconLocation = $chromePath + ',0' }
 $shortcut.Save()
 Write-Output ('Created desktop shortcut: ' + $shortcutPath)
+$dashboard = $shell.CreateShortcut((Join-Path $desktopPath 'WEEX Dashboard.lnk'))
+if ($node) {
+    $dashboard.TargetPath = $node.Source
+    $dashboard.Arguments = '"' + (Join-Path $PSScriptRoot 'start-weex-dashboard.mjs') + '"'
+} else {
+    $dashboard.TargetPath = Join-Path $projectRoot 'START-WEEX-DASHBOARD-WINDOWS.bat'
+}
+$dashboard.WorkingDirectory = $projectRoot
+$dashboard.WindowStyle = 1
+$dashboard.Description = 'Open the shared WEEX execution dashboard. Press Start to enable live trading.'
+if (Test-Path -LiteralPath $chromePath) { $dashboard.IconLocation = $chromePath + ',0' }
+$dashboard.Save()
+Write-Output ('Created desktop shortcut: ' + $dashboard.FullName)
