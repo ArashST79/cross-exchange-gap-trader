@@ -25,6 +25,7 @@
     "research:probe": "node scripts/research-storage.mjs probe"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1182.0"
+    "@aws-sdk/client-s3": "^3.1182.0",
+    "ws": "^8.23.2"
   }
 }
