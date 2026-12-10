@@ -134,7 +134,9 @@ export function startBitbasePaper(adapter, { onCandidate = () => {}, priceWindow
       if (!fresh(book, at.wallMs, BITBASE_MAX_AGE_MS)) return;
       venueBooks.set(market.symbol, book);
       priceWindows?.push({ symbol: market.symbol, venue: 'bitbase', kind: 'book',
-        receiptMs: at.wallMs, exchangeMs, bid, ask });
+        receiptMs: at.wallMs, exchangeMs, bid, ask,
+        bidSize: Number(row.b.find(level => Number(level[0]) === bid)?.[1]),
+        askSize: Number(row.a.find(level => Number(level[0]) === ask)?.[1]) });
 
       state.lastBitbaseBookAt = at.wallMs;
       evaluate(market, at);
@@ -168,14 +170,14 @@ export function startBitbasePaper(adapter, { onCandidate = () => {}, priceWindow
 
   async function refreshLeverage() {
     try {
-      const rows = await adapter.leverageSettings();
+      const rows = await adapter.backgroundRead('leverage_settings', () => adapter.leverageSettings());
       leverage = new Map(rows.filter(row => row.leverage > 0).map(row => [row.symbol + '/' + row.side, row.leverage]));
     } catch { leverage = null; }
   }
 
   async function refreshBrackets() {
     try {
-      const rows = await adapter.leverageBrackets();
+      const rows = await adapter.backgroundRead('leverage_brackets', () => adapter.leverageBrackets());
       const updated = new Map(rows);
       brackets = updated;
       bracketsAt = Date.now();
@@ -186,7 +188,7 @@ export function startBitbasePaper(adapter, { onCandidate = () => {}, priceWindow
     if (loading || stopped || rules.size) return;
     loading = true;
     try {
-      const markets = await loadUniverse(adapter);
+      const markets = await loadUniverse({ markets: () => adapter.backgroundRead('market_catalog', () => adapter.markets()) });
       if (stopped) return;
       if (!markets.length) throw Error('No shared trading pairs');
       for (const market of markets) rules.set(market.symbol, market);

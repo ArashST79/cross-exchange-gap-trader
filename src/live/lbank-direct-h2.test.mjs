@@ -129,9 +129,20 @@ test('aborts reject the post without resolving after the deadline', async () => 
     path: '/x', headers: {}, body: '{}',
     signal: controller.signal,
   });
+  await tickUntil(() => holder.latest.streams.length);
   controller.abort(new Error('too late'));
   await assert.rejects(pending, /direct_h2_cancelled/);
   assert.equal(holder.latest.streams.length, 1, 'the stream must have been opened once');
+});
+
+test('aborting before the connection is ready opens no order stream', async () => {
+  const log = [];
+  const client = createDirectH2({ connect: recordingConnect(log) });
+  const controller = new AbortController();
+  const pending = client.post({ path: '/x', headers: {}, body: '{}', signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, /direct_h2_cancelled/);
+  assert.equal(log[0].session.streams.length, 0);
 });
 
 test('responses decode gzip bodies and expose an h2 protocol marker', async () => {

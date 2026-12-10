@@ -52,3 +52,27 @@ for (const [status, expected] of [['acknowledged', '9001'], ['skipped', null]]) 
     assert.equal(reads, 1);
   });
 }
+
+test('Bitbase defers and coalesces routine browser reads during order work', async () => {
+  const adapter = createBitbaseAdapter({ browserSession: {} });
+  const reads = [];
+  const first = Promise.withResolvers();
+  const active = adapter.backgroundRead('account_status', () => {
+    reads.push('account_status');
+    return first.promise;
+  });
+  const order = adapter.beginOrderWork();
+  const settings = adapter.backgroundRead('leverage_settings', () => reads.push('leverage_settings'));
+  const brackets = adapter.backgroundRead('leverage_brackets', () => reads.push('leverage_brackets'));
+  const duplicate = adapter.backgroundRead('leverage_settings', () => assert.fail('Duplicate poll'));
+  assert.equal(duplicate, settings);
+  assert.equal(order.snapshot().inFlightAtStart.name, 'account_status');
+  assert.deepEqual(order.snapshot().deferred, ['leverage_settings', 'leverage_brackets']);
+  first.resolve();
+  await active;
+  assert.deepEqual(reads, ['account_status']);
+  assert.equal(order.snapshot().inFlightNow, null);
+  order.release();
+  await Promise.all([settings, brackets]);
+  assert.deepEqual(reads, ['account_status', 'leverage_settings', 'leverage_brackets']);
+});

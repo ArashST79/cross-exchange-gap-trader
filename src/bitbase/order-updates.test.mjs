@@ -58,3 +58,17 @@ test('order history verifies an exact cancellation when the detail call stalls',
   assert.equal(result.orderId, orderId);
   assert.equal(result.source, 'order_history');
 });
+
+test('a direct private update wakes reconciliation before a pending REST lookup', async () => {
+  const updates = createOrderUpdates();
+  const result = await reconcileLimitEntry({
+    orderUpdate: updates.get,
+    waitForOrderUpdate: updates.waitForNew,
+    orderDetail: () => {
+      setImmediate(() => updates.receive(frame({ state: 'PARTIALLY_CANCELED', executedQty: '7', avgPrice: '0.381' })));
+      return new Promise(() => {});
+    },
+  }, { symbol, orderId, quantity: 234, nativeIoc: true }, { sleep: () => new Promise(() => {}) });
+  assert.equal(result.source, 'private_websocket');
+  assert.equal(result.filled, 7);
+});

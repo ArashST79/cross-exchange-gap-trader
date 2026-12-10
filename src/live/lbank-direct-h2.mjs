@@ -79,20 +79,28 @@ export function createDirectH2({
   }
 
   function ensureSession() {
-    if (session) return connecting ?? Promise.resolve(session);
+    if (connecting) return connecting;
+    if (session) return Promise.resolve(session);
     connecting = new Promise((resolve, reject) => {
       const next = connect(`https://${authority}`, { settings: { ...CHROME_SETTINGS }, ...tlsOptions() });
+      const timeout = setTimeout(() => next.destroy(Error('direct_h2_connect_timeout')), connectTimeoutMs).unref();
       next.once('connect', () => {
+        clearTimeout(timeout);
         try { next.setLocalWindowSize(CHROME_CONNECTION_WINDOW); } catch { /* older runtime */ }
         session = next;
+        connecting = null;
         startPinger(next);
         resolve(next);
       });
-      next.once('error', () => {
+      next.once('error', error => {
+        clearTimeout(timeout);
+        reject(error);
         if (session === next) { session = null; stopPinger(); }
         connecting = null;
       });
       next.once('close', () => {
+        clearTimeout(timeout);
+        reject(Error('direct_h2_connection_closed'));
         if (session === next) { session = null; stopPinger(); connecting = null; }
       });
     });
@@ -100,9 +108,14 @@ export function createDirectH2({
   }
 
   async function post({ path, headers, body, signal, method = 'POST' }) {
+    if (signal?.aborted) throw Error('direct_h2_cancelled');
+    const requestedAt = performance.now();
+    const connectionReused = session !== null;
     const current = await ensureSession();
+    if (signal?.aborted) throw Error('direct_h2_cancelled');
     return await new Promise((resolve, reject) => {
       const started = performance.now();
+      let writeFinished, headersAt;
       let status = null;
       let encodings = {};
       let settled = false;
@@ -125,9 +138,11 @@ export function createDirectH2({
         signal.addEventListener('abort', onAbort, { once: true });
       }
       stream.on('response', responseHeaders => {
+        headersAt = performance.now();
         status = responseHeaders[':status'];
         encodings = lowerKeys(responseHeaders);
       });
+      stream.once('finish', () => { writeFinished = performance.now(); });
       const chunks = [];
       stream.on('data', chunk => chunks.push(chunk));
       stream.on('error', error => finish(error));
@@ -148,8 +163,13 @@ export function createDirectH2({
           finish(null, {
             status, body: text, protocol: 'h2',
             timing: {
-              fetch_to_headers_ms: null, // reported by the caller's marks
+              fetch_to_headers_ms: headersAt === undefined ? null : headersAt - requestedAt,
               response_body_ms: finished - started,
+              connection_wait_ms: started - requestedAt,
+              stream_to_write_finish_ms: writeFinished === undefined ? null : writeFinished - started,
+              write_finish_to_headers_ms: headersAt >= writeFinished ? headersAt - writeFinished : null,
+              headers_to_body_ms: headersAt === undefined ? null : finished - headersAt,
+              connection_reused: connectionReused,
             },
             direct_h2: true,
           });
@@ -164,6 +184,10 @@ export function createDirectH2({
 
   return {
     async warm() { await ensureSession(); },
+    async ping() {
+      const current = await ensureSession();
+      return new Promise((resolve, reject) => current.ping((error, duration) => error ? reject(error) : resolve(duration)));
+    },
     async close() {
       stopPinger();
       try { session?.close(); } catch { /* best effort */ }

@@ -13,7 +13,11 @@ const readShownMargin = String.raw`lines => {
 const readShownLeverage = String.raw`(() => {
   const buttons = [...document.querySelectorAll('button[class*="orderForm_btn-control"]')]
     .filter(button => button.offsetWidth && /^\d+X$/i.test(button.innerText.trim()));
-  return buttons.length === 1 ? Number.parseInt(buttons[0].innerText, 10) : null;
+  if (buttons.length === 1) return Number.parseInt(buttons[0].innerText, 10);
+  const values = [...document.querySelectorAll('button[class*="orderForm_leverage-bar-btn"] [class*="orderForm_leverage-bar-text"]')]
+    .filter(label => label.offsetWidth && /^\d+X$/i.test(label.innerText.trim()))
+    .map(label => Number.parseInt(label.innerText, 10));
+  return values.length > 0 && values.every(value => value === values[0]) ? values[0] : null;
 })()`;
 
 // Browser session: connect() attaches a child debugger session on the existing
@@ -56,6 +60,51 @@ export function sizeEntry({ availableMargin, leverage, price, contractSize, minQ
     ? { quantity, notional, marginBudget: budget, estimatedMargin: notional / leverage } : null;
 }
 
+export function createBitbaseRequestPriority() {
+  const backgroundReads = new Map();
+  let activeRead = null, activeOrders = 0;
+
+  async function drainBackgroundReads() {
+    if (activeRead || activeOrders || !backgroundReads.size) return;
+    const [name, task] = backgroundReads.entries().next().value;
+    activeRead = { name, startedAt: performance.now() };
+    try { task.resolve(await task.run()); }
+    catch (error) { task.reject(error); }
+    finally {
+      activeRead = null;
+      backgroundReads.delete(name);
+      void drainBackgroundReads();
+    }
+  }
+
+  function backgroundRead(name, run) {
+    const pending = backgroundReads.get(name);
+    if (pending) return pending.promise;
+    const task = { ...Promise.withResolvers(), run };
+    backgroundReads.set(name, task);
+    void drainBackgroundReads();
+    return task.promise;
+  }
+
+  function beginOrderWork() {
+    activeOrders++;
+    const inFlightAtStart = activeRead && { name: activeRead.name,
+      elapsedMs: Math.round(performance.now() - activeRead.startedAt) };
+    let released = false;
+    return {
+      snapshot: () => ({ inFlightAtStart, inFlightNow: activeRead?.name ?? null,
+        deferred: [...backgroundReads.keys()].filter(name => name !== activeRead?.name) }),
+      release() {
+        if (released) return;
+        released = true;
+        activeOrders--;
+        void drainBackgroundReads();
+      },
+    };
+  }
+  return { backgroundRead, beginOrderWork };
+}
+
 export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_PORT ?? 18800), browserSession } = {}) {
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw Error('Invalid Bitbase CDP port');
   const orderUpdates = createOrderUpdates();
@@ -65,6 +114,8 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
       await cdp.send('Network.enable', { maxPostDataSize: 4096 });
     },
   });
+
+  const { backgroundRead, beginOrderWork } = createBitbaseRequestPriority();
 
   // Read-only retry policy: a timed-out evaluation is retried ONCE after
   // re-attaching a fresh debugger session. Order submission never sets retry.
@@ -99,6 +150,8 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
   }
 
   return {
+    backgroundRead,
+    beginOrderWork,
     close: () => session.close(),
     orderUpdate: orderUpdates.get,
     async watchDepth(onDepth, onDisconnect) {
@@ -212,7 +265,10 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
         const shown = tabSymbol === order.symbol ? ${readShownLeverage} : null;
         if (lines.includes('Reconnecting...')) return skip('browser_reconnecting');
         if (!lines.includes('Position (0)')) return skip('browser_zero_positions_not_confirmed');
-        if (!lines.includes('Open Orders(0)')) return skip('browser_zero_open_orders_not_confirmed');
+        const orderCounts = lines.map(line => /^Open Orders\\s*\\(\\s*(\\d+)\\s*\\)$/i.exec(line)?.[1])
+          .filter(count => count !== undefined);
+        if (!orderCounts.length || orderCounts.some(count => Number(count) !== 0))
+          return skip('browser_zero_open_orders_not_confirmed');
         if (tabSymbol === order.symbol && shown === null) return skip('browser_leverage_unavailable');
         if (tabSymbol === order.symbol && shown !== leverage) return skip('browser_leverage_mismatch');
         if (!Number.isFinite(available)) return skip('browser_wallet_margin_unavailable_or_stale');
@@ -230,6 +286,12 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
           if (typeof message === 'string' &&
               message.trim() === 'Exceeds the maximum amount under this leverage ratio') {
             return skip('venue_leverage_limit');
+          }
+          if (typeof message === 'string' && [
+            'The current user triggers risk control, and your operation has been temporarily banned',
+            '当前账户存在风险，已被禁止交易，如有疑问请联系客服',
+          ].includes(message.trim())) {
+            return skip('venue_risk_control');
           }
           const summary = [code, message].filter(value =>
             typeof value === 'string' || typeof value === 'number').join(' ').slice(0, 160);

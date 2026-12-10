@@ -49,6 +49,7 @@ export function bitbaseJournal(events) {
     } else if (event.event === 'entry_cancel_unconfirmed') {
       current.cancelError = event.reason;
     } else if (event.event === 'entry_terminal') {
+      current.fillVerificationSource = event.source;
       current.filled = event.filled;
       current.fillPrice = event.filled > 0 ? event.fillPrice : null;
       current.venueCreatedAt = event.createdAt;
@@ -68,6 +69,7 @@ export function bitbaseJournal(events) {
       current.reason = event.reason;
     } else if (event.event === 'trade_terminal') {
       current.reason = event.reason;
+      current.closeWire = event.closeWire;
       if (event.reason === 'manual_close' || current.filled > 0) {
         current.status = 'Closed';
         current.closeReason = event.reason;
@@ -126,9 +128,11 @@ export function executionSnapshot({ orders, candidates, symbols, tradingSymbols 
         ? row.fillObservedAt - row.dispatchAt : null,
       cancelAudit: row.cancelAckAt ? 'Cancel acknowledged' : row.cancelError ? 'Cancel unconfirmed · ' + row.cancelError :
         row.cancelAt ? 'Cancel requested' : '—',
-      entryWire: row.wire && { transportToFetchMs: row.wire.transportToRequestObservedMs,
+      entryWire: row.wire?.direct ? row.wire : row.wire && { transportToFetchMs: row.wire.transportToRequestObservedMs,
         browserRequestToSendMs: row.wire.requestToHttpSendMs, sendToHeadersMs: row.wire.httpSendEndToFirstHeaderMs,
         headersToAckMs: row.wire.headersObservedToAckMs, requestToHeadersMs: row.wire.requestToHeadersMs },
+      closeHttpMs: row.closeWire?.responseBodyMs,
+      fillVerificationSource: row.fillVerificationSource,
       entryRevalidation: row.touch > 0 ? { gapBps: row.gapBps, retainedGapBps: row.retainedGapBps,
         offsetBps: row.offsetBps } : null,
       plannedHoldMs: row.plannedHoldMs, exitPolicy: row.exitPolicy, closeReason: row.closeReason,

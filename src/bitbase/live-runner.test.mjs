@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBitbaseLive } from './live-runner.mjs';
 
-async function fixture(t, { loseAck = false, majorCycle = null, referenceBid = 101 } = {}) {
+async function fixture(t, { loseAck = false, riskControl = false, majorCycle = null, referenceBid = 101 } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'bitbase-live-'));
   if (majorCycle) await writeFile(join(directory, 'live-orders.jsonl'),
     JSON.stringify({ seq: 1, event: 'trade_terminal', majorCycle }) + '\n');
@@ -18,13 +18,14 @@ async function fixture(t, { loseAck = false, majorCycle = null, referenceBid = 1
       assert.equal(request.symbol, 'eth_usdt');
       sent++;
       if (loseAck) throw Error('Order acknowledgement lost');
+      if (riskControl) { request.recordSkip('venue_risk_control'); return null; }
       open = true;
       orders = request.timeInForce === 'GTC' ? 1 : 0;
       return '27';
     },
     orderDetail: async () => {
       assert.equal(orders, 0, 'resting orders must be canceled before the first status lookup');
-      return { orderId: '27', state: 'CANCELED', quantity: 2, filled: 1, fillPrice: 100 };
+      return { orderId: '27', state: 'PARTIALLY_CANCELED', quantity: 2, filled: 1, fillPrice: 100 };
     },
     cancel: async () => { cancels++; orders = 0; },
     closePosition: async request => {
@@ -55,6 +56,18 @@ test('IOC verifies a partial fill without a timed cancel and closes the verified
   assert.equal(f.closedAt() - f.entry.at, 1000);
   assert.match(await f.journal(), /"policy":"Timed market close","plannedHoldMs":1000/);
   assert.match(await f.journal(), /"event":"trade_terminal"/);
+});
+
+test('a definite risk-control rejection stops cleanly and leaves no unresolved entry', async t => {
+  const f = await fixture(t, { riskControl: true });
+  await f.runner.candidate(f.entry);
+  await f.runner.candidate(f.entry);
+  assert.equal(f.stats().sent, 1);
+  assert.equal(f.runner.state.status, 'off');
+  assert.equal(f.runner.state.lastReason, 'venue_risk_control');
+  assert.match(await f.journal(), /"event":"trade_terminal","reason":"venue_risk_control"/);
+  await f.runner.start();
+  assert.equal(f.runner.state.status, 'live');
 });
 
 test('lost acknowledgement halts, never resubmits and blocks restart', async t => {

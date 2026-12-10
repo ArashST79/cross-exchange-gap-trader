@@ -12,6 +12,8 @@ export async function reconcileLimitEntry(adapter, { symbol, orderId, quantity, 
         row.filled < 0 || row.filled > quantity)
       throw Error('Inconsistent Bitbase fill quantity');
     if (row.state === 'FILLED' && row.filled === quantity) return true;
+    if (row.state === 'PARTIALLY_CANCELED' || row.state === 'PARTIALLY_CANCELLED')
+      return row.filled > 0 && row.filled < quantity;
     return canceledStates.has(row.state);
   }
   const terminal = row => closed(row) && (row.filled === 0 || row.fillPrice > 0);
@@ -26,7 +28,7 @@ export async function reconcileLimitEntry(adapter, { symbol, orderId, quantity, 
     await journal({ event: 'entry_cancel_request', symbol, orderId });
     const cancellation = (async () => {
       try {
-        await adapter.cancel(orderId);
+        await adapter.cancel(orderId, symbol);
         await journal({ event: 'entry_cancel_ack', symbol, orderId });
       } catch (error) {
         await journal({ event: 'entry_cancel_unconfirmed', symbol, orderId, reason: error.message });
@@ -40,6 +42,14 @@ export async function reconcileLimitEntry(adapter, { symbol, orderId, quantity, 
   if (!nativeIoc && (!initialUpdate || !closed(initialUpdate))) await requestCancel();
 
   let lookup, positionLookup, historyLookup, checkedPositionVersion;
+  async function raceWithPrivateUpdate(promises, version) {
+    if (!adapter.waitForOrderUpdate) return Promise.race(promises);
+    const controller = new AbortController();
+    const update = adapter.waitForOrderUpdate(symbol, orderId, version, controller.signal)
+      .then(row => row ? { row } : null);
+    try { return await Promise.race([...promises, update]); }
+    finally { controller.abort(); }
+  }
   const deadline = clock() + 45_000;
   for (let attempt = 0; attempt < 180 && clock() < deadline; attempt++) {
     const update = adapter.orderUpdate?.(symbol, orderId);
@@ -67,13 +77,16 @@ export async function reconcileLimitEntry(adapter, { symbol, orderId, quantity, 
       historyLookup = pending;
       pending.then(() => { if (historyLookup === pending) historyLookup = null; });
     }
-    const result = await Promise.race([lookup, ...(positionLookup ? [positionLookup] : []),
-      ...(historyLookup ? [historyLookup] : []), sleep(500).then(() => null)]);
+    const result = await raceWithPrivateUpdate([lookup, ...(positionLookup ? [positionLookup] : []),
+      ...(historyLookup ? [historyLookup] : []), sleep(500).then(() => null)], update?.version);
     if (result?.row && terminal(result.row)) return { ...result.row, source: result.row.source ?? 'order_detail' };
     if (nativeIoc && !cancelRequested && clock() >= cancelAt &&
         ['NEW', 'OPEN', 'PARTIALLY_FILLED'].includes(result?.row?.state)) await requestCancel();
     if (positionLookup && result && !result.row && !result.error) positionLookup = null;
-    if (result) await sleep(250);
+    if (result) {
+      const next = await raceWithPrivateUpdate([sleep(250).then(() => null)], result.row?.version ?? update?.version);
+      if (next?.row && terminal(next.row)) return { ...next.row, source: next.row.source ?? 'private_websocket' };
+    }
   }
   throw Error('Bitbase entry outcome unresolved');
 }

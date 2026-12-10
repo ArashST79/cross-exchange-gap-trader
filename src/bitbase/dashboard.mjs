@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { createResearchRecorder } from '../research/recorder.mjs';
 import { mkdir, readFile, stat } from 'node:fs/promises';
 import { createBitbaseAdapter } from './adapter.mjs';
+import { createDirectBitbaseAdapter } from './direct-adapter.mjs';
 import { entryMarginPlan, entryMarginPolicy } from '../live/entry-margin.mjs';
 import { startBitbasePaper } from './paper-runner.mjs';
 import { createBitbaseLive } from './live-runner.mjs';
@@ -27,7 +28,11 @@ let saving = false;
 const port = Number(process.argv[2] ?? 8794);
 if (!Number.isSafeInteger(port) || port < 1024 || port > 65535) throw Error('Invalid dashboard port');
 const instance = randomUUID();
-const adapter = createBitbaseAdapter();
+const adapter = process.env.BITBASE_SESSION_FILE
+  ? await createDirectBitbaseAdapter({ sessionFile: process.env.BITBASE_SESSION_FILE })
+  : createBitbaseAdapter();
+const transportMode = adapter.transportMode ?? 'chrome';
+adapter.startOrderUpdates?.();
 const viewRoot = new URL('../dashboard/', import.meta.url);
 const template = await readFile(new URL('dashboard.html', viewRoot), 'utf8');
 const html = template.replace('<body>', '<body data-trading-venue="Bitbase">')
@@ -80,7 +85,7 @@ let restarting = false;
 let restartError;
 
 function accountStatus() {
-  if (!pending) pending = adapter.status().then(value => {
+  if (!pending) pending = adapter.backgroundRead('account_status', () => adapter.status()).then(value => {
     paper.setAccount(value);
     latestAccount = { ...value, observedAt: Date.now() };
     return value;
@@ -94,28 +99,32 @@ setInterval(refreshAccount, 5000).unref();
 function runnerStatus() {
   const status = live.state.status;
   return {
-    instance,
-    canRestartProject: ['off', 'live'].includes(status) && !restarting && !saving,
+    instance, transportMode, orderStream: adapter.orderStreamStatus,
+    canRestartProject: (status === 'off' || status === 'live' || (status === 'halted' && !live.state.busy)) &&
+      !restarting && !saving,
     canStart: status === 'off' && !restarting, canStop: ['live', 'starting'].includes(status) && !restarting,
     canChangeControls: ['off', 'live'].includes(status) && !restarting && !saving,
     canSetHours: false,
     gapThreshold: paper.state.thresholdBps, entryPriceWeight: weight, entrySchedule: { active: true, nextAt: null, overridden: false },
-    status: restartError ?? (restarting ? 'Restart queued. Waiting for a flat account.' :
+    status: restartError ?? (restarting ? (live.state.busy ? 'Restart queued. Waiting for trade handling to finish.' :
+      'Restarting Bitbase…') :
       status === 'halted' ? 'Live runner halted · ' + live.state.lastReason :
       status === 'live' ? (live.state.busy ? 'Live runner managing a trade' : 'Live runner active') :
+      live.state.lastReason === 'venue_risk_control' ? 'Stopped · Bitbase rejected the last entry under risk control' :
       status === 'starting' ? 'Live runner starting' : 'Live runner stopped'),
   };
 }
 
 async function restartWhenFlat({ project = false, resumeLive = true } = {}) {
   try {
-    if (resumeLive) {
+    if (resumeLive || live.state.status === 'halted') {
       await live.stop({ flatten: false });
       while (live.state.busy || live.state.status === 'stopping') await delay(250);
       if (live.state.status !== 'off') throw Error('Bitbase halted while draining. Check the account before restarting.');
     }
-    if (project) await replaceDashboard(resumeLive);
-    else await live.start();
+    const mayResume = resumeLive && live.state.lastReason !== 'venue_risk_control';
+    if (project) await replaceDashboard(mayResume);
+    else if (mayResume) await live.start();
   } catch (error) { restartError = error.message; }
   finally { restarting = false; }
 }
@@ -258,11 +267,12 @@ const server = createServer(async (request, response) => {
     response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
       .end(JSON.stringify({ account, marginPolicy: entryMarginPolicy,
         marginPlan: entryMarginPlan(account.availableMargin), paper: paper.state, live: live.state,
-        status: known ? 'Bitbase tab connected' : 'Account data unavailable' }));
+        transportMode, status: known ? (transportMode === 'chrome' ? 'Bitbase tab connected' : 'Bitbase direct session connected')
+          : 'Account data unavailable' }));
   } catch {
     response.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
       .end(JSON.stringify({ marginPolicy: entryMarginPolicy, paper: paper.state, live: live.state,
-        status: 'Cannot read the signed-in Bitbase tab' }));
+        transportMode, status: transportMode === 'chrome' ? 'Cannot read the signed-in Bitbase tab' : 'Cannot read the Bitbase direct session' }));
   }
 });
 server.listen(port, '127.0.0.1', () => {

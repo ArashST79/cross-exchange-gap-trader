@@ -13,6 +13,14 @@ Raw endpoint/payload notes: [bitbase-api-map.sanitized.json](bitbase-api-map.san
 
 ## 1. How Bitbase communication works
 
+### Direct dashboard mode
+
+While signed in on the Bitbase futures tab, run `node scripts/bitbase-capture-session.mjs <private-session-file>` once. The script verifies the browser-issued bearer session by reading the same account from Node over HTTP/2. It writes the credential outside version control when given a private path and never prints the credential. Use an absolute path in `BITBASE_SESSION_FILE`, then launch `node src/bitbase/dashboard.mjs`. A running direct dashboard uses separate HTTP/2 connections for reads and writes. Its private order WebSocket can wake fill reconciliation while a REST lookup is pending. REST remains available during reconnects. With no `BITBASE_SESSION_FILE`, the dashboard uses the existing Chrome transport.
+
+The file is tied to the captured account. When credentials expire or you change accounts, stop the runner and capture a new file from the intended signed-in session before restarting. A failed or ambiguous order response is never retried as a second order.
+
+`node scripts/bitbase-latency-probe.mjs <location>` measures the HTTP/2 connection and peer round trip. An optional private session-file argument also times authenticated account reads on that host. The probe submits no orders. `node scripts/bitbase-ioc-replay.mjs journals/bitbase 6` compares the latest unfilled IOC orders with recorded Bitbase quotes and checks what could have crossed the limit 25, 50, or 100 ms earlier. It reports quote coverage and cannot establish fills from public quotes.
+
 The web app is a Next.js bundle on `www.bitbase.com`. It talks to its own same-origin REST API under `/fapi/...` and to a public/private WebSocket.
 
 - **Transport [observed]:** plain `fetch`/XHR from the page to `https://www.bitbase.com/fapi/...`. No per-request signature, no HMAC, no timestamp-based signing. The LBank `ex-signature` model does not exist here.

@@ -436,7 +436,14 @@ function details(row) {
       ['Reported close commission',format(costs.closeCommissionUsdt ?? row.closeFee,' USDT',4)],
     ]],
     ['Execution evidence', [
-      ...(row.entryWire ? [
+      ...(row.entryWire?.direct ? [
+        ['Entry transport', 'Direct ' + (row.entryWire.protocol ?? 'HTTP/2')],
+        ['Wait for HTTP/2 connection', format(row.entryWire.connectionWaitMs,' ms',2)],
+        ['Node stream → write finished', format(row.entryWire.streamToWriteFinishMs,' ms',2)],
+        ['Node write finished → first headers', format(row.entryWire.writeFinishToHeadersMs,' ms',2)],
+        ['First headers → response body complete', format(row.entryWire.headersToBodyMs,' ms',2)],
+        ['Fill status source', row.fillVerificationSource ? reason(row.fillVerificationSource) : '—'],
+      ] : row.entryWire ? [
         ['Dispatch → browser transport', format(row.entryWire.dispatchToTransportMs,' ms',2)],
         ['Durable write before send', format(row.entryWire.preSendJournalMs,' ms',2)],
         ['Dispatch → HTTP send (estimate)', format(row.entryWire.dispatchToSendMs,' ms',2)],
