@@ -15,6 +15,7 @@ const { exitPolicy } = kharaki;
 export function createWeexLive(adapter, quote, { directory = 'journals/weex', clock = now, sleep = wait,
   random = Math.random } = {}) {
   const levCache = new Map();
+  const leverageRequests = new Map();
   const rulesCache = new Map();
   let balance = NaN, balanceTimer = null;
   const state = { status: 'off', orderId: null, lastReason: null, busy: false, preset: kharaki.name, exitPolicy,
@@ -86,15 +87,25 @@ export function createWeexLive(adapter, quote, { directory = 'journals/weex', cl
         makerFeeRate: row.makerFeeRate, tick: row.tick });
     }
     const entries = [...rulesCache.values()].slice(0, 600);
-    for (let index = 0; index < entries.length; index += 6) {
-      await Promise.all(entries.slice(index, index + 6).map(row => {
-        if (levCache.has(row.symbol)) return null;
-        const leverage = Math.min(50, row.maxLeverage ?? 50);
-        levCache.set(row.symbol, leverage);
-        return adapter.adjustLeverage({ symbol: row.symbol, leverage }).catch(() => levCache.delete(row.symbol));
-      }));
-      if (draining) break;
+    for (const row of entries) {
+      if (draining || !accountFresh(state.lastAccountAt,clock())) break;
+      if (levCache.has(row.symbol)) continue;
+      await verifiedLeverage(row.symbol,Math.min(50,row.maxLeverage??50)).catch(() => {});
+      if (!draining) await sleep(200);
     }
+  }
+
+  async function verifiedLeverage(symbol, leverage) {
+    if (levCache.get(symbol) === leverage) return leverage;
+    if (leverageRequests.has(symbol)) {
+      await leverageRequests.get(symbol);
+      if (levCache.get(symbol) === leverage) return leverage;
+    }
+    const work=adapter.adjustLeverage({symbol,leverage}).then(result=>{
+      if(result!=='verified')throw Error('WEEX leverage was not confirmed');
+      levCache.set(symbol,leverage);return leverage;
+    }).finally(()=>leverageRequests.delete(symbol));
+    leverageRequests.set(symbol,work);return work;
   }
 
   async function flat(timeoutMs = 20_000) {
@@ -163,16 +174,16 @@ export function createWeexLive(adapter, quote, { directory = 'journals/weex', cl
       // Leverage must be set on the contract first; Weex sizes the order by the
       // account setting, so an unset contract oversizes the margin.
       const wanted = Math.min(entry.leverage ?? 20, rules.maxLeverage ?? entry.leverage ?? 20);
-      // Priming normally has this already; only block when it does not.
-      let leverage = levCache.get(symbol);
-      if (!leverage) {
-        leverage = wanted;
-        levCache.set(symbol, leverage);
-        adapter.adjustLeverage({ symbol, leverage: wanted }).catch(() => {});
+      let leverage;
+      try { leverage=await verifiedLeverage(symbol,wanted); }
+      catch(error) {
+        state.lastReason='leverage_confirmation_failed';
+        await append({event:'entry_skipped',symbol,reason:state.lastReason});
+        return;
       }
       marks.rules = clock();
       const account = Number.isFinite(balance) ? { availableMargin: balance } : await adapter.status();
-      const size = await sizeFor(entry, rules, account);
+      const size = await sizeFor({...entry,leverage}, rules, account);
       if (!size) { state.lastReason = 'size_unavailable'; return; }
       if (!accountFresh(state.lastAccountAt,clock())) { state.lastReason = 'account_data_stale'; return; }
 
@@ -192,7 +203,7 @@ export function createWeexLive(adapter, quote, { directory = 'journals/weex', cl
       // One halving retry when the venue says the margin does not cover it.
       if (placed.skipped && /margin/i.test(placed.skipped)) {
         const smaller = Number((size.quantity / 2).toFixed(10));
-        if (smaller * rules.price >= (rules.minNotional ?? 0)) {
+        if (smaller * rules.price >= (rules.minNotional ?? 0) && accountFresh(state.lastAccountAt,clock())) {
           await append({ event: 'entry_resize', symbol, from: size.quantity, to: smaller, reason: placed.skipped });
           size.quantity = smaller;
           placed = await adapter.marketEntry({ symbol, side: entry.side, size: smaller, leverage });

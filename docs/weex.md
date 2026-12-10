@@ -143,6 +143,12 @@ threshold is carried over from Bitbase and is almost certainly too high here.
 
 ## Known gaps
 
+- Entry sizing uses the leverage confirmed by WEEX, capped by the contract's
+  leverage tier. A requested 50x does not mean every contract permits 50x.
+  Unconfirmed leverage updates skip the entry instead of being cached as ready.
+  Background leverage preparation is sequential and pauses when account data is
+  stale; it does not send a six-request burst.
+
 - "Live runner" describes its armed state, not a guarantee that the private API
   is healthy. The updated runner blocks new entries after 15 seconds without a
   successful account refresh and the dashboard labels that pause explicitly.

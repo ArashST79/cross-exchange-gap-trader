@@ -102,6 +102,7 @@ export async function createWeexDashboard({ port = Number(process.env.WEEX_DASHB
       status:restarting ? 'Restart queued. Waiting for a flat account.' : !state.ready ? 'Connecting to WEEX · ' + (state.error ?? 'loading feeds') :
         live.state.status === 'halted' ? 'Live runner halted · ' + live.state.lastReason :
         active&&!accountHealthy ? 'Live runner armed · new entries paused: WEEX account data stale' :
+        active&&!live.state.busy&&live.state.lastReason==='leverage_confirmation_failed' ? 'Live runner armed · last entry skipped: WEEX leverage not confirmed' :
         active ? live.state.busy ? 'Live runner managing a trade' : 'Live runner active · timed market close · 1–2 seconds' :
         live.state.status === 'off' ? 'Live runner stopped'+(!accountHealthy?' · WEEX private account connection unavailable':'') : 'Live runner ' + live.state.status };
   }
