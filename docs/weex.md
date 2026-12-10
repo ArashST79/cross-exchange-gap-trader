@@ -143,6 +143,15 @@ threshold is carried over from Bitbase and is almost certainly too high here.
 
 ## Known gaps
 
+- "Live runner" describes its armed state, not a guarantee that the private API
+  is healthy. The updated runner blocks new entries after 15 seconds without a
+  successful account refresh and the dashboard labels that pause explicitly.
+  Existing exits continue to be managed. A browser preflight returning HTTP 521
+  with `PreflightMissingAllowOriginHeader` means private requests cannot complete;
+  price books alone do not prove account/order connectivity. This can affect the
+  website's own private requests as well. Do not disable browser CORS/security to
+  hide the error or treat a cached balance as a fresh account check.
+
 - Their edge fails CORS preflight in bursts (`OPTIONS` → 521, no `max-age`), which
   shows up as `Failed to fetch`. Transient errors are retried three times and no longer
   halt the runner.

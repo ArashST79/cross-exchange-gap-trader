@@ -28,10 +28,17 @@ function fixture(t, { balance = 100, riskAt = null, fillPrice = 100 } = {}) {
   const live = createWeexLive(adapter, {}, { directory, clock: () => clockMs,
     sleep: async ms => { clockMs += ms; }, random: () => 0.5 });
   t.after(async () => { await live.stop(); });
-  return { live, placed };
+  return { live, placed, advance: ms => { clockMs += ms; } };
 }
 
 const entry = { symbol: 'take_usdt', side: 'long', leverage: 50, size: 1 };
+
+test('an armed runner refuses new entries when cached private account data is stale', async t => {
+  const f=fixture(t);await f.live.start();f.advance(15001);
+  await f.live.candidate(entry);
+  assert.equal(f.placed.length,0);assert.equal(f.live.state.lastReason,'account_data_stale');
+  assert.equal(f.live.state.status,'live');assert.equal(f.live.state.busy,false);
+});
 
 test('starts only from a flat account and takes a signal', async t => {
   const f = fixture(t);

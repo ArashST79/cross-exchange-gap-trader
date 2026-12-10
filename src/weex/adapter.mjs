@@ -75,7 +75,7 @@ export function createWeexAdapter({ port = Number(process.env.WEEX_CDP_PORT ?? 1
   }
 
   // Harvest headers from the page's own traffic after one reload.
-  async function attest() {
+  async function attest(attempt = 0) {
     if (attestation) return attestation;
     await ensure();
     await send('Network.enable');

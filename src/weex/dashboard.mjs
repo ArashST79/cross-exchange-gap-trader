@@ -15,6 +15,7 @@ import { readJournal } from '../live/journal.mjs';
 import { readJumpThreshold, validJumpThreshold, jumpThresholdFile } from '../live/confirmed-jump-signals.mjs';
 import { saveSchedule } from '../live/random-schedule.mjs';
 import { PriceWindows } from '../live/price-window.mjs';
+import { accountFresh } from './account-health.mjs';
 
 export function weexOrders(events) {
   let timing, intent;
@@ -50,13 +51,16 @@ export async function createWeexDashboard({ port = Number(process.env.WEEX_DASHB
   ].map(async ([path,file,type]) => [path, { type, body: await readFile(new URL(file,viewRoot)) }])));
   const live = liveFactory(adapter, {}, { directory });
   const priceWindows = new PriceWindows(join(directory,'price-windows'),{maxRows:2000,maxCaptures:32,afterMs:1500});
-  const state = { feed: null, paper: null, error: null, account: null, candidates: [], ready: false };
+  const state = { feed: null, paper: null, error: null, accountError:null, account: null, candidates: [], ready: false };
   let wanted = false, closing = false, restarting = false, saving = false, accountTimer;
   let journalSnapshot;
   const accountStatus = async () => {
-    const next = await adapter.status();
-    state.account = { ...next, observedAt: Date.now() };
-    return next;
+    try {
+      const next = await adapter.status();
+      if(!Number.isFinite(next.availableMargin))throw Error('WEEX account balance unavailable');
+      state.account = { ...next, observedAt: Date.now() };state.accountError=null;
+      return next;
+    }catch(error){state.accountError=error.message;throw error;}
   };
   async function boot() {
     await adapter.attestation();
@@ -72,7 +76,7 @@ export async function createWeexDashboard({ port = Number(process.env.WEEX_DASHB
     await state.paper.start();
     await accountStatus();
     state.ready = true; state.error = null;
-    accountTimer = setInterval(() => { if (!closing) void accountStatus().catch(error => { state.error = error.message; }); },6000);
+    accountTimer = setInterval(() => { if (!closing) void accountStatus().catch(() => {}); },6000);
     accountTimer.unref();
   }
   const bootWork = autoBoot ? (async () => {
@@ -88,15 +92,18 @@ export async function createWeexDashboard({ port = Number(process.env.WEEX_DASHB
   })() : Promise.resolve();
   function runnerStatus() {
     const active = live.state.status === 'live';
-    return { instance,venue:'WEEX', canStart:state.ready && !restarting && live.state.status === 'off',
+    const accountHealthy=accountFresh(state.account?.observedAt)&&(!active||accountFresh(live.state.lastAccountAt??state.account?.observedAt));
+    return { instance,venue:'WEEX',accountHealthy,accountError:state.accountError??live.state.accountError,
+      canStart:state.ready && accountHealthy && !restarting && live.state.status === 'off',
       canStop:!restarting && ['live','starting'].includes(live.state.status),
       canRestartProject:!restarting && !saving,canChangeControls:state.ready && !restarting && !saving,
       canSetHours:false,canSetEntryPriceWeight:false,entryPriceWeight:null,gapThreshold:state.paper?.state.thresholdBps ?? 100,
       entrySchedule:{active:true,alwaysActive:true,timeZone:'Asia/Tokyo'}, researchUpload:null,
       status:restarting ? 'Restart queued. Waiting for a flat account.' : !state.ready ? 'Connecting to WEEX · ' + (state.error ?? 'loading feeds') :
         live.state.status === 'halted' ? 'Live runner halted · ' + live.state.lastReason :
+        active&&!accountHealthy ? 'Live runner armed · new entries paused: WEEX account data stale' :
         active ? live.state.busy ? 'Live runner managing a trade' : 'Live runner active · timed market close · 1–2 seconds' :
-        live.state.status === 'off' ? 'Live runner stopped' : 'Live runner ' + live.state.status };
+        live.state.status === 'off' ? 'Live runner stopped'+(!accountHealthy?' · WEEX private account connection unavailable':'') : 'Live runner ' + live.state.status };
   }
   async function orders() {
     const path=join(directory,'live-orders.jsonl'),info=await stat(path).catch(() => null);
@@ -134,7 +141,8 @@ export async function createWeexDashboard({ port = Number(process.env.WEEX_DASHB
         venue:'weex',live:live.state.status,reason:live.state.lastReason,busy:live.state.busy,
         balance:state.account?.availableMargin??null,positions:state.account?.positions??null,
         weexBooks:p.weexBookPairs??0,binanceBooks:p.binanceBookPairs??0,pairs:p.pairs??0,
-        evaluated:p.evaluated??0,candidates:p.candidates??0,thresholdBps:p.thresholdBps??100,error:state.error,recent:state.candidates.slice(0,8)});}
+        evaluated:p.evaluated??0,candidates:p.candidates??0,thresholdBps:p.thresholdBps??100,error:state.accountError??state.error,
+        accountLastSuccessAt:state.account?.observedAt??null,recent:state.candidates.slice(0,8)});}
       if(path==='/api/snapshot'&&request.method==='GET'){
         const p=state.paper?.state??{};
         const result=executionSnapshot({venue:'WEEX',session:'weex',orders:await orders(),candidates:state.candidates,

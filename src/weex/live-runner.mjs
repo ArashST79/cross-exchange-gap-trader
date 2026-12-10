@@ -5,6 +5,7 @@ import { DurableJournal, readJournal } from '../live/journal.mjs';
 import { acquireLock } from '../live/lock.mjs';
 import { entryMarginPolicy } from '../bitbase/entry-sizing.mjs';
 import { kharaki } from '../bitbase/kharaki.mjs';
+import { accountFresh } from './account-health.mjs';
 
 // Weex runs the same gap strategy as Bitbase, but every guard reads JSON state
 // instead of page text, so there is no counterpart to the flat-text races.
@@ -16,7 +17,8 @@ export function createWeexLive(adapter, quote, { directory = 'journals/weex', cl
   const levCache = new Map();
   const rulesCache = new Map();
   let balance = NaN, balanceTimer = null;
-  const state = { status: 'off', orderId: null, lastReason: null, busy: false, preset: kharaki.name, exitPolicy };
+  const state = { status: 'off', orderId: null, lastReason: null, busy: false, preset: kharaki.name, exitPolicy,
+    lastAccountAt: null, accountError: null };
   const path = join(directory, 'live-orders.jsonl');
   let lock, journal, draining = false, flattenOnDrain = false;
 
@@ -52,10 +54,14 @@ export function createWeexLive(adapter, quote, { directory = 'journals/weex', cl
       state.status = 'live';
       state.lastReason = null;
       balance = account.availableMargin;
+      state.lastAccountAt = clock(); state.accountError = null;
       // Refresh the balance off the entry path, and prime contract rules plus
       // leverage so an entry costs one order call instead of four.
       balanceTimer = setInterval(() => {
-        adapter.status().then(next => { balance = next.availableMargin; }).catch(() => {});
+        adapter.status().then(next => {
+          if (!(Number.isFinite(next.availableMargin) && next.availableMargin > 0)) throw Error('WEEX available margin unavailable');
+          balance = next.availableMargin; state.lastAccountAt = clock(); state.accountError = null;
+        }).catch(error => { state.accountError = error.message; });
       }, 2000);
       balanceTimer.unref?.();
       prime().catch(() => {});
@@ -141,6 +147,7 @@ export function createWeexLive(adapter, quote, { directory = 'journals/weex', cl
   // Called by the shared paper runner for every signal, exactly like Bitbase.
   async function candidate(entry) {
     if (entry.source === 'scheduled' || state.status !== 'live' || state.busy || draining || !entry.size) return;
+    if (!accountFresh(state.lastAccountAt,clock())) { state.lastReason = 'account_data_stale'; return; }
     state.busy = true;
     const intentWritten = true;
     const marks = { start: clock() };
@@ -167,6 +174,7 @@ export function createWeexLive(adapter, quote, { directory = 'journals/weex', cl
       const account = Number.isFinite(balance) ? { availableMargin: balance } : await adapter.status();
       const size = await sizeFor(entry, rules, account);
       if (!size) { state.lastReason = 'size_unavailable'; return; }
+      if (!accountFresh(state.lastAccountAt,clock())) { state.lastReason = 'account_data_stale'; return; }
 
       marks.sized = clock();
       await append({ event: 'entry_intent', symbol, side: entry.side, price: rules.price, quantity: size.quantity,
@@ -175,6 +183,11 @@ export function createWeexLive(adapter, quote, { directory = 'journals/weex', cl
         touch: entry.touch ?? null, timeInForce: 'market', preset: state.preset,
         marginBudget: size.notional / leverage, estimatedMargin: size.notional / leverage });
       marks.appended = clock();
+      if (!accountFresh(state.lastAccountAt,clock())) {
+        state.lastReason = 'account_data_stale';
+        await append({event:'trade_terminal',reason:state.lastReason});
+        return;
+      }
       let placed = await adapter.marketEntry({ symbol, side: entry.side, size: size.quantity, leverage });
       // One halving retry when the venue says the margin does not cover it.
       if (placed.skipped && /margin/i.test(placed.skipped)) {

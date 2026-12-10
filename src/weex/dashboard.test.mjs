@@ -51,6 +51,13 @@ test('shared WEEX dashboard serves identical assets and controls its own runner 
   assert.equal(calls.length,0);
   assert.equal((await post('start-live')).status,200);assert.deepEqual(calls,['start']);
   let runner=await(await fetch(origin+'/api/weex-runner')).json();assert.equal(runner.canStop,true);assert.equal(runner.canSetEntryPriceWeight,false);
+  const freshAt=dashboard.state.account.observedAt;
+  dashboard.state.account.observedAt=Date.now()-16000;
+  runner=await(await fetch(origin+'/api/weex-runner')).json();
+  assert.equal(runner.accountHealthy,false);assert.ok(runner.status.includes('new entries paused'));
+  assert.equal(runner.canStop,true);
+  dashboard.state.account.observedAt=freshAt;
+  runner=await(await fetch(origin+'/api/weex-runner')).json();assert.equal(runner.accountHealthy,true);
   assert.equal((await post('set-gap',{'X-LBank-Gap-Bps':'125'})).status,200);assert.equal(paper.state.thresholdBps,125);
   assert.equal((await post('set-gap',{'X-LBank-Gap-Bps':'-1'})).status,400);assert.equal(paper.state.thresholdBps,125);
   assert.equal((await post('set-entry-price-weight')).status,400);
