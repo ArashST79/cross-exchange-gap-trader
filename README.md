@@ -2,6 +2,8 @@
 
 Node.js strategy runners and local dashboards for Binance → LBank and Binance → Bitbase, with separate Bitunix tooling and historical LBank cycle research.
 
+This is the **base trading script**: one bot VPS (or your own machine), one Chrome session, one LBank account, started and stopped by hand. For the automation layer that provisions and retires fleets of such bot VPSes — controller, Kamatera API, mailbox pool, profit-target halts — see [fleet/README.md](fleet/README.md).
+
 The live gap runners evaluate the first qualifying Binance move and send a price-capped IOC order when the execution venue still offers sufficient edge. See the [current strategy and risk rules](docs/live-strategy.md) for entry sizing, exit policies, BTC/ETH/SOL scheduling and the order timeline.
 
 ## Quick start on Windows
@@ -79,7 +81,6 @@ This is a historical snapshot, not a live feed or complete exchange history. Fil
 | [Findings and research backlog](docs/findings-and-research.md) | Measured book cadence and pauses, interpretation limits, strategy rationale, unresolved matching-clock hypothesis and prioritized experiments |
 | [LBank adapter](docs/lbank.md) | Public paper simulator and older guarded live micro-test |
 | [Bitbase adapter](docs/bitbase.md) | Browser transport, verified order semantics, LBank comparison, read-only probe and open questions |
-| [Bitbase adapter](docs/bitbase.md) | Browser transport, verified order semantics, LBank comparison, probe and open questions |
 | [Bitunix strategy](docs/strategy.md) | Existing Bitunix gap execution, scheduled entries and accounting |
 | [Setup](docs/setup.md) | Node, browser transport and optional OpenClaw/DeepSeek setup |
 | [Adapters](docs/adapters.md) | Feed/broker contracts and extending the framework |

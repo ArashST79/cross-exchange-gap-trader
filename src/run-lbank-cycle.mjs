@@ -123,6 +123,11 @@ let exposureUnknown = false;
 let strategyRef = null;
 let fillRow = null, flatRow = null;
 let balance = null;
+// Profit-target drain: when the balance has grown this much above the session's
+// starting balance, block new entries and let the verified-flat drain path close
+// the run. 0 disables it. Never used to kill the process directly.
+const profitTargetUsdt = Number(process.env.LBANK_PROFIT_TARGET_USDT ?? 0);
+let startingBalance = null;
 let rotationPending = false;
 let majorEntryCycle;
 const conservativeSizing = new Set();
@@ -225,6 +230,14 @@ async function tap(row) {
     haltToken++;
     console.error('trade_completed count=' + completedTrades + ' event=' + row.event);
     await refreshMargin('confirmed_close');
+    // The next refresh carries the post-close balance; evaluate the target on it.
+    if (profitTargetUsdt > 0 && startingBalance !== null && Number.isFinite(balance) &&
+        balance - startingBalance >= profitTargetUsdt && !operatorDrain) {
+      operatorDrain = true;
+      await durable.append({ event: 'profit_target_reached', startingBalance, balance,
+        profitUsdt: +(balance - startingBalance).toFixed(2), profitTargetUsdt });
+      console.error('profit_target_reached: draining; closing and verifying before exit');
+    }
   }
   if (row.event === 'flat_after_unfilled_entry') {
     haltToken++;
@@ -289,6 +302,13 @@ async function refreshMargin(reason) {
     return false;
   }
   await durable.append({ event: 'margin_balance_refreshed', reason, previousBalance, balance: refreshed });
+  if (startingBalance === null && Number.isFinite(refreshed) && refreshed > 0) {
+    startingBalance = refreshed;
+    if (profitTargetUsdt > 0) {
+      console.error('profit_target armed: start=' + startingBalance + ' target=+' + profitTargetUsdt);
+      await durable.append({ event: 'profit_target_armed', startingBalance, profitTargetUsdt });
+    }
+  }
   balance = refreshed;
   lastMarginReadAt = Date.now();
   return true;
@@ -838,12 +858,19 @@ try {
       checkingSchedule = false;
     }
   }, 1000);
+  let lastHbBooks = 0;
   const heartbeat = setInterval(() => {
     const b = Object.values(feeds).reduce((sum, f) => sum + f.binance, 0);
     const l = Object.values(feeds).reduce((sum, f) => sum + f.lbank, 0);
     const bb = Object.values(feeds).reduce((sum, f) => sum + f.binanceBook, 0);
+    const bookUpdates = Math.max(0, b + l + bb - lastHbBooks);
+    lastHbBooks = b + l + bb;
     console.error('hb binanceFrames=' + b + ' binanceBookFrames=' + bb + ' lbankFrames=' + l +
       ' elapsedMs=' + (Date.now() - started));
+    // Dashboard liveness (paper/shadow runners emit this via core/session).
+    void durable.append({ event: 'heartbeat', bookUpdates, tradeUpdates: 0,
+      ordersSubmitted: 0, tradingState: operatorDrain ? 'draining' : 'waiting',
+      at: { wallMs: Date.now() } }, { sync: false }).catch(() => {});
     try { experiment?.tick(); } catch { experimentError = 'experiment_persistence_failed'; }
     void durable.append({ event: 'experiment_health', experimentProfile, experimentError, hunterPlan: experiment?.state.plan, at: { wallMs: Date.now() } }, { sync: false }).catch(error => console.error('experiment health journal failed ' + error.message));
   }, 30000);
@@ -894,7 +921,8 @@ try {
   const summary = { mode: 'live_multi_supervised', gate: 'removed_by_owner', startedAt: started,
     finishedAt: Date.now(), elapsedMs: Date.now() - started, pairs: symbols.length,
     success, failure, haltedReason, entrySeen, fill: fillRow, moveThresholdBps,
-    completedTrades, lastFlatAt, balance,
+    completedTrades, lastFlatAt, balance, startingBalance, profitTargetUsdt,
+    profitUsdt: startingBalance !== null && Number.isFinite(balance) ? +(balance - startingBalance).toFixed(2) : null,
     marginRange: marginPlan(),
     leverageReady: leverageReady.size,
     flat: flatRow, finalAccount, journal: journalPath, authorization: { approvalId: authorization.approvalId,
