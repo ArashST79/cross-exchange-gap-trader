@@ -1,0 +1,16 @@
+// Example mailbox pool. Copy to automation/mailboxes.json, fill with real values,
+// and set permissions owner-only (chmod 600 automation/mailboxes.json).
+// Each entry is one LBank signup identity: one mailbox funds one bot account
+// and is never reused after a signup.
+[
+  { "email": "fleetbot01@gmail.com", "imapPassword": "xxxx xxxx xxxx xxxx" },
+  { "email": "fleetbot02@gmail.com", "imapPassword": "xxxx xxxx xxxx xxxx" },
+  { "email": "fleetbot03@gmail.com", "imapPassword": "xxxx xxxx xxxx xxxx" },
+  { "email": "fleetbot04@gmail.com", "imapPassword": "xxxx xxxx xxxx xxxx" },
+  { "email": "fleetbot05@gmail.com", "imapPassword": "xxxx xxxx xxxx xxxx" },
+  { "email": "fleetbot06@gmail.com", "imapPassword": "xxxx xxxx xxxx xxxx" },
+  { "email": "fleetbot07@gmail.com", "imapPassword": "xxxx xxxx xxxx xxxx" },
+  { "email": "fleetbot08@gmail.com", "imapPassword": "xxxx xxxx xxxx xxxx" },
+  { "email": "fleetbot09@gmail.com", "imapPassword": "xxxx xxxx xxxx xxxx" },
+  { "email": "fleetbot10@gmail.com", "imapPassword": "xxxx xxxx xxxx xxxx" }
+]

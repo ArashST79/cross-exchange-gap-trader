@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -eu
+launch=/opt/lbot/automation/launch-manual
+if "$launch"; then exit 0; else rc=$?; fi
+[[ $rc == 2 ]] || exit "$rc"
+if [[ -t 0 ]]; then read -rsp 'Windows Administrator password: ' pw; echo; else IFS= read -r pw; fi
+umask 077
+log=$(mktemp)
+rdp=
+cleanup() {
+  if [[ -n $rdp ]]; then kill -- "-$rdp" 2>/dev/null || true; wait "$rdp" 2>/dev/null || true; fi
+  rm -f "$log"
+}
+trap cleanup EXIT
+setsid xvfb-run -a xfreerdp /v:103.125.219.37 /u:Administrator /d:CWM906 /from-stdin:force /cert:fingerprint:sha256:d3:72:93:fe:d1:99:f9:c1:ae:9c:05:a2:67:3c:ab:38:55:22:f1:a0:eb:59:fb:43:07:ec:ad:3b:3f:8d:d3:21 /size:1440x900 -clipboard <<< "$pw" >"$log" 2>&1 &
+rdp=$!
+unset pw
+for attempt in {1..18}; do
+  sleep 3
+  if ! kill -0 "$rdp" 2>/dev/null; then grep -Ei 'ERRCONNECT|certificate mismatch|authentication failure|parse error' "$log" | tail -4 >&2 || true; exit 1; fi
+  if "$launch"; then cleanup; rdp=; trap - EXIT; echo 'Controller RDP connection closed.'; exit 0; else rc=$?; fi
+  [[ $rc == 2 ]] || exit "$rc"
+done
+echo 'Windows desktop readiness timed out' >&2
+exit 1

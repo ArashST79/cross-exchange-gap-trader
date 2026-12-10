@@ -133,7 +133,11 @@ let balance = null;
 // Profit-target drain: when the balance has grown this much above the session's
 // starting balance, block new entries and let the verified-flat drain path close
 // the run. 0 disables it. Never used to kill the process directly.
+// A multiple (e.g. 4) targets a balance of N x the starting balance instead:
+// with a 5 USDT start, 4 halts at 20 USDT (profit = 3 x start).
 const profitTargetUsdt = Number(process.env.LBANK_PROFIT_TARGET_USDT ?? 0);
+const profitTargetMultiple = Number(process.env.LBANK_PROFIT_TARGET_MULTIPLE ?? 0);
+let profitTarget = profitTargetUsdt;
 let startingBalance = null;
 let rotationPending = false;
 let majorEntryCycle;
@@ -252,11 +256,12 @@ async function tap(row) {
     console.error('trade_completed count=' + completedTrades + ' event=' + row.event);
     await refreshMargin('confirmed_close');
     // The next refresh carries the post-close balance; evaluate the target on it.
-    if (profitTargetUsdt > 0 && startingBalance !== null && Number.isFinite(balance) &&
-        balance - startingBalance >= profitTargetUsdt && !operatorDrain) {
+    if (profitTarget > 0 && startingBalance !== null && Number.isFinite(balance) &&
+        balance - startingBalance >= profitTarget && !operatorDrain) {
       operatorDrain = true;
       await durable.append({ event: 'profit_target_reached', startingBalance, balance,
-        profitUsdt: +(balance - startingBalance).toFixed(2), profitTargetUsdt });
+        profitUsdt: +(balance - startingBalance).toFixed(2), profitTargetUsdt: profitTarget,
+        profitTargetMultiple });
       console.error('profit_target_reached: draining; closing and verifying before exit');
     }
   }
@@ -325,9 +330,14 @@ async function refreshMargin(reason) {
   await durable.append({ event: 'margin_balance_refreshed', reason, previousBalance, balance: refreshed });
   if (startingBalance === null && Number.isFinite(refreshed) && refreshed > 0) {
     startingBalance = refreshed;
-    if (profitTargetUsdt > 0) {
-      console.error('profit_target armed: start=' + startingBalance + ' target=+' + profitTargetUsdt);
-      await durable.append({ event: 'profit_target_armed', startingBalance, profitTargetUsdt });
+    if (profitTargetMultiple > 0) {
+      profitTarget = +(startingBalance * (profitTargetMultiple - 1)).toFixed(2);
+    }
+    if (profitTarget > 0) {
+      console.error('profit_target armed: start=' + startingBalance + ' target=+' + profitTarget +
+        (profitTargetMultiple > 0 ? ' (' + profitTargetMultiple + 'x balance)' : ''));
+      await durable.append({ event: 'profit_target_armed', startingBalance, profitTargetUsdt: profitTarget,
+        profitTargetMultiple });
     }
   }
   balance = refreshed;
@@ -931,7 +941,8 @@ try {
   const summary = { mode: 'live_multi_supervised', gate: 'removed_by_owner', startedAt: started,
     finishedAt: Date.now(), elapsedMs: Date.now() - started, pairs: symbols.length,
     success, failure, haltedReason, entrySeen, fill: fillRow, moveThresholdBps,
-    completedTrades, lastFlatAt, balance, startingBalance, profitTargetUsdt,
+    completedTrades, lastFlatAt, balance, startingBalance, profitTargetUsdt: profitTarget,
+    profitTargetMultiple,
     profitUsdt: startingBalance !== null && Number.isFinite(balance) ? +(balance - startingBalance).toFixed(2) : null,
     marginRange: marginPlan(),
     sizingLeverage: entrySizingLeverage,

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Explicit launch for the existing single-account Windows desktop.
+exec /opt/lbot/runtime/manual-stage/remote ps <<'PS'
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$name='Gapbot Manual Login'
+$root='C:\gapbot-manual'
+$task=Get-ScheduledTask -TaskName $name
+if (@($task.Triggers | Where-Object {$_}).Count) { throw 'Expected an on-demand task' }
+$sessions=@(Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -eq "$env:COMPUTERNAME\Administrator" } | Select-Object -ExpandProperty SessionId -Unique)
+if ($sessions.Count -ne 1) { Write-Output "DESKTOP_REQUIRED: sign in to one Administrator desktop via RDP, then rerun this command."; exit 2 }
+function Get-ManualBrowser {
+  $chrome=Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object { $_.SessionId -eq $sessions[0] -and $_.CommandLine -like "*$root*chrome-profile*" -and $_.CommandLine -match '--remote-debugging-port=(\d+)' } | Select-Object -First 1
+  if (!$chrome -or $chrome.CommandLine -notmatch '--remote-debugging-port=(\d+)') { return }
+  try {
+    $pages=Invoke-RestMethod -Uri "http://127.0.0.1:$($Matches[1])/json/list" -TimeoutSec 2
+    $page=$pages | Where-Object { $_.type -eq 'page' -and ([uri]$_.url).Host -match '(^|\.)lbank\.com$' } | Select-Object -First 1
+    if ($page) { return "CHROME_READY session=$($chrome.SessionId) pid=$($chrome.ProcessId) page=$(([uri]$page.url).Host)" }
+  } catch {}
+}
+if($task.State -ne 'Running'){Start-ScheduledTask -TaskName $name}
+for($i=0;$i -lt 30;$i++){
+  $ready=Get-ManualBrowser
+  if($ready){ Write-Output $ready; exit 0 }
+  Start-Sleep -Seconds 2
+}
+$info=Get-ScheduledTaskInfo -TaskName $name
+throw "Chrome login tab was not verified. Last task result: $($info.LastTaskResult)"
+PS

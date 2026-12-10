@@ -37,7 +37,15 @@ lbank-live.pause*
 live-rotation.request
 
 # Explicitly reviewed, sanitized research snapshots only
-!data/trading-data-2026-11-19.zip
+!bot/data/trading-data-2026-11-19.zip
 
 # Local investigation scratch (never committed)
 /scratch/
+
+# Controller-local SSH identities and mailbox configuration.
+/automation/controller-ed25519
+/automation/controller-ed25519.pub
+/automation/lbank-controller
+/automation/lbank-controller.pub
+/automation/mailboxes.json
+.DS_Store

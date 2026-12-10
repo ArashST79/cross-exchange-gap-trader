@@ -207,10 +207,11 @@ export async function createLbankTransport({
       // Size against spendable futures funds from the order panel.
       const raw = await lib.pageRun(`return (() => {
         const lines = (document.body.innerText || '').split(String.fromCharCode(10)).map(s => s.trim());
-        const label = /^(?:available balance|available margin|موجودی قابل استفاده|موجودی در دسترس)\\s*[:：]?\\s*/i;
+        const label = /^(?:available balance|available margin|avail|موجودی قابل استفاده|موجودی در دسترس)\\s*[:：]?\\s*/i;
         const i = lines.findIndex(line => label.test(line));
         if (i < 0) return null;
-        const value = lines[i].replace(label, '') || lines[i + 1] || '';
+        let value = lines[i].replace(label, '');
+        if (!value) { for (let j = i + 1; j < lines.length; j++) { if (lines[j]) { value = lines[j]; break; } } }
         const m = value.match(/^([0-9,]+(?:[.][0-9]+)?)/);
         return m ? m[1] : null;
       })()`);
