@@ -20,6 +20,11 @@
     "bitbase:probe": "node scripts/bitbase-probe.mjs",
     "lbank:cycle": "node scripts/run-lbank-cycle.mjs",
     "rc:forensics": "node scripts/rc-forensics.mjs",
-    "rc:watch": "node scripts/rc-auto-watch.mjs"
+    "rc:watch": "node scripts/rc-auto-watch.mjs",
+    "research:status": "node scripts/research-storage.mjs status",
+    "research:probe": "node scripts/research-storage.mjs probe"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1182.0"
   }
 }

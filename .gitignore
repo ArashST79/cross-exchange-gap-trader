@@ -14,6 +14,8 @@ node_modules/
 chrome-profile/
 auth/
 runtime/
+# Harvested LBank sessions carry live tokens; never commit them.
+sessions/
 journals/
 position-timelines/
 scheduled-entry-state.json

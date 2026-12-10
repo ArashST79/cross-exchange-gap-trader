@@ -17,7 +17,7 @@ export function bitbaseJournal(events) {
   for (const event of events) {
     if (event.event === 'entry_intent') {
       current = {
-        key: event.seq, at: event.at, symbol: event.symbol, side: event.side, limitPrice: event.price,
+        key: event.seq, at: event.at, preset: event.preset, symbol: event.symbol, side: event.side, limitPrice: event.price,
         requested: event.quantity, gapBps: event.gapBps, marginBudget: event.marginBudget,
         estimatedMargin: event.estimatedMargin, leverage: event.leverage, status: 'Prepared', timeline: [],
         signalId: event.signalId, signalAt: event.signalAt, moveBps: event.moveBps, baseline: event.baseline,
@@ -106,7 +106,7 @@ export function executionSnapshot({ orders, candidates, symbols, tradingSymbols 
     if (fillVerified && Number.isFinite(row.venueUpdatedAt)) timeline.push({ at: row.venueUpdatedAt,
       label: 'Bitbase final order update · ' + row.filled + ' contracts at average ' + row.fillPrice + '.' });
     return {
-      session, venue: 'Bitbase', symbol: pair(row.symbol), side: row.side, at: row.at,
+      session, venue: 'Bitbase', preset: row.preset, symbol: pair(row.symbol), side: row.side, at: row.at,
       signalId: row.signalId, entryClientOrderId: String(row.key), orderId: row.orderId,
       source: row.source, strategy: row.source === 'scheduled' ? 'scheduled' : 'gap',
       orderKind: row.timeInForce?.toLowerCase() ?? 'gtc',

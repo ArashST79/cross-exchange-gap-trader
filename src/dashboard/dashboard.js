@@ -412,6 +412,7 @@ function details(row) {
       ]),
       ['Entry slippage',format(row.slippageBps,' bps')],
       ...(venue === 'Bitbase' ? [
+        ['Trading preset', row.preset ?? '—'],
         ['Requested contracts', row.requestedQuantity ?? '—'],
         ['Filled contracts', row.quantity ?? '—'],
         ['Initial margin budget', format(row.marginBudget, ' USDT', 2)],
@@ -782,7 +783,8 @@ function renderEntryHours(schedule, canSetHours = false) {
   mode.classList.toggle('good', known && schedule.active);
   mode.textContent = schedule?.alwaysActive ? 'Always active' : !known ? 'Trading hours unavailable' :
     (schedule.overridden ? 'Manual' : 'Schedule') + (schedule.active ? ' active' : ' idle');
-  next.textContent = schedule?.alwaysActive ? 'Until you select Follow schedule' : !known ? '' : schedule.nextAt === null ? 'No scheduled change · ' + schedule.timeZone :
+  next.textContent = isBitbase && schedule?.alwaysActive ? 'No scheduled breaks when live' :
+    schedule?.alwaysActive ? 'Until you select Follow schedule' : !known ? '' : schedule.nextAt === null ? 'No scheduled change · ' + schedule.timeZone :
     (schedule.active ? 'Idle' : 'Active') + ' at ' + new Intl.DateTimeFormat('en-CA', {
       timeZone: schedule.timeZone, weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
     }).format(schedule.nextAt) + ' · ' + schedule.timeZone;
@@ -800,14 +802,51 @@ function resetLbankConfirmation() {
   lbankStartConfirmed = false;
   lbankRestartConfirmed = false;
   startLbankButton.textContent = 'Start live ' + managedVenue + ' bot';
-  restartLbankButton.textContent = 'Restart';
+  restartLbankButton.textContent = isBitbase ? 'Restart live' : 'Restart';
   cancelLbankStart.hidden = true;
 }
 
+let dashboardInstance = document.body.dataset.dashboardInstance ?? null;
+let runnerPoll = null;
 async function refreshLbankRunner() {
+  const poll = runnerPoll = AbortSignal.timeout(8000);
   try {
-    const response = await fetch(runnerEndpoint);
+    const response = await fetch(runnerEndpoint, { cache: 'no-store', signal: poll });
     const state = await response.json();
+    if (poll !== runnerPoll) return;
+    if (state.venue && state.venue !== managedVenue) {
+      location.replace('/');
+      return;
+    }
+    if (dashboardInstance && state.instance && state.instance !== dashboardInstance) {
+      location.reload();
+      return;
+    }
+    if (!response.ok || typeof state.status !== 'string' || typeof state.canStart !== 'boolean' ||
+        typeof state.canStop !== 'boolean') throw Error('Invalid runner status response (' + response.status + ')');
+    dashboardInstance = state.instance ?? null;
+    if (isBitbase && $('bitbaseLeverageProgress')) {
+      const planner = state.leveragePlanner;
+      set('bitbaseLeverageProgress', planner?.active
+        ? 'Leverage · ' + planner.ready + ' ready · ' + planner.pending + ' pending' +
+          (planner.error ? ' · ' + planner.error.replaceAll('_', ' ') : '')
+        : 'Leverage updates paused');
+    }
+    const restartProjectButton = $('restartProject');
+    if (restartProjectButton) {
+      restartProjectButton.hidden = false;
+      restartProjectButton.disabled = lbankStartPending || !state.canRestartProject;
+    }
+    const uploadLabel = $('researchUploadStatus');
+    if (uploadLabel) {
+      const upload = state.researchUpload;
+      const stale = upload && Date.now() - upload.updatedAt > 60_000;
+      uploadLabel.textContent = !upload ? 'Research uploads: no session recorded yet' :
+        'Research uploads: ' + (stale ? 'last report is stale' : upload.error ? 'retrying' : 'worker reporting') +
+        ' · ' + upload.pendingObjects + ' queued · last upload ' +
+        (upload.lastUploadAt ? new Date(upload.lastUploadAt).toLocaleTimeString() : 'not yet') +
+        ' · account ' + (upload.accountUid || 'unattributed');
+    }
     currentLbankGap = state.gapThreshold;
     const entryPriceWeight = state.entryPriceWeight;
     const entryPriceInput = $('lbankEntryPriceWeight');
@@ -819,59 +858,82 @@ async function refreshLbankRunner() {
     const gapInput = $('lbankGap');
     if (!gapInput.value && Number.isFinite(currentLbankGap)) gapInput.value = currentLbankGap;
     set('lbankGapCurrent', Number.isFinite(currentLbankGap) ? 'Current: ' + currentLbankGap + ' bps' : '');
-    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'majorLeverage', 'applyMajorSettings']) $(id).disabled =
+    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings']) $(id).disabled =
       !state.canChangeControls || lbankStartPending;
     if (state.majorSettings) {
       if (!$('majorCount').value) $('majorCount').value = state.majorSettings.ordersPerMajor ?? 10;
-      if (!$('majorLeverage').value) $('majorLeverage').value = state.majorSettings.majorLeverage ?? 20;
-      set('majorSettingsCurrent', (state.majorSettings.ordersPerMajor ?? 10) + ' orders · ' +
-        (state.majorSettings.majorLeverage ?? 20) + '× currently applied');
+      set('majorSettingsCurrent', (state.majorSettings.ordersPerMajor ?? 10) + ' orders · 20× sizing assumption');
     }
-    renderEntryHours(state.entrySchedule, state.canSetHours);
-    refreshDailyHours(state);
-    renderExperiment(state);
+    try {
+      renderEntryHours(state.entrySchedule, state.canSetHours);
+      refreshDailyHours(state);
+      renderExperiment(state);
+    } catch (error) {
+      // A schedule display failure must not obscure the live runner or its stop button.
+      console.error('Could not display trading hours', error);
+      renderEntryHours(null);
+      dailyHoursAllowed = false;
+      hoursZone.disabled = true;
+      for (const button of hourButtons) button.disabled = true;
+    }
     startLbankButton.disabled = lbankStartPending || !state.canStart;
     stopLbankButton.disabled = lbankStartPending || !state.canStop;
     restartLbankButton.disabled = lbankStartPending || !state.canStop;
+    if (isBitbase) {
+      stopLbankButton.title = state.canStop ? 'Stop new entries and finish any open trade' : 'Live trading is stopped';
+      restartLbankButton.title = state.canStop ? 'Restart the live runner' : 'Use Restart project while live trading is stopped';
+    }
     if ((lbankStartConfirmed && !state.canStart) || (lbankRestartConfirmed && !state.canStop)) resetLbankConfirmation();
     if (!lbankStartConfirmed && !lbankRestartConfirmed && !lbankStartPending) {
       lbankRunnerStatus.textContent = lbankStartError || state.status;
     }
-  } catch {
+  } catch (error) {
+    if (poll !== runnerPoll) return;
+    console.error(managedVenue + ' runner status check failed', error);
     renderEntryHours(null);
     startLbankButton.disabled = true;
     stopLbankButton.disabled = true;
     restartLbankButton.disabled = true;
-    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'majorLeverage', 'applyMajorSettings']) $(id).disabled = true;
+    if ($('restartProject')) $('restartProject').disabled = true;
+    for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings']) $(id).disabled = true;
     $('lbankEntryPriceWeight').disabled = $('applyLbankEntryPrice').disabled = true;
-    lbankRunnerStatus.textContent = 'Live runner status unavailable';
+    lbankRunnerStatus.textContent = managedVenue + ' runner status unavailable. Retrying…';
+  } finally {
+    if (poll === runnerPoll) runnerPoll = null;
   }
 }
 
-async function sendLbankAction(action, threshold, leverage) {
+async function sendLbankAction(action, threshold) {
   lbankStartError = '';
   resetLbankConfirmation();
   lbankStartPending = true;
   startLbankButton.disabled = true;
   stopLbankButton.disabled = true;
   restartLbankButton.disabled = true;
+  if ($('restartProject')) $('restartProject').disabled = true;
   hoursActive.disabled = true;
   hoursIdle.disabled = true;
   hoursScheduled.disabled = true;
   if (hoursAlways) hoursAlways.disabled = true;
-  for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'majorLeverage', 'applyMajorSettings']) $(id).disabled = true;
+  for (const id of ['lbankGap', 'applyLbankGap', 'deferMajor', 'majorCount', 'applyMajorSettings']) $(id).disabled = true;
   $('lbankEntryPriceWeight').disabled = $('applyLbankEntryPrice').disabled = true;
   lbankRunnerStatus.textContent = 'Sending request…';
   try {
     const headers = { [isBitbase ? 'X-Bitbase-Action' : 'X-LBank-Action']: action };
     if (action === 'set-major') {
       headers['X-LBank-Major-Count'] = String(threshold);
-      headers['X-LBank-Major-Leverage'] = String(leverage);
     } else if (action === 'set-entry-price-weight') {
       headers['X-LBank-Entry-Price-Weight'] = String(threshold);
     } else if (threshold !== undefined) headers['X-LBank-Gap-Bps'] = String(threshold);
-    const response = await fetch(runnerEndpoint, { method: 'POST', headers });
+    // Release the pending controls even when a dashboard replacement drops the response.
+    // Poll the new state below without replaying a possibly completed action.
+    const response = await fetch(runnerEndpoint, { method: 'POST', headers, signal: AbortSignal.timeout(30_000) });
     if (!response.ok) lbankStartError = (await response.json()).status || 'Request rejected';
+    else if (isBitbase && ['set-gap', 'set-entry-price-weight'].includes(action)) {
+      const applied = $(action === 'set-gap' ? 'applyLbankGap' : 'applyLbankEntryPrice');
+      applied.textContent = 'Saved';
+      setTimeout(() => { applied.textContent = 'Apply'; }, 2500);
+    }
   } catch {
     lbankStartError = 'Could not send the runner request';
   } finally {
@@ -893,7 +955,7 @@ $('lbankEntryPriceForm').addEventListener('submit', event => {
 $('deferMajor').addEventListener('click', () => void sendLbankAction('defer-major'));
 $('majorSettings').addEventListener('submit', event => {
   event.preventDefault();
-  void sendLbankAction('set-major', $('majorCount').valueAsNumber, $('majorLeverage').valueAsNumber);
+  void sendLbankAction('set-major', $('majorCount').valueAsNumber);
 });
 
 startLbankButton.addEventListener('click', () => {
@@ -901,10 +963,11 @@ startLbankButton.addEventListener('click', () => {
   lbankStartConfirmed = true;
   startLbankButton.textContent = 'Confirm live start';
   cancelLbankStart.hidden = false;
-  lbankRunnerStatus.textContent = isBitbase ? 'This can place real Bitbase futures orders.' :
-    'This can change leverage and place real futures orders on the signed-in account.';
+  lbankRunnerStatus.textContent = isBitbase ? 'This can change leverage and place real Bitbase futures orders using up to 90% of available margin.' :
+    'This can place real futures orders using the signed-in account’s existing contract leverage.';
 });
 stopLbankButton.addEventListener('click', () => void sendLbankAction('stop-live'));
+$('restartProject')?.addEventListener('click', () => void sendLbankAction('restart-project'));
 hoursActive.addEventListener('click', () => void sendLbankAction('hours-active'));
 hoursIdle.addEventListener('click', () => void sendLbankAction('hours-idle'));
 hoursScheduled.addEventListener('click', () => void sendLbankAction('hours-scheduled'));
@@ -1006,10 +1069,20 @@ async function saveDailyHours(buildSchedule) {
 }
 
 void refreshLbankRunner();
-setInterval(refreshLbankRunner, 3000);
+setInterval(() => {
+  if (!runnerPoll && !lbankStartPending) void refreshLbankRunner();
+}, 3000);
 
 let experimentDirty = false;
+let hunterResetPending = false;
 $('experimentForm').addEventListener('input', () => { experimentDirty = true; });
+function hunterUsageText(plan, slot) {
+  const used = new Set([...plan.usedBase ?? [],
+    ...plan.decisions.filter(d => d.active && !plan.extra.includes(d.slot)).map(d => d.slot)]);
+  const remaining = Math.max(0, 24 - used.size);
+  const scheduled = new Set([...plan.preferred, ...plan.fallback].filter(s => s > slot && !plan.processed.includes(s)));
+  return `Daily base budget · ${remaining / 2} h remaining of 12 h · ${scheduled.size / 2} h scheduled after this block`;
+}
 function renderExperiment(state) {
   const p = state.experimentProfile;
   if (!p) return;
@@ -1020,14 +1093,19 @@ function renderExperiment(state) {
   }
   for (const id of ['experimentEnabled','experimentTrading']) $(id).disabled = !state.canSetExperiment;
   for (const id of ['experimentHunter','saveExperiment']) $(id).disabled = !(state.canSetExperiment || state.canSetHunterLive);
-  set('saveExperiment', state.canSetHunterLive ? 'Apply Hunter schedule now' : 'Save modes');
+  set('saveExperiment', state.canSetExperimentLive ? 'Apply live' : 'Save modes');
+  $('resetHunterUsage').disabled = hunterResetPending || !state.canResetHunterUsage;
   set('experimentSaved', `Saved: ${p.enabled ? 'enabled' : 'disabled'} · trading ${p.tradingMode} · Hunter ${p.hunterVariation}`);
-  const plan = state.hunterState?.plan, slot = Math.floor(Date.now()/1800000)%48;
-  const today = plan?.day === Math.floor(Date.now()/86400000);
+  const now = Date.now(), plan = state.hunterState?.plan, slot = Math.floor(now/1800000)%48;
+  const today = plan?.day === Math.floor(now/86400000);
+  $('hunterUsage').hidden = !p.enabled;
+  set('hunterUsage', today ? hunterUsageText(plan, slot) : 'Waiting for today’s Hunter budget.');
   const d = today ? plan.decisions.find(x => x.slot === slot) : null;
   set('hunterStatus', !p.enabled ? 'Existing manual schedule applies.' :
     `${p.tradingMode === 'C' ? 'Smart Selector live entries. ' : ''}${d ? (d.active ? 'Eligible' : 'Resting') + ' · ' + d.reason.replaceAll('_',' ') : 'Waiting for runner schedule evaluation.'}`);
   if (p.enabled) {
+    hoursZone.disabled=true;
+    for(const button of hourButtons)button.disabled=true;
     if (!state.entrySchedule?.alwaysActive) {
       set('entryHoursMode', 'Opportunity Hunter ' + p.hunterVariation);
       set('entryHoursNext', 'UTC · see account experiment status');
@@ -1035,6 +1113,21 @@ function renderExperiment(state) {
     for (const id of ['hoursActive','hoursIdle','saveDailyHours']) if ($(id)) $(id).disabled = true;
   }
 }
+$('resetHunterUsage').addEventListener('click', async () => {
+  hunterResetPending = true;
+  $('resetHunterUsage').disabled = true;
+  set('hunterResetStatus', 'Resetting Hunter usage…');
+  try {
+    const response = await fetch(runnerEndpoint, { method: 'POST', headers: { 'X-LBank-Action': 'reset-hunter-usage' } });
+    const result = await response.json();
+    set('hunterResetStatus', result.status);
+  } catch {
+    set('hunterResetStatus', 'Could not reach the dashboard to reset Hunter usage.');
+  } finally {
+    hunterResetPending = false;
+    await refreshLbankRunner();
+  }
+});
 $('experimentForm').addEventListener('submit', async event => {
   event.preventDefault();
   $('saveExperiment').disabled = true;

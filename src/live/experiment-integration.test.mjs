@@ -32,8 +32,21 @@ test('persistence delay causing stale signal cannot submit an entry',async()=>{
 });
 test('close orders bypass both rest hours and experiment filters',async()=>{
   const f=fixture();
+  f.context.risk.entryPolicyRevision=()=>assert.fail('An exit must not consult the entry profile');
   await Strategy.prototype.order.call(f.context,f.signal,'close',{...f.order,reduceOnly:true});
   assert.equal(f.calls,1);assert.equal(f.gates,0);
+});
+
+test('a profile change or schedule pause during entry evaluation prevents broker submission',async()=>{
+ const f=fixture({allow:true});let revision=0;f.context.risk.entriesActive=()=>true;
+ f.context.risk.entryPolicyRevision=()=>revision;
+ f.context.risk.entryExperiment=async()=>{revision++;return{allowed:true}};
+ await assert.rejects(Strategy.prototype.order.call(f.context,f.signal,'open',f.order),e=>e.entryNotSent&&e.message==='entry_policy_changed');
+ assert.equal(f.calls,0);
+ const g=fixture({allow:true});let active=true;g.context.risk.entriesActive=()=>active;
+ g.context.risk.entryExperiment=async()=>{active=false;return{allowed:true}};
+ await assert.rejects(Strategy.prototype.order.call(g.context,g.signal,'open',g.order),e=>e.entryNotSent&&e.message==='schedule_idle');
+ assert.equal(g.calls,0);
 });
 test('allowed fresh entry reaches the broker once',async()=>{
   const f=fixture({allow:true});f.context.risk.entriesActive=()=>true;

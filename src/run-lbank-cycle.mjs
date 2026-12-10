@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+import { createResearchRecorder } from './research/recorder.mjs';
 import { entryPriceWeightFile, readEntryPriceWeight, validEntryPriceWeight } from './live/jump-gap-entry.mjs';
 import { jumpGapEntry } from './live/jump-gap-entry.mjs';
-import { ExperimentProfiles, profileFile, profileStateFile, readProfile, validateProfile, entryFeatures, tradingDecision } from './live/experiment-profiles.mjs';
+import { ExperimentProfiles, profileFile, profileStateFile, readProfile, validateProfile, applyLiveProfile, entryFeatures, tradingDecision } from './live/experiment-profiles.mjs';
 import { confirmedJumpPolicy, jumpThresholdFile, readJumpThreshold, validJumpThreshold } from './live/confirmed-jump-signals.mjs';
 import { entriesActive, entryOverrideFile, entryScheduleFile, readEntryOverride, readEntrySchedule } from './live/entry-hours.mjs';
 import { validateDailySchedule } from './live/daily-entry-schedule.mjs';
@@ -16,9 +17,9 @@ import { discover } from './universe.mjs';
 import { selectLiveMovers } from './live-movers.mjs';
 import { scanHotCoins } from './scan-hot-coins.mjs';
 import { saveSchedule } from './live/random-schedule.mjs';
-import { countGapOrder, deferMajorEntry, majorEntryCycleFile, ordersPerMajor, prepareMajorEntryCycle, readMajorEntryCycle, setMajorSettings, validMajorSettings, verifyMajorEntryExposure } from './live/major-entry-cycle.mjs';
+import { countGapOrder, deferMajorEntry, majorEntryCycleFile, ordersPerMajor, prepareMajorEntryCycle, readMajorEntryCycle, setMajorOrderCount, validMajorCount, verifyMajorEntryExposure } from './live/major-entry-cycle.mjs';
 import { createMarketCapture } from './live/market-capture.mjs';
-import { entryMarginPlan } from './live/entry-margin.mjs';
+import { entryMarginPlan, entrySizingLeverage } from './live/entry-margin.mjs';
 import { MinuteVolatility, prefillMinuteVolatility } from './live/minute-volatility.mjs';
 import { DurableJournal } from './live/journal.mjs';
 import { acquireLock } from './live/lock.mjs';
@@ -27,13 +28,19 @@ import { LbankFuturesBroker } from './live/lbank-broker.mjs';
 let experimentProfile = readProfile(profileFile);
 let experiment;
 let experimentError = null;
+let entryPolicyRevision=0;
 let operatorDrain = false;
+let restartDrain = false;
+const operatorVerifiedFlat = Boolean(process.connected && process.argv.includes('--operator-verified-flat'));
 let entryOverride = null;
 let dailyEntrySchedule = null;
 let receivedEntryOverride = false;
 let changingControls = false;
 process.on('message', message => {
-  if (message === 'drain') operatorDrain = true;
+  if (message === 'drain' || message === 'drain-for-restart') {
+    operatorDrain = true;
+    restartDrain = message === 'drain-for-restart';
+  }
   if (message?.type === 'entry-override') {
     entryOverride = message.override;
     receivedEntryOverride = true;
@@ -100,7 +107,7 @@ const authorization = {
   // above that or every entry becomes a sizing halt.
   scope: { symbols: [...symbols], maxOrderNotionalUsdt: 100000, maxBaseQuantity: 1e9,
     maxTotalNotionalUsdt: 100000, leveragePolicy: 'accept_current' },
-  grants: { submitOrders: true, cancelOrders: true, setLeverage: true, transferFunds: false },
+  grants: { submitOrders: true, cancelOrders: true, setLeverage: false, transferFunds: false },
   execution: { slippageBps: 10 },
   exit: { holdMsMin: 3000, holdMsMax: 5000 },
 };
@@ -146,15 +153,26 @@ function updateMajorCycle(update) {
   return work;
 }
 
-async function changeControls({ id, action, threshold, leverage, schedule }) {
+async function changeControls({ id, action, threshold, schedule, profile }) {
   const reply = status => process.connected && process.send({ type: 'lbank-controls-result', id, status }, () => {});
-  if (!strategyRef || operatorDrain || changingControls || (action !== 'set-gap' && checkingSchedule)) {
+  if (!strategyRef || operatorDrain || changingControls || (!['set-gap','set-experiment-profile'].includes(action) && checkingSchedule)) {
     reply('The runner is busy with another change or a major entry. Try again shortly.');
     return;
   }
   changingControls = true;
   try {
-    if (action === 'set-gap' && validJumpThreshold(threshold)) {
+    if(action==='set-experiment-profile'){
+      try{
+        const next=applyLiveProfile(experiment,profile,profileFile);
+        experiment=next;experimentProfile=next.profile;experimentError=null;entryPolicyRevision++;
+        await durable.append({event:'experiment_profile_changed',experimentProfile,entryPolicyRevision,at:{wallMs:Date.now()}});
+      }catch(error){experimentError='experiment_profile_persistence_failed';throw error}
+    } else if (action === 'reset-hunter-usage' && experiment?.profile.enabled) {
+      const at = Date.now();
+      experiment.resetUsage(at);
+      entryPolicyRevision++;
+      await durable.append({ event: 'hunter_usage_reset', experimentProfile, entryPolicyRevision, at });
+    } else if (action === 'set-gap' && validJumpThreshold(threshold)) {
       await saveSchedule(jumpThresholdFile, threshold);
       strategyRef.signals.setThreshold(threshold);
     } else if (action === 'set-entry-price-weight' && validEntryPriceWeight(threshold)) {
@@ -173,8 +191,8 @@ async function changeControls({ id, action, threshold, leverage, schedule }) {
       await saveSchedule(entryScheduleFile, next);
       dailyEntrySchedule = next;
       if (!entryOverride?.alwaysActive) entryOverride = null;
-    } else if (action === 'set-major' && validMajorSettings(threshold, leverage)) {
-      await updateMajorCycle(state => setMajorSettings(state, threshold, leverage));
+    } else if (action === 'set-major' && validMajorCount(threshold)) {
+      await updateMajorCycle(state => setMajorOrderCount(state, threshold));
     } else {
       reply('Invalid control setting');
       return;
@@ -195,7 +213,10 @@ const routineDiagnostics = new Set([
   'size_clamped_to_max_volume',
 ]);
 
+let research;
 async function tap(row) {
+  try { research?.event(row, { diagnostic: routineDiagnostics.has(row.event) }); }
+  catch (error) { console.error('Research event failed:', error.code || error.name); }
   if (routineDiagnostics.has(row.event)) return;
   if (row.event === 'flat_verified' || (row.event === 'flat_verified_recovery' && row.hadExposure === true)) {
     row = { ...row, nextEntryAt: strategyRef?.globalCooldownUntil };
@@ -290,7 +311,7 @@ let lastMarginReadAt = 0;
 async function refreshMargin(reason) {
   const previousBalance = balance;
   balance = null;
-  // Let LBank's balance panel receive the update after venue-confirmed flatness.
+  // Allow the venue's available balance to settle after a confirmed close.
   if (reason === 'confirmed_close') await new Promise(resolve => setTimeout(resolve, 750));
   let refreshed = null;
   try { refreshed = await transport.marginBalance(); }
@@ -315,6 +336,7 @@ async function refreshMargin(reason) {
 }
 console.error('live-multi: transport created');
 await durable.append({ event: 'startup_env_snapshot', cwd: process.cwd(),
+  sizingLeverage: entrySizingLeverage, leverageChangesEnabled: authorization.grants.setLeverage,
   directOrders: process.env.LBANK_DIRECT_ORDERS ?? null,
   directH2: process.env.LBANK_DIRECT_H2 ?? null,
   directAfterEntries: process.env.LBANK_DIRECT_AFTER_ENTRIES ?? null,
@@ -327,33 +349,36 @@ let ruleRefresh;
 try {
   await transport.warm();
   console.error('live-multi: transport warm');
+  try {
+    const accountUid = await transport.researchAccountUid().catch(() => null);
+    research = createResearchRecorder({ market, runtime: process.cwd(), journalPath,
+      sessionId: stamp, startedAt: started, accountUid,
+      accountLabel: process.env.RESEARCH_ACCOUNT_LABEL || null,
+      settings: { experimentProfile, legacyConstructorMoveThresholdBps: moveThresholdBps } });
+  } catch (error) { console.error('Research recorder startup failed:', error.code || error.name); }
+
   broker = new LbankFuturesBroker({ transport, journal: tap, authorization,
     volumeMultiple: 1, entryFillGraceMs: 800, ruleTtlMs: 30 * 60_000,
     venueSymbols: new Map(pairs.map(pair => [pair.symbol, pair.lbank.symbol])) });
   console.error('live-multi: broker ready');
-  const startup = await broker.account(pairs[0].symbol);
-  if (startup.flat !== true || startup.openOrderCount !== 0) {
-    throw new Error('account_not_flat_at_startup');
+  if (!operatorVerifiedFlat) {
+    const startup = await broker.account(pairs[0].symbol);
+    if (startup.flat !== true || startup.openOrderCount !== 0) {
+      throw new Error('account_not_flat_at_startup');
+    }
   }
-  console.error('live-multi: startup flat verified');
+  const startupExposureSource = operatorVerifiedFlat ? 'operator_verified_flat_for_restart' : 'startup_flat_verified';
+  console.error('live-multi: ' + startupExposureSource);
   if (!await refreshMargin('startup')) throw new Error('margin_balance_unavailable');
   const previousMajorCycle = await readMajorEntryCycle(majorEntryCycleFile);
   majorEntryCycle = prepareMajorEntryCycle(previousMajorCycle,
-    previousMajorCycle?.majorLeverage != null ? previousMajorCycle.ordersPerMajor : ordersPerMajor);
+    previousMajorCycle?.customOrderCount ? previousMajorCycle.ordersPerMajor : ordersPerMajor);
   if (majorEntryCycle !== previousMajorCycle) {
     await saveSchedule(majorEntryCycleFile, majorEntryCycle);
     await durable.append({ event: 'major_entry_cycle_reset', ordersPerMajor: majorEntryCycle.ordersPerMajor });
   }
   console.error('live-multi: margin balance ' + balance);
-  const leverageReady = new Set();
-  const orderReady = symbol => leverageReady.has(symbol) &&
-    broker.rulesCache.get(symbol)?.rules.contractMultiplier === 1;
-  for (const pair of pairs) {
-    try { await broker.setLeverage(pair.symbol, 20); leverageReady.add(pair.symbol); }
-    catch { console.error('live-multi: leverage_set_failed ' + pair.symbol); }
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-  console.error('live-multi: leverage ready ' + leverageReady.size + '/' + pairs.length);
+  const orderReady = symbol => broker.rulesCache.get(symbol)?.rules.contractMultiplier === 1;
   // Instrument rules are static for the session. Warm the cache at startup so a
   // signal never pays for a rules round trip on the dispatch path.
   let rulesReady = 0;
@@ -378,9 +403,13 @@ try {
   // Margin rule, in order of precedence:
   //   1. 60-90% of balance, but never more than 500 USDT per trade;
   //   2. if that band would start above 500, draw uniformly from 100-500 instead.
-  // An exchange margin rejection invalidates the normal 20x sizing assumption
-  // for this symbol. Future signals size conservatively without resubmitting.
-  const marginPlan = symbol => entryMarginPlan(balance, conservativeSizing.has(symbol) ? 10 : 20);
+  // A margin rejection reduces the budget for later signals on that symbol.
+  // The 20x multiplier is local sizing arithmetic and never sets venue leverage.
+  const marginPlan = symbol => {
+    const plan = entryMarginPlan(balance);
+    if (!plan || !conservativeSizing.has(symbol)) return plan;
+    return { ...plan, minUsdt: plan.minUsdt / 2, maxUsdt: plan.maxUsdt / 2 };
+  };
   const persistedEntryOverride = await readEntryOverride(entryOverrideFile);
   dailyEntrySchedule = await readEntrySchedule(entryScheduleFile);
   const jumpThreshold = await readJumpThreshold(jumpThresholdFile);
@@ -388,8 +417,8 @@ try {
   if (!receivedEntryOverride) entryOverride = persistedEntryOverride;
   experiment = new ExperimentProfiles(experimentProfile, profileStateFile);
   const allowNewEntries = (at = Date.now()) => {
+    if(changingControls||experimentError)return false;
     if (!experimentProfile.enabled) return entriesActive(at, entryOverride, dailyEntrySchedule);
-    if (experimentError) return false;
     if (entryOverride?.alwaysActive === true) return true;
     try { return experiment.active(at); }
     catch { experimentError = 'experiment_persistence_failed'; return false; }
@@ -399,13 +428,13 @@ try {
     moveThresholdBps, globalCooldownMs: 60000, pairCooldownMs: 60000, minAttemptGapMs: 20000,
     cooldownJitter: 0.3,
     readyMaxAgeMs: 15_000,
-    canEnter: signal => !operatorDrain && !rotationPending && !checkingSchedule &&
+    canEnter: signal => !changingControls && !operatorDrain && !rotationPending && !checkingSchedule &&
       !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
       balance > 0 && orderReady(signal.symbol),
     risk: { maxNotionalUsdt: 100000, marginPlan,
       maxBaseQuantity: 1e9, slippageBps: 10,
-      holdMsMin: 3000, holdMsMax: 5000, leveragePolicy: 'accept_current', leverage: null,
-      maxHoldMinMs: 300000, maxHoldMaxMs: 1200000, lateExitMinHoldMs: 10_000, lateExitMaxHoldMs: 60_000,
+      holdMsMin: 3000, holdMsMax: 5000, leveragePolicy: 'accept_current', leverage: entrySizingLeverage,
+      lbankStagedExits: true,
       emergencySlippageBps: 30, feeRate: 0.0006,
       marketStopExit: true, closeIocFallbackMs: 1000,
       stopPolicyFor: (symbol, at) => volatility.plan(symbol, at),
@@ -414,13 +443,15 @@ try {
       gapEntryOrderKind: 'ioc', entryReferenceShare,
       cycleRetries: false, cycleEntryCancelDelayMs: 1000, cachedOnlyPreflight: true, manualClosePollMs: 10_000,
       entriesActive: allowNewEntries,
+      entryPolicyRevision:()=>entryPolicyRevision,
       observeCandidate: (signal, quote) => {
         if (experimentProfile.enabled) {
           const plan = jumpGapEntry(signal, quote, broker.cachedRules(signal.symbol), strategy.risk.entryReferenceShare);
           if (plan.ok && Number.isFinite(plan.price)) experiment.observe(signal.symbol, signal.at.wallMs, quote, signal.side, plan.price);
         }
       },
-      entryExperiment: experimentProfile.enabled ? ({ order, quote, at }) => {
+      entryExperiment: ({ order, quote, at }) => {
+        if(!experimentProfile.enabled)return {allowed:true};
         const features = order.random ? null : entryFeatures(quote, order);
         const decision = order.random ? { allowed: true, reason: 'scheduled_major_entry' }
           : tradingDecision(experimentProfile.tradingMode, features);
@@ -433,7 +464,7 @@ try {
           return { allowed: false, reason: experimentError, audit };
         }
         return { ...decision, audit };
-      } : undefined,
+      },
       requireDepth: true } });
   strategy.signals.setThreshold(jumpThreshold);
   strategyRef = strategy;
@@ -444,9 +475,8 @@ try {
     pending.add(work);
     work.catch(() => { failure = 'dispatch_error'; stop.abort(); }).finally(() => pending.delete(work));
   }
-  // The startup check just proved flat with zero open orders: that is the only
-  // point at which local exposure knowledge may be seeded from the venue.
-  strategy.markExposureReady('startup_flat_verified');
+  strategy.markExposureReady(startupExposureSource);
+  await durable.append({ event: 'startup_exposure_ready', source: startupExposureSource });
   await durable.append({ event: 'entry_signal_policy', signalMode: 'confirmed_binance_jump',
     ...confirmedJumpPolicy, thresholdBps: jumpThreshold, confirmations: strategy.signals.confirmations,
     maxAttempts: 1, orderKind: 'ioc', entryReferenceShare });
@@ -696,11 +726,8 @@ try {
           feeds[pair.symbol] = { binance: 0, binanceBook: 0, lbank: 0,
             binanceAt: null, lbankAt: null, binanceExchangeMs: null, lbankExchangeMs: null, invalid: 0 };
           try {
-            await broker.setLeverage(pair.symbol, 20);
             await broker.rules(pair.symbol, { refresh: true });
-            leverageReady.add(pair.symbol);
           } catch (error) {
-            leverageReady.delete(pair.symbol);
             console.error('rotation setup failed ' + pair.symbol + ' ' + error.message);
           }
           await new Promise(resolve => setTimeout(resolve, 220));
@@ -719,7 +746,6 @@ try {
       authorization.scope.symbols.splice(0, authorization.scope.symbols.length, ...after);
       pairs.splice(0, pairs.length, ...nextPairs);
       for (const symbol of removed) {
-        leverageReady.delete(symbol);
         broker.rulesCache.delete(symbol);
         broker.venueSymbols.delete(symbol);
         delete feeds[symbol];
@@ -773,7 +799,7 @@ try {
       const index = (refreshIndex + offset) % symbols.length;
       const symbol = symbols[index];
       const cached = broker.rulesCache.get(symbol);
-      if (!leverageReady.has(symbol) || (cached && now - cached.at < 5 * 60_000)) continue;
+      if (cached && now - cached.at < 5 * 60_000) continue;
       refreshIndex = (index + 1) % symbols.length;
       ruleRefresh = broker.rules(symbol, { refresh: true })
         .catch(error => console.error('live-multi: rule refresh failed ' + symbol + ' ' + error.message))
@@ -810,17 +836,6 @@ try {
       }
       const orderKind = Math.random() < 0.5 ? 'market' : 'ioc';
       const queued = majorEntryCycle;
-      const majorLeverage = queued.majorLeverage ?? 20;
-      let restoreLeverage = false;
-      try {
-      if (majorLeverage !== 20) {
-        const account = await broker.account(symbol);
-        if (account.flat !== true || account.openOrderCount !== 0) return;
-        leverageReady.delete(symbol);
-        restoreLeverage = true;
-        await broker.setLeverage(symbol, majorLeverage);
-        await broker.rules(symbol, { refresh: true });
-      }
       if (stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
       const claimed = { ...queued, pending: queued.pending.slice(1) };
       await saveSchedule(majorEntryCycleFile, claimed);
@@ -831,7 +846,7 @@ try {
       majorEntryCycle = claimed;
       if (stop.signal.aborted) return;
       console.error('random_entry ' + symbol + ' ' + orderKind);
-      const result = await strategyRef.randomEntry({ symbol, orderKind, majorLeverage, holdMsMin: 300_000, holdMsMax: 900_000 });
+      const result = await strategyRef.randomEntry({ symbol, orderKind, holdMsMin: 300_000, holdMsMax: 900_000 });
       if (result.skipped && result.skipped !== 'unfilled') {
         await saveSchedule(majorEntryCycleFile, queued);
         majorEntryCycle = queued;
@@ -839,18 +854,6 @@ try {
         await durable.append({ event: 'major_entry_deferred', symbol, reason: result.skipped });
       }
       console.error('random_entry_result ' + JSON.stringify(result));
-      } finally {
-        if (restoreLeverage) {
-          const account = await broker.account(symbol).catch(() => null);
-          if (account?.flat === true && account.openOrderCount === 0) {
-            try {
-              await broker.setLeverage(symbol, 20);
-              await broker.rules(symbol, { refresh: true });
-              leverageReady.add(symbol);
-            } catch { console.error('Major leverage restore failed for ' + symbol); }
-          }
-        }
-      }
     } catch (error) {
       nextMajorEntryAttemptAt = Date.now() + 5000;
       console.error('random_entry_error ' + String(error?.message ?? error));
@@ -877,8 +880,13 @@ try {
   const deadline = maxSeconds > 0 ? started + maxSeconds * 1000 : Infinity;
   if (!operatorDrain && process.connected) process.send('running');
   let drainVerified = false;
+  let operatorRestartCompleted = false;
   while (!stop.signal.aborted && Date.now() < deadline) {
     if (operatorDrain && !strategy.busy && !checkingSchedule && !rotationWork && pending.size === 0) {
+      if (restartDrain && !strategy.halted && !strategy.entriesBlocked) {
+        operatorRestartCompleted = true;
+        break;
+      }
       const account = await broker.account(pairs[0].symbol).catch(() => null);
       if (account?.flat === true && account.openOrderCount === 0) {
         drainVerified = true;
@@ -899,7 +907,7 @@ try {
   // Verify the account is genuinely flat before claiming success. A dispatch
   // error must never be masked by an earlier completed trade.
   let finalAccount = null;
-  for (let attempt = 0; attempt < 4 && finalAccount === null; attempt++) {
+  for (let attempt = 0; !operatorRestartCompleted && attempt < 4 && finalAccount === null; attempt++) {
     try { finalAccount = await broker.account(pairs[0].symbol); }
     catch { if (attempt < 3) await new Promise(r => setTimeout(r, 600 * (attempt + 1))); }
   }
@@ -909,9 +917,11 @@ try {
     await new Promise(r => setTimeout(r, 800));
     try { finalAccount = await broker.account(pairs[0].symbol); } catch { /* keep last reading */ }
   }
-  if (finalAccount === null) failure = failure ?? 'final_account_unverified';
-  else if (finalAccount.flat !== true || finalAccount.openOrderCount !== 0) failure = 'exposure_at_exit';
-  success = (completedTrades > 0 || drainVerified) && failure === null;
+  if (!operatorRestartCompleted) {
+    if (finalAccount === null) failure = failure ?? 'final_account_unverified';
+    else if (finalAccount.flat !== true || finalAccount.openOrderCount !== 0) failure = 'exposure_at_exit';
+  }
+  success = (completedTrades > 0 || drainVerified || operatorRestartCompleted) && failure === null;
   if (!success && failure === null) failure = 'no_trade_before_deadline';
   stop.abort();
   for (const t of socketTimers) clearTimeout(t);
@@ -924,8 +934,8 @@ try {
     completedTrades, lastFlatAt, balance, startingBalance, profitTargetUsdt,
     profitUsdt: startingBalance !== null && Number.isFinite(balance) ? +(balance - startingBalance).toFixed(2) : null,
     marginRange: marginPlan(),
-    leverageReady: leverageReady.size,
-    flat: flatRow, finalAccount, journal: journalPath, authorization: { approvalId: authorization.approvalId,
+    sizingLeverage: entrySizingLeverage,
+    flat: flatRow, finalAccount, operatorRestartCompleted, journal: journalPath, authorization: { approvalId: authorization.approvalId,
       symbols: symbols.length, maxOrderNotionalUsdt: authorization.scope.maxOrderNotionalUsdt,
       moveThresholdBps, leveragePolicy: authorization.scope.leveragePolicy,
       holdMsMin: authorization.exit.holdMsMin, holdMsMax: authorization.exit.holdMsMax } };
@@ -933,6 +943,7 @@ try {
   summaryWritten = true;
   clearInterval(keepAlive);
   await durable.close();
+  await research?.close();
   const { writeFile } = await import('node:fs/promises');
   await writeFile(resultPath, JSON.stringify(summary, null, 2) + '\n');
   console.log(JSON.stringify(summary, null, 2));
@@ -950,6 +961,7 @@ try {
   console.error(JSON.stringify({ failed: true, reason: String(error?.message ?? error) }));
   clearInterval(keepAlive);
   try { await durable.close(); } catch {}
+  await research?.close().catch(() => {});
   try { await lock.release(); } catch {}
   try { await transport.close(); } catch {}
   process.exitCode = 1;

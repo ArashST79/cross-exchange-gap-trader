@@ -11,8 +11,9 @@ function sameLevels(left, right) {
 }
 
 export class PriceWindows {
-  constructor(dir = 'price-windows', { maxRows = Infinity, maxCaptures = Infinity, sampleEvery = 1 } = {}) {
+  constructor(dir = 'price-windows', { maxRows = Infinity, maxCaptures = Infinity, sampleEvery = 1, afterMs = 1500 } = {}) {
     this.dir = dir;
+    this.afterMs = afterMs;
     this.maxRows = maxRows;
     this.maxCaptures = maxCaptures;
     if (!Number.isSafeInteger(sampleEvery) || sampleEvery < 1) throw Error('Invalid price-window sample interval');
@@ -24,6 +25,7 @@ export class PriceWindows {
     this.activeBySymbol = new Map();
     this.lastBook = new Map();
     this.directoryReady = null;
+    this.writes = new Set();
   }
 
   push(row) {
@@ -64,7 +66,7 @@ export class PriceWindows {
     }
   }
 
-  event(row) {
+  event(row, onSaved) {
     const rootId = row.signal?.id ?? row.signalId;
     const id = row.event === 'entry_retry_ready' ? rootId + '-try-' + row.attemptNumber : rootId;
     const at = row.signal?.at?.wallMs ?? row.at?.wallMs ?? row.at;
@@ -72,7 +74,7 @@ export class PriceWindows {
       if (this.active.size + this.saving >= this.maxCaptures) return;
       const symbol = row.signal?.symbol ?? row.symbol;
       const start = at - 1000;
-      const end = at + 1500;
+      const end = at + this.afterMs;
       const capture = { signalId: id, originalSignalId: rootId, symbol, anchor: at, start, end,
         basis: 'local receipt time; exchange timestamps shown separately',
         ...(this.sampleEvery > 1 && { priceSampling: { every: this.sampleEvery, per: ['symbol', 'venue', 'kind'] } }),
@@ -85,7 +87,8 @@ export class PriceWindows {
         this.activeBySymbol.set(symbol, captures);
       }
       captures.add(capture);
-      setTimeout(() => void this.save(capture), 1650);
+      capture.timer = setTimeout(() => this.startSave(capture), this.afterMs + 150);
+      capture.onSaved = onSaved;
     }
     for (const capture of this.active.values()) {
       if (capture.originalSignalId === rootId && at >= capture.start && at <= capture.end) {
@@ -94,11 +97,27 @@ export class PriceWindows {
     }
   }
 
-  async save(capture) {
+  startSave(capture) {
+    clearTimeout(capture.timer);
+    const { timer, onSaved, ...data } = capture;
+    const task = this.save(data, capture, onSaved);
+    this.writes.add(task);
+    void task.finally(() => this.writes.delete(task));
+  }
+
+  async flush() {
+    for (const capture of this.active.values()) {
+      if (Date.now() < capture.end) capture.endedEarly = true;
+      this.startSave(capture);
+    }
+    await Promise.all(this.writes);
+  }
+
+  async save(capture, original, onSaved) {
     this.saving++;
     this.active.delete(capture.signalId);
     const captures = this.activeBySymbol.get(capture.symbol);
-    captures.delete(capture);
+    captures.delete(original);
     if (!captures.size) this.activeBySymbol.delete(capture.symbol);
     capture.rows.sort((a, b) => a.receiptMs - b.receiptMs);
     try {
@@ -108,6 +127,7 @@ export class PriceWindows {
       });
       await this.directoryReady;
       await writeFile(join(this.dir, capture.signalId + '.json'), JSON.stringify(capture));
+      onSaved?.(capture);
     } catch (error) {
       console.error('price window save failed', error.message);
     } finally {

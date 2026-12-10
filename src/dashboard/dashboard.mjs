@@ -3,12 +3,13 @@ import { profileFile, profileStateFile, readProfile, validateProfile } from '../
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { parseEnv } from 'node:util';
 import { mkdir, open, readdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { journalModel } from './journal-model.mjs';
 import { createPositionTimelines, positionTimelinePath } from '../bitunix/position-timeline.mjs';
-import { majorEntryCycleFile, readMajorEntryCycle, validMajorSettings } from '../live/major-entry-cycle.mjs';
+import { majorEntryCycleFile, readMajorEntryCycle, validMajorCount } from '../live/major-entry-cycle.mjs';
 import { entryOverrideFile, entryScheduleFile, entryScheduleStatus, makeEntryOverride, readEntryOverride, readEntrySchedule } from '../live/entry-hours.mjs';
 import { defaultDailySchedule, validateDailySchedule } from '../live/daily-entry-schedule.mjs';
 import { saveSchedule } from '../live/random-schedule.mjs';
@@ -21,6 +22,7 @@ const roots = process.env.DASHBOARD_JOURNAL_DIR
       pathToFileURL(resolve(process.env.LBANK_RUNTIME_DIR ?? 'journals/lbank-cycle') + sep)];
 const port = Number(process.argv[2] ?? 8793);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('invalid dashboard port');
+const instance = randomUUID();
 const localHost = '127.0.0.1:' + port;
 const localOrigin = 'http://' + localHost;
 const runtimeDirectory = resolve(process.env.LBANK_RUNTIME_DIR ?? 'journals/lbank-cycle');
@@ -36,8 +38,43 @@ let runner = null;
 let runnerStatus = runnerConfigured ? 'Ready to start' : 'Live launch is disabled';
 let drainAction = null;
 let runnerReady = false;
+let restartingProject = false;
 
-function sendRunnerControl(child, action, threshold, leverage, schedule) {
+async function restartProject(resumeLive) {
+  restartingProject = true;
+  runnerStatus = 'Reloading dashboard…';
+  const cwd = fileURLToPath(new URL('../../', assetRoot));
+  let config;
+  try {
+    config = await readFile(join(cwd, '.env'), 'utf8').then(parseEnv).catch(error => {
+      if (error.code === 'ENOENT') return {};
+      throw error;
+    });
+  } catch {
+    restartingProject = false;
+    runnerStatus = 'Could not reload the project configuration';
+    return;
+  }
+  server.close(() => {
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), String(port),
+      '--previous-pid=' + process.pid, ...(resumeLive ? ['--resume-live'] : [])], {
+      cwd, env: { ...process.env, ...config }, detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+    });
+    child.once('message', message => {
+      if (message === 'dashboard-listening') process.exit(0);
+    });
+    child.once('error', error => console.error('Dashboard restart failed:', error.message));
+    child.once('close', () => {
+      restartingProject = false;
+      runnerStatus = 'Could not restart the dashboard';
+      server.listen(port, '127.0.0.1');
+    });
+  });
+  // The restart response has finished. Release polling/keep-alive sockets on this port.
+  server.closeAllConnections();
+}
+
+function sendRunnerControl(child, action, threshold, schedule, profile) {
   return new Promise(resolve => {
     const id = randomUUID();
     function finish(error) {
@@ -53,14 +90,15 @@ function sendRunnerControl(child, action, threshold, leverage, schedule) {
     const timeout = setTimeout(() => finish('Runner did not confirm the change. Check the current value.'), 3000);
     child.on('message', onMessage);
     child.once('exit', onExit);
-    child.send({ type: 'lbank-controls', id, action, threshold, leverage, schedule }, error => {
+    child.send({ type: 'lbank-controls', id, action, threshold, schedule, profile }, error => {
       if (error) finish('Could not reach the runner');
     });
   });
 }
 
-function startLbankRunner() {
-  const child = spawn(process.execPath, [fileURLToPath(new URL('../../scripts/run-lbank-cycle.mjs', assetRoot))], {
+function startLbankRunner(restarting = false) {
+  const script = fileURLToPath(new URL('../../scripts/run-lbank-cycle.mjs', assetRoot));
+  const child = spawn(process.execPath, [script, ...(restarting ? ['--operator-verified-flat'] : [])], {
     cwd: fileURLToPath(new URL('../../', assetRoot)),
     env: { ...process.env, LBANK_ENABLE_LIVE: '1' },
     stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
@@ -86,7 +124,11 @@ function startLbankRunner() {
     runner = null;
     drainAction = null;
     if (action === 'restart-live' && code === 0) {
-      startLbankRunner();
+      startLbankRunner(true);
+      return;
+    }
+    if (action === 'restart-project') {
+      void restartProject(code === 0);
       return;
     }
     runnerStatus = code === 0 ? 'Live runner stopped' :
@@ -241,7 +283,7 @@ async function poll() {
   setTimeout(poll, 3000).unref();
 }
 await poll();
-createServer(async (req, res) => {
+const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://127.0.0.1').pathname;
   if (path === '/api/lbank-runner') {
     const reply = (status, body) => res.writeHead(status, {
@@ -252,13 +294,19 @@ createServer(async (req, res) => {
       // Reconcile a runner save even if its acknowledgement arrived after the request timed out.
       try { dailyEntrySchedule = await readEntrySchedule(dailySchedulePath); }
       catch { return reply(500, { status: 'Could not read the saved daily schedule.' }); }
-      return reply(200, { canStart: runnerConfigured && !runner,
+      const experimentProfile = readProfile(join(runtimeDirectory, profileFile));
+      return reply(200, { instance, canStart: runnerConfigured && !runner && !restartingProject,
+      canRestartProject: runnerConfigured && !drainAction && !restartingProject && (!runner || runner.connected),
       canStop: Boolean(runnerReady && runner?.connected && !drainAction), status: runnerStatus,
+      researchUpload: await readFile(join(runtimeDirectory, 'research-upload/status.json'), 'utf8').then(JSON.parse).catch(() => null),
       canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
-      experimentProfile: readProfile(join(runtimeDirectory, profileFile)),
-      canSetExperiment: runnerConfigured && !runner && !savingEntryOverride,
+      experimentProfile,
+      canSetExperiment: runnerConfigured && !restartingProject && !savingEntryOverride && !drainAction && (!runner || (runnerReady && runner.connected)),
+      canSetExperimentLive: Boolean(runnerReady && runner?.connected && !drainAction && !savingEntryOverride && !restartingProject),
+      canResetHunterUsage: Boolean(experimentProfile.enabled && runnerReady && runner?.connected && !drainAction &&
+        !savingEntryOverride && !restartingProject),
       canSetHunterLive: Boolean(runnerReady && runner?.connected && !drainAction && !savingEntryOverride &&
-        readProfile(join(runtimeDirectory, profileFile)).enabled),
+        experimentProfile.enabled),
       hunterState: await readFile(join(runtimeDirectory, profileStateFile), 'utf8').then(JSON.parse).catch(() => null),
       dailyEntrySchedule: dailyEntrySchedule ?? defaultDailySchedule(),
       customEntrySchedule: Boolean(dailyEntrySchedule),
@@ -273,7 +321,8 @@ createServer(async (req, res) => {
       return reply(403, { status: 'Start from the local dashboard' });
     }
     if (!runnerConfigured) return reply(409, { status: runnerStatus });
-    if (savingEntryOverride && ['start-live', 'restart-live'].includes(action)) return reply(409, { status: 'Wait for the schedule change to finish.' });
+    if (restartingProject) return reply(409, { status: runnerStatus });
+    if (savingEntryOverride && ['start-live', 'restart-live', 'restart-project'].includes(action)) return reply(409, { status: 'Wait for the schedule change to finish.' });
     if (savingEntryPriceWeight && action === 'start-live') return reply(409, { status: 'Wait for the entry price change to finish.' });
     if (action === 'set-entry-price-weight') {
       const input = req.headers['x-lbank-entry-price-weight'];
@@ -298,6 +347,18 @@ createServer(async (req, res) => {
         savingEntryPriceWeight = false;
       }
     }
+    if (action === 'reset-hunter-usage') {
+      if (savingEntryOverride || !runnerReady || !runner?.connected || drainAction ||
+          !readProfile(join(runtimeDirectory, profileFile)).enabled) {
+        return reply(409, { status: 'Hunter can be reset while it is enabled and the runner is ready.' });
+      }
+      savingEntryOverride = true;
+      try {
+        const error = await sendRunnerControl(runner, action);
+        if (error) return reply(409, { status: error });
+        return reply(200, { status: 'Hunter usage reset. The current schedule was recalculated.' });
+      } finally { savingEntryOverride = false; }
+    }
     if (action === 'set-experiment-profile') {
       if (savingEntryOverride) return reply(409, { status: 'Another schedule change is pending.' });
       savingEntryOverride = true;
@@ -307,13 +368,11 @@ createServer(async (req, res) => {
         let profile;
         try { profile = validateProfile(JSON.parse(body)); } catch (e) { return reply(400, { status: e.message }); }
         if (runner) {
-          const current = readProfile(join(runtimeDirectory, profileFile));
-          if (!runnerReady || !runner.connected || drainAction || !current.enabled ||
-            profile.enabled !== current.enabled || profile.tradingMode !== current.tradingMode)
-            return reply(409, { status: 'Only the Hunter schedule can change while the runner is active.' });
-          const error = await sendRunnerControl(runner, 'set-hunter-variation', profile.hunterVariation);
+          if (!runnerReady || !runner.connected || drainAction)
+            return reply(409, { status: 'Wait until the runner is ready before changing modes.' });
+          const error = await sendRunnerControl(runner, 'set-experiment-profile', null, null, profile);
           if (error) return reply(409, { status: error });
-          return reply(200, { status: 'Hunter schedule saved.', experimentProfile: profile });
+          return reply(200, { status: 'Trading mode and schedule applied live. Existing positions keep their exit plans.', experimentProfile: profile });
         }
         await mkdir(runtimeDirectory, { recursive: true });
         await saveSchedule(join(runtimeDirectory, profileFile), profile);
@@ -336,7 +395,7 @@ createServer(async (req, res) => {
         try { schedule = { ...validateDailySchedule(JSON.parse(body)), revision: randomUUID() }; }
         catch (error) { return reply(400, { status: error instanceof SyntaxError ? 'Invalid schedule JSON.' : error.message }); }
         if (runner) {
-          const error = await sendRunnerControl(runner, action, null, null, schedule);
+          const error = await sendRunnerControl(runner, action, null, schedule);
           if (error) return reply(409, { status: error });
         } else {
           await mkdir(runtimeDirectory, { recursive: true });
@@ -351,13 +410,12 @@ createServer(async (req, res) => {
     if (['set-gap', 'defer-major', 'set-major'].includes(action)) {
       if (!runnerReady || !runner?.connected || drainAction) return reply(409, { status: runnerStatus });
       const threshold = Number(req.headers[action === 'set-major' ? 'x-lbank-major-count' : 'x-lbank-gap-bps']);
-      const leverage = Number(req.headers['x-lbank-major-leverage']);
       if (action === 'set-gap' && !validJumpThreshold(threshold)) {
         return reply(400, { status: 'Enter a positive gap threshold in basis points' });
       }
-      if (action === 'set-major' && !validMajorSettings(threshold, leverage))
-        return reply(400, { status: 'Enter a positive whole order count and leverage from 10× to 50×' });
-      const error = await sendRunnerControl(runner, action, threshold || null, leverage || null);
+      if (action === 'set-major' && !validMajorCount(threshold))
+        return reply(400, { status: 'Enter a positive whole order count' });
+      const error = await sendRunnerControl(runner, action, threshold || null);
       return error ? reply(409, { status: error }) : reply(200, { status: 'Applied' });
     }
     if (['hours-active', 'hours-idle', 'hours-scheduled', 'hours-always'].includes(action)) {
@@ -378,19 +436,24 @@ createServer(async (req, res) => {
         savingEntryOverride = false;
       }
     }
-    if (!['start-live', 'stop-live', 'restart-live'].includes(action)) {
+    if (action === 'restart-project' && !runner) {
+      res.once('finish', () => void restartProject(false));
+      restartingProject = true;
+      return reply(202, { status: 'Reloading dashboard…' });
+    }
+    if (!['start-live', 'stop-live', 'restart-live', 'restart-project'].includes(action)) {
       return reply(400, { status: 'Unknown runner action' });
     }
     if (action === 'start-live') {
       if (runner) return reply(409, { status: runnerStatus });
       startLbankRunner();
     } else {
-      if (!runnerReady || !runner?.connected || drainAction) return reply(409, { status: runnerStatus });
+      if ((!runnerReady && action !== 'restart-project') || !runner?.connected || drainAction) return reply(409, { status: runnerStatus });
       const child = runner;
       drainAction = action;
-      runnerStatus = action === 'restart-live' ? 'Restart queued. Waiting for a flat account.' :
+      runnerStatus = action !== 'stop-live' ? 'Restart queued. Finishing current runner work.' :
         'Stopping after active orders and positions are resolved.';
-      child.send('drain', error => {
+      child.send(action === 'stop-live' ? 'drain' : 'drain-for-restart', error => {
         if (!error || runner !== child) return;
         drainAction = null;
         runnerStatus = 'Could not send stop request';
@@ -415,4 +478,18 @@ createServer(async (req, res) => {
   if (!asset) { res.writeHead(404).end(); return; }
   res.writeHead(200, { 'Content-Type': asset.type + '; charset=utf-8', 'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff' }).end(asset.body);
-}).listen(port, '127.0.0.1', () => console.log('Execution dashboard http://127.0.0.1:' + port + '/'));
+});
+server.listen(port, '127.0.0.1', () => {
+  console.log('Execution dashboard http://127.0.0.1:' + port + '/');
+  const previous = process.argv.find(arg => arg.startsWith('--previous-pid='))?.split('=')[1];
+  if (previous) {
+    const statePath = resolve('runtime/setup-dashboard.json');
+    void readFile(statePath, 'utf8').then(JSON.parse).then(state => {
+      if (String(state.pid) === previous && state.port === port) return saveSchedule(statePath, { ...state, pid: process.pid });
+    }).catch(() => {});
+  }
+  if (previous && process.connected) process.send('dashboard-listening', () => {
+    if (process.connected) process.disconnect();
+  });
+  if (runnerConfigured && process.argv.includes('--resume-live')) startLbankRunner(true);
+});

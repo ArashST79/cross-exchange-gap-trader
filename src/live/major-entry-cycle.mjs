@@ -6,8 +6,7 @@ export const ordersPerMajor = 10;
 const minDelayMs = 2 * 60_000;
 const maxDelayMs = 4 * 60_000;
 const whole = value => Number.isSafeInteger(value) && value >= 0;
-export const validMajorSettings = (threshold, leverage) => whole(threshold) && threshold > 0 &&
-  Number.isInteger(leverage) && leverage >= 10 && leverage <= 50;
+export const validMajorCount = threshold => whole(threshold) && threshold > 0;
 
 export async function readMajorEntryCycle(path) {
   let state;
@@ -17,7 +16,7 @@ export async function readMajorEntryCycle(path) {
     throw error;
   }
   const threshold = state?.ordersPerMajor ?? 4;
-  if (!validMajorSettings(threshold, state?.majorLeverage ?? 20) ||
+  if (!validMajorCount(threshold) ||
       !whole(state?.count) || !whole(state.extraOrders ?? 0) ||
       !Number.isSafeInteger(threshold + (state.extraOrders ?? 0)) ||
       state.count >= threshold + (state.extraOrders ?? 0) ||
@@ -27,12 +26,17 @@ export async function readMajorEntryCycle(path) {
         slot.at - slot.after < minDelayMs || slot.at - slot.after > maxDelayMs)) {
     throw new Error('invalid major-entry cycle state');
   }
+  // Previously a saved leverage value marked an operator-configured order count.
+  if (state.majorLeverage != null) {
+    state.customOrderCount = true;
+    delete state.majorLeverage;
+  }
   return state;
 }
 
-export function setMajorSettings(state, threshold, leverage, now = Date.now(), draw = randomInt) {
-  if (!validMajorSettings(threshold, leverage)) throw Error('Invalid major entry settings');
-  const next = { ...state, ordersPerMajor: threshold, majorLeverage: leverage };
+export function setMajorOrderCount(state, threshold, now = Date.now(), draw = randomInt) {
+  if (!validMajorCount(threshold)) throw Error('Invalid major entry order count');
+  const next = { ...state, ordersPerMajor: threshold, customOrderCount: true };
   if (next.count < threshold + (next.extraOrders ?? 0)) return next;
   const { extraOrders, ...base } = next;
   return { ...base, count: 0, pending: [...next.pending, { after: now, at: now + draw(minDelayMs, maxDelayMs + 1) }] };

@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { countGapOrder, deferMajorEntry, ordersPerMajor, prepareMajorEntryCycle, verifyMajorEntryExposure } from './major-entry-cycle.mjs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { countGapOrder, deferMajorEntry, ordersPerMajor, prepareMajorEntryCycle, readMajorEntryCycle,
+  setMajorOrderCount, verifyMajorEntryExposure } from './major-entry-cycle.mjs';
+
+test('old major leverage settings preserve the custom count and pending entries only', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'lbank-major-cycle-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'cycle.json');
+  const pending = [{ after: 1000, at: 181000 }];
+  await writeFile(path, JSON.stringify({ ordersPerMajor: 6, majorLeverage: 45, count: 3, pending }));
+  const saved = await readMajorEntryCycle(path);
+  assert.deepEqual(saved, { ordersPerMajor: 6, customOrderCount: true, count: 3, pending });
+  assert.deepEqual(setMajorOrderCount(saved, 8), { ...saved, ordersPerMajor: 8 });
+});
 
 test('only venue-acknowledged gap opens count toward a delayed major entry', () => {
   const initial = prepareMajorEntryCycle(null);

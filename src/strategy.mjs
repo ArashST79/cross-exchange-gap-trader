@@ -1,3 +1,4 @@
+import { drawLbankExitPolicy, stagedExitGapBps } from './live/lbank-exit-policy.mjs';
 import {runCycleEntries} from './live/cycle-retries.mjs';
 import {LbankCycleClock,awaitEntryCycle} from './live/cycle-entry.mjs';
 import { jumpGapEntry } from './live/jump-gap-entry.mjs';
@@ -220,26 +221,24 @@ export function estimateNetBps({ side, entryPrice, quantity, entryFees, exitPric
 export function decideExit({ side, entryPrice, quantity, entryFees, feeRate, exitPrice,
   lbankBid, lbankAsk, binanceBid, binanceAsk, elapsedMs, maxHoldMs,
   stopBps = EXIT_STOP_BPS, minHoldMs = EXIT_MIN_HOLD_MS,
-  gapGateMs = EXIT_MIN_HOLD_MS, gapBpsOverride = null, gapBeforeWatch = false }) {
+  gapGateMs = EXIT_MIN_HOLD_MS, gapBpsOverride = null, gapBeforeWatch = false, gapSteps = null }) {
   const pnl = estimateNetBps({ side, entryPrice, quantity, entryFees, exitPrice, feeRate });
   const gap = exitGapBps({ side, lbankBid, lbankAsk, binanceBid, binanceAsk });
-  // The stop is the safety net and applies from the first fill, inside the 10 s
-  // window too. It is a software close, never a resting stop order at the venue.
+  // The stop applies from the first fill, before any gap-exit holding gate. It is a software close, never a resting stop order at the venue.
   if (pnl && pnl.netBps <= -stopBps) {
     return { reason: 'stop_loss_'+stopBps+'bps', ...pnl, gapBps: gap };
   }
   // Monitoring only. Widening the stop moves this threshold proportionally.
   const watchBps = Math.floor(stopBps / 2);
   const watching = pnl && pnl.netBps <= -watchBps;
-  if (watching && !gapBeforeWatch) {
+  if (watching && !gapBeforeWatch && !gapSteps) {
     return { reason: 'watch_' + watchBps + 'bps', watchBps, ...pnl, gapBps: gap };
   }
   if (elapsedMs >= maxHoldMs) return { reason: 'maximum_hold', ...pnl, gapBps: gap };
-  // Gap exits are gated by time. Half of the trades use the standard gate (from
-  // the 10 s minimum hold, 10 bps until 60 s); the other half allow no gap exit at
-  // all until 1 minute, then require the late threshold.
+  // Staged LBank plans use their elapsed-time tiers; older venue plans retain
+  // their existing gate and optional threshold override.
   if (elapsedMs >= gapGateMs) {
-    const required = gapBpsOverride ?? requiredExitGapBps(elapsedMs);
+    const required = gapSteps ? stagedExitGapBps(gapSteps, elapsedMs) : gapBpsOverride ?? requiredExitGapBps(elapsedMs);
     if (gap !== null && gap >= required) return { reason: 'opposite_gap', ...pnl, gapBps: gap, requiredGapBps: required };
   }
   if (watching) return { reason: 'watch_' + watchBps + 'bps', watchBps, ...pnl, gapBps: gap };
@@ -470,7 +469,7 @@ export class Strategy {
       }
       // The deadline is absolute in intent, but it still waits for a price: the
       // bot never sends an exit it cannot price.
-      if (elapsed >= plan.maxHoldMs) {
+      if (elapsed >= plan.maxHoldMs && !plan.gapSteps) {
         await this.journal({ event: 'exit_decision', signalId: signal.id, symbol, reason: 'maximum_hold',
           elapsedMs: elapsed, deadlineAt: plan.deadlineAt,
           binanceBookAvailable: Boolean(bb?.usable), at: now });
@@ -481,6 +480,7 @@ export class Strategy {
       const decision = decideExit({ side, entryPrice: plan.entryPrice, quantity: plan.quantity,
         entryFees: plan.entryFees, feeRate: plan.feeRate, exitPrice,
         gapGateMs: plan.gapGateMs ?? (plan.gapMode === 'late' ? EXIT_LATE_GAP_GATE_MS : EXIT_MIN_HOLD_MS),
+        gapSteps: plan.gapSteps,
         gapBpsOverride: plan.gapMode === 'late' ? EXIT_GAP_LATE_BPS : null,
         gapBeforeWatch: plan.gapMode === 'late' && positive(this.risk?.lateExitMaxHoldMs),
         lbankBid: lb.bid, lbankAsk: lb.ask,
@@ -735,8 +735,9 @@ export class Strategy {
     return Number((cap * u).toPrecision(12));
   }
 
-  // Deadline draw, skewed to the long end of the configured window.
+  // Staged LBank deadlines are uniform; legacy plans retain their original draw.
   drawPositionPolicy() {
+    if (this.risk.lbankStagedExits === true) return drawLbankExitPolicy(this.exitGapMode);
     const gapMode = this.exitGapMode === 'random'
       ? (Math.random() < EXIT_LATE_GAP_SHARE ? 'late' : 'standard') : this.exitGapMode;
     const maxHoldMs = gapMode === 'late' && positive(this.risk.lateExitMaxHoldMs)
@@ -1036,16 +1037,16 @@ export class Strategy {
       // by recovery, reconnection or additional partial fills.
       const clockStart = entry.observed.wallMs;
       const holdPolicy = entryState.holdPolicy ??= this.drawPositionPolicy();
-      const { maxHoldMs, gapMode, gapGateMs } = holdPolicy;
+      const { maxHoldMs, gapMode, gapGateMs, gapSteps } = holdPolicy;
       const deadlineAt = clockStart + maxHoldMs;
       const stopPolicy = this.risk.stopPolicyFor?.(signal.symbol, clockStart) ?? { stopBps: EXIT_STOP_BPS };
       entryState.exitPlan = { clockStart, deadlineAt, maxHoldMs, entryPrice, entryFees, feeRate,
-        quantity: entryQty, side: signal.side, gapMode, gapGateMs, ...stopPolicy };
+        quantity: entryQty, side: signal.side, gapMode, gapGateMs, gapSteps, ...stopPolicy };
       await this.journal({ event: 'exit_plan', signalId: signal.id, symbol: signal.symbol,
         entryFillAt: clockStart, maxHoldMs, deadlineAt, quantity: entryQty, entryPrice,
         entryFees: +entryFees.toFixed(8), feeRate, ...stopPolicy,
-        minHoldMs: EXIT_MIN_HOLD_MS, gapEarlyBps: EXIT_GAP_EARLY_BPS, gapLateBps: EXIT_GAP_LATE_BPS,
-        gapMode, gapGateMs,
+        minHoldMs: gapGateMs, gapEarlyBps: EXIT_GAP_EARLY_BPS, gapLateBps: EXIT_GAP_LATE_BPS,
+        gapMode, gapGateMs, gapSteps: holdPolicy.gapSteps,
         at: this.now() });
       const outcome = await this.exitWithPolicy(entryState, rules);
       const decision = { reason: outcome.reason };
@@ -1243,14 +1244,14 @@ export class Strategy {
       const gapGateMs = holdPolicy.gapGateMs ?? EXIT_MIN_HOLD_MS;
       const stopPolicy = this.risk.stopPolicyFor?.(signal.symbol, clockStart) ?? { stopBps: EXIT_STOP_BPS };
       entryState.exitPlan = { clockStart, deadlineAt: clockStart + maxHoldMs, maxHoldMs,
-        entryPrice, entryFees, feeRate, quantity: qty, side, gapMode, gapGateMs, ...stopPolicy };
+        entryPrice, entryFees, feeRate, quantity: qty, side, gapMode, gapGateMs, gapSteps: holdPolicy.gapSteps, ...stopPolicy };
       await this.journal({ event: 'exit_plan', signalId: signal.id, symbol: signal.symbol,
         entryFillAt: clockStart,
         clockStartSource: entryState.entry?.observed ? 'entry_observation' : 'recovery_confirmation',
         maxHoldMs, deadlineAt: entryState.exitPlan.deadlineAt, quantity: qty, entryPrice,
-        entryFees: +entryFees.toFixed(8), feeRate, ...stopPolicy, minHoldMs: EXIT_MIN_HOLD_MS,
+        entryFees: +entryFees.toFixed(8), feeRate, ...stopPolicy, minHoldMs: gapGateMs,
         gapEarlyBps: EXIT_GAP_EARLY_BPS, gapLateBps: EXIT_GAP_LATE_BPS,
-        gapMode, gapGateMs,
+        gapMode, gapGateMs, gapSteps: holdPolicy.gapSteps,
         random: signal.random === true, priceSource, at: this.now() });
       }
     }
@@ -1386,6 +1387,7 @@ export class Strategy {
   }
 
   async order(signal, phase, order) {
+    const entryPolicyRevision=phase==='open'?this.risk.entryPolicyRevision?.():undefined;
     this.currentOrderId = null;
     const clientOrderId = randomUUID();
     await this.journal({ event: 'order_intent', phase, signalId: signal.id, clientOrderId,
@@ -1514,6 +1516,11 @@ export class Strategy {
       dispatch = this.now();
       if (duration(signal.at, dispatch) > 500) refuse('experiment_signal_stale');
       if (confirmedJumpEntry && !this.signals.canDispatch(signal, dispatch)) refuse('binance_confirmation_expired');
+    }
+    if(phase==='open'){
+      const refuse=reason=>{const error=new Error(reason);error.entryNotSent=true;throw error};
+      if(this.risk.entriesActive?.(this.now().wallMs)===false)refuse('schedule_idle');
+      if(this.risk.entryPolicyRevision&&this.risk.entryPolicyRevision()!==entryPolicyRevision)refuse('entry_policy_changed');
     }
     } catch(error){
       if(error?.entryNotSent===true)await this.journal({event:'order_abandoned',clientOrderId,phase,signalId:signal.id,symbol:signal.symbol,reason:error.message,cycleTiming:error.cycleTiming??cycleTiming,experimentDecision});

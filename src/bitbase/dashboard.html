@@ -9,7 +9,7 @@
 <body>
   <main>
     <header>
-      <div><h1>Bitbase Gap Trader</h1><p class="muted">USDT-M futures</p></div>
+      <div><h1>Bitbase Gap Trader</h1><p class="muted">Kharaki · USDT-M futures</p></div>
       <div class="status"><span id="connection" class="badge" role="status">Connecting</span></div>
     </header>
     <div class="toolbar">
@@ -21,7 +21,7 @@
     </div>
     <section class="metrics" aria-label="Bitbase account">
       <article class="metric"><span>Available margin</span><strong id="balance">—</strong><small>USDT</small></article>
-      <article class="metric"><span>Entry margin budget</span><strong id="sizing">60–90%</strong><small id="budget">Of available margin</small></article>
+      <article class="metric"><span>Entry margin budget</span><strong id="sizing">90%</strong><small id="budget">Of available margin</small></article>
       <article class="metric"><span>Positions</span><strong id="positions">—</strong></article>
       <article class="metric"><span>Open orders</span><strong id="orders">—</strong></article>
     </section>
@@ -106,9 +106,8 @@
           ' @ ' + last.price : '—');
         set('feed', paper?.feedError || ('Fresh books · Bitbase ' + (paper?.bitbaseBookPairs ?? 0) +
           ' · Binance ' + (paper?.binanceBookPairs ?? 0)));
-        set('sizing', Number.isFinite(balance) && marginPlan && marginPlan.maxUsdt !== balance * marginPolicy.maxFraction ?
-          'Capped at ' + marginPolicy.capUsdt + ' USDT' : '60–90%');
-        set('budget', marginPlan ? marginPlan.minUsdt.toFixed(2) + '–' + marginPlan.maxUsdt.toFixed(2) + ' USDT' :
+        set('sizing', '90%');
+        set('budget', marginPlan ? marginPlan.maxUsdt.toFixed(2) + ' USDT · up to 90% of exchange cap' :
           'Of available margin');
       } catch {
         set('connection', 'Account data unavailable');
