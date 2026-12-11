@@ -8,6 +8,8 @@ The live gap runners evaluate the first qualifying Binance move and send a price
 
 ## Quick start on Windows
 
+If you are moving an LBank account to another server, first [identify its trading engine and check runner compatibility](docs/lbank-engines.md).
+
 Install Google Chrome first, then:
 
 1. Download this project from GitHub (**Code → Download ZIP**) and extract it, or pull the latest changes in your existing checkout.
