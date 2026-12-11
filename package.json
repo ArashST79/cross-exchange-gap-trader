@@ -19,6 +19,7 @@
     "dashboard:bitbase": "node src/bitbase/dashboard.mjs",
     "bitbase:probe": "node scripts/bitbase-probe.mjs",
     "lbank:cycle": "node scripts/run-lbank-cycle.mjs",
+    "lbank:v3-history": "node --env-file-if-exists=.env scripts/lbank-v3-history.mjs",
     "rc:forensics": "node scripts/rc-forensics.mjs",
     "rc:watch": "node scripts/rc-auto-watch.mjs",
     "research:status": "node scripts/research-storage.mjs status",
