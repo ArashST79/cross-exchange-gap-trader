@@ -7,7 +7,7 @@ import { entryMarginPlan } from './entry-sizing.mjs';
 const order = { symbol: 'beat_usdt', side: 'short', price: 0.06987, quantity: 2032,
   leverage: 20, requiredMargin: 7, expiresAt: 123456 };
 
-function simulatedVenue() {
+function simulatedVenue(innerText = '') {
   const calls = [];
   const paths = { ORDER_CREATE: '/trade/v1/order/create', ORDER_CANCEL: '/trade/v1/order/cancel',
     POSITION_CLOSE_ALL: '/user/v1/position/close-all', POSITION_UPDATE_LV: '/user/v1/position/adjust-leverage',
@@ -25,12 +25,23 @@ function simulatedVenue() {
   };
   const context = {
     location: { origin: 'https://www.bitbase.com', pathname: '/futures/trade/btc_usdt' },
-    document: { body: { innerText: 'Position (0)\nOpen Orders(0)' } },
+    document: { body: { innerText } },
     window: { __bitbaseMarginSnapshot: snapshot, __next_require__: id => id === 92920 ? { E$: client } : { bl: paths } },
   };
   const browserSession = { run: fn => fn({ eval: expression => runInNewContext(expression, context) }) };
   return { adapter: createBitbaseAdapter({ browserSession }), paths, calls, snapshot, client };
 }
+
+test('entry does not rely on the position or order labels and still skips a reconnect', async () => {
+  for (const [text, expected] of [['', 1], ['Position (0)', 1], ['Position (1)\nOpen Orders(2)', 1], ['Reconnecting...', 0]]) {
+    const { adapter, calls } = simulatedVenue(text);
+    const skipped = [];
+    await adapter.limitEntry({ ...order, accountUid: '123', defaultLeverage: 20,
+      expiresAt: Date.now() + 5000, recordSkip: reason => skipped.push(reason) });
+    assert.equal(calls.length, expected);
+    assert.deepEqual(skipped, expected ? [] : ['browser_reconnecting']);
+  }
+});
 
 test('entry uses cached leverage and one order request, even above the old local margin cap', async () => {
   const { adapter, paths, calls, snapshot } = simulatedVenue();

@@ -196,8 +196,7 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
             !snapshot || Date.now() - snapshot.at > 15000 || snapshot.accountUid !== accountUid ||
             snapshot.mode !== mode || !Array.isArray(snapshot.settings)) return 'unavailable';
         const lines = document.body.innerText.split('\\n').map(line => line.trim());
-        if (lines.includes('Reconnecting...') || !lines.includes('Position (0)') || !lines.includes('Open Orders(0)'))
-          return 'busy';
+        if (lines.includes('Reconnecting...')) return 'busy';
         try {
           await client.post(paths.POSITION_UPDATE_LV, { symbol, positionSide, leverage });
           const rows = await client.get(paths.POSITION_LEVERAGE_LIST, { params: { symbol } });
@@ -251,8 +250,6 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
         const tabSymbol = location.pathname.split('/').at(-1);
         const shown = tabSymbol === order.symbol ? ${readShownLeverage} : null;
         if (lines.includes('Reconnecting...')) return skip('browser_reconnecting');
-        if (!lines.includes('Position (0)')) return skip('browser_zero_positions_not_confirmed');
-        if (!lines.includes('Open Orders(0)')) return skip('browser_zero_open_orders_not_confirmed');
         if (tabSymbol === order.symbol && shown === null) return skip('browser_leverage_unavailable');
         if (tabSymbol === order.symbol && shown !== leverage) return skip('browser_leverage_mismatch');
         if (!Number.isFinite(available)) return skip('browser_wallet_margin_unavailable_or_stale');
