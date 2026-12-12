@@ -32,6 +32,7 @@ const dailySchedulePath = join(runtimeDirectory, entryScheduleFile);
 let dailyEntrySchedule = await readEntrySchedule(dailySchedulePath);
 let savingEntryOverride = false;
 let savingEntryPriceWeight = false;
+const kharaki = process.env.LBANK_PRESET === 'kharaki';
 const runnerConfigured = process.env.DASHBOARD_ALLOW_LBANK_START === '1' &&
   Boolean(process.env.LBANK_WEB_SIGNING_KEY_B64);
 let runner = null;
@@ -299,13 +300,15 @@ const server = createServer(async (req, res) => {
       canRestartProject: runnerConfigured && !drainAction && !restartingProject && (!runner || runner.connected),
       canStop: Boolean(runnerReady && runner?.connected && !drainAction), status: runnerStatus,
       researchUpload: await readFile(join(runtimeDirectory, 'research-upload/status.json'), 'utf8').then(JSON.parse).catch(() => null),
-      canSetHours: runnerConfigured, entrySchedule: entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
+      preset: kharaki ? 'Kharaki' : null,
+      canSetHours: runnerConfigured && !kharaki,
+      entrySchedule: kharaki ? { active:true, alwaysActive:true, nextAt:null } : entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
       experimentProfile,
-      canSetExperiment: runnerConfigured && !restartingProject && !savingEntryOverride && !drainAction && (!runner || (runnerReady && runner.connected)),
-      canSetExperimentLive: Boolean(runnerReady && runner?.connected && !drainAction && !savingEntryOverride && !restartingProject),
-      canResetHunterUsage: Boolean(experimentProfile.enabled && runnerReady && runner?.connected && !drainAction &&
+      canSetExperiment: !kharaki && runnerConfigured && !restartingProject && !savingEntryOverride && !drainAction && (!runner || (runnerReady && runner.connected)),
+      canSetExperimentLive: !kharaki && Boolean(runnerReady && runner?.connected && !drainAction && !savingEntryOverride && !restartingProject),
+      canResetHunterUsage: !kharaki && Boolean(experimentProfile.enabled && runnerReady && runner?.connected && !drainAction &&
         !savingEntryOverride && !restartingProject),
-      canSetHunterLive: Boolean(runnerReady && runner?.connected && !drainAction && !savingEntryOverride &&
+      canSetHunterLive: !kharaki && Boolean(runnerReady && runner?.connected && !drainAction && !savingEntryOverride &&
         experimentProfile.enabled),
       hunterState: await readFile(join(runtimeDirectory, profileStateFile), 'utf8').then(JSON.parse).catch(() => null),
       dailyEntrySchedule: dailyEntrySchedule ?? defaultDailySchedule(),
@@ -319,6 +322,10 @@ const server = createServer(async (req, res) => {
     const action = req.headers['x-lbank-action'];
     if (req.headers.origin !== localOrigin) {
       return reply(403, { status: 'Start from the local dashboard' });
+    }
+    if (kharaki && ['hours-active','hours-idle','hours-scheduled','hours-always','defer-major','set-major',
+      'set-entry-schedule','set-experiment-profile','set-hunter-variation','reset-hunter-usage'].includes(action)) {
+      return reply(409, {status:'Kharaki runs around the clock with signal-driven entries.'});
     }
     if (!runnerConfigured) return reply(409, { status: runnerStatus });
     if (restartingProject) return reply(409, { status: runnerStatus });

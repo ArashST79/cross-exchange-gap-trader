@@ -865,6 +865,8 @@ async function refreshLbankRunner() {
       set('majorSettingsCurrent', (state.majorSettings.ordersPerMajor ?? 10) + ' orders · 20× sizing assumption');
     }
     try {
+      document.documentElement.classList.toggle('kharaki', !isBitbase && state.preset === 'Kharaki');
+      $('kharakiSummary').hidden = isBitbase || state.preset !== 'Kharaki';
       renderEntryHours(state.entrySchedule, state.canSetHours);
       refreshDailyHours(state);
       renderExperiment(state);

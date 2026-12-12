@@ -195,3 +195,6 @@ body[data-trading-venue="Bitbase"] :is(#dailyHoursPanel, #hoursActive, #hoursIdl
 #saveExperiment { justify-self: start; grid-column: 1 / -1; }
 #experimentSaved, #hunterStatus { font-size: 14px; }
 @media (max-width: 640px) { #experimentForm { grid-template-columns: 1fr; } }
+
+.kharaki #experimentPanel, .kharaki #dailyHoursPanel, .kharaki #scheduledPanel,
+.kharaki #schedulePanel, .kharaki .entry-hours:has(#entryHoursMode) { display: none !important; }
