@@ -31,7 +31,6 @@ let experimentError = null;
 let entryPolicyRevision=0;
 let operatorDrain = false;
 let restartDrain = false;
-const operatorVerifiedFlat = Boolean(process.connected && process.argv.includes('--operator-verified-flat'));
 let entryOverride = null;
 let dailyEntrySchedule = null;
 let receivedEntryOverride = false;
@@ -361,13 +360,7 @@ try {
     volumeMultiple: 1, entryFillGraceMs: 800, ruleTtlMs: 30 * 60_000,
     venueSymbols: new Map(pairs.map(pair => [pair.symbol, pair.lbank.symbol])) });
   console.error('live-multi: broker ready');
-  if (!operatorVerifiedFlat) {
-    const startup = await broker.account(pairs[0].symbol);
-    if (startup.flat !== true || startup.openOrderCount !== 0) {
-      throw new Error('account_not_flat_at_startup');
-    }
-  }
-  const startupExposureSource = operatorVerifiedFlat ? 'operator_verified_flat_for_restart' : 'startup_flat_verified';
+  const startupExposureSource = 'operator_managed_startup';
   console.error('live-multi: ' + startupExposureSource);
   if (!await refreshMargin('startup')) throw new Error('margin_balance_unavailable');
   const previousMajorCycle = await readMajorEntryCycle(majorEntryCycleFile);
@@ -427,7 +420,8 @@ try {
   const strategy = new Strategy({ market, broker, journal: tap, now: clock,
     moveThresholdBps, globalCooldownMs: 60000, pairCooldownMs: 60000, minAttemptGapMs: 20000,
     cooldownJitter: 0.3,
-    readyMaxAgeMs: 15_000,
+    // Ready stays valid until a bot action invalidates it. Reconcile unknown outcomes only.
+    readyMaxAgeMs: Infinity,
     canEnter: signal => !changingControls && !operatorDrain && !rotationPending && !checkingSchedule &&
       !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
       balance > 0 && orderReady(signal.symbol),
@@ -716,8 +710,6 @@ try {
         await new Promise(resolve => setTimeout(resolve, 500));
       }
       if (stop.signal.aborted) return;
-      const account = await broker.account('BTCUSDT');
-      if (account.flat !== true || account.openOrderCount !== 0) throw Error('rotation_account_not_flat');
       await ruleRefresh;
       for (const pair of nextPairs) {
         if (!before.has(pair.symbol)) {
@@ -778,7 +770,7 @@ try {
     }
     const now = Date.now();
     if (now >= nextExposureCheckAt && !strategy.halted && !strategy.entriesBlocked &&
-        (strategy.exposureState !== 'ready' || now - strategy.stateVerifiedAt >= 10_000)) {
+        strategy.exposureState !== 'ready') {
       nextExposureCheckAt = now + 2500;
       const revision = strategy.exposureRevision;
       ruleRefresh = broker.account('BTCUSDT').then(account => {
@@ -883,7 +875,12 @@ try {
   let operatorRestartCompleted = false;
   while (!stop.signal.aborted && Date.now() < deadline) {
     if (operatorDrain && !strategy.busy && !checkingSchedule && !rotationWork && pending.size === 0) {
-      if (restartDrain && !strategy.halted && !strategy.entriesBlocked) {
+      if (restartDrain) {
+        if (strategy.managing || exposureUnknown) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          continue;
+        }
+        if (strategy.halted || strategy.entriesBlocked) failure ??= haltedReason ?? 'runner_blocked';
         operatorRestartCompleted = true;
         break;
       }

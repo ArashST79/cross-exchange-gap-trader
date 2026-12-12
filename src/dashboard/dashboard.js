@@ -977,8 +977,8 @@ restartLbankButton.addEventListener('click', () => {
   lbankRestartConfirmed = true;
   restartLbankButton.textContent = 'Confirm restart';
   cancelLbankStart.hidden = false;
-  lbankRunnerStatus.textContent = isBitbase ? 'The bot will wait until flat, then restart the live runner.' :
-    'The bot will wait until flat, then load the latest code and resume live trading.';
+  lbankRunnerStatus.textContent = isBitbase ? 'The bot will finish its current operation, then restart the live runner.' :
+    'The bot will finish its current operation, then load the latest code and resume live trading.';
 });
 cancelLbankStart.addEventListener('click', () => {
   resetLbankConfirmation();

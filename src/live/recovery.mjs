@@ -31,27 +31,17 @@ export async function recoverLiveState({ journalPath, journal, broker, symbol, n
     else unknown.push({ clientOrderId: order.clientOrderId, orderId: order.orderId,
       state: result.state, reason: result.reason ?? 'unresolved' });
   }
-  let account = null;
-  let openOrders = null;
+  // Reconcile the bot's own orders without gating startup on unrelated exposure.
+  const blocked = unknown.length > 0;
   try {
-    [account, openOrders] = await Promise.all([broker.account(symbol), broker.openOrders()]);
+    const account = await broker.account(symbol);
+    if (!account) throw Error('Missing account');
+    return { checked: true, truncatedTail, missing, recovered, unknown,
+      account, openOrderCount: account.openOrderCount,
+      entriesAllowed: !blocked, blocked, reason: blocked ? 'unknown_order_state' : null };
   } catch {
     return { checked: true, truncatedTail, missing, recovered, unknown,
-      account: null, openOrderCount: null, blocked: true,
+      account: null, openOrderCount: null, blocked: true, entriesAllowed: false,
       reason: 'account_verification_unavailable' };
   }
-  const residualOrders = openOrders.filter(order => order.remaining === null || order.remaining > 0);
-  // Unknown order state or an unreadable account blocks dispatch. A known position
-  // is reported as exposure and permits management-only operation.
-  const blocked = unknown.length > 0;
-  const entriesAllowed = !blocked && account.flat === true && residualOrders.length === 0;
-  return { checked: true, truncatedTail, missing, recovered, unknown,
-    account, openOrderCount: residualOrders.length,
-    residualOrders: residualOrders.map(order => ({ orderId: order.orderId,
-      instrument: order.instrument, remaining: order.remaining })),
-    exposure: account.flat === true ? null : { positionSide: account.positionSide,
-      positionQuantity: account.positionQuantity, accountPositionCount: account.accountPositionCount },
-    entriesAllowed, blocked,
-    reason: blocked ? 'unknown_order_state'
-      : !entriesAllowed ? residualOrders.length ? 'residual_open_orders' : 'residual_position' : null };
 }

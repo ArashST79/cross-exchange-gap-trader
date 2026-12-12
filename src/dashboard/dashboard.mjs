@@ -96,9 +96,9 @@ function sendRunnerControl(child, action, threshold, schedule, profile) {
   });
 }
 
-function startLbankRunner(restarting = false) {
+function startLbankRunner() {
   const script = fileURLToPath(new URL('../../scripts/run-lbank-cycle.mjs', assetRoot));
-  const child = spawn(process.execPath, [script, ...(restarting ? ['--operator-verified-flat'] : [])], {
+  const child = spawn(process.execPath, [script], {
     cwd: fileURLToPath(new URL('../../', assetRoot)),
     env: { ...process.env, LBANK_ENABLE_LIVE: '1' },
     stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
@@ -124,7 +124,7 @@ function startLbankRunner(restarting = false) {
     runner = null;
     drainAction = null;
     if (action === 'restart-live' && code === 0) {
-      startLbankRunner(true);
+      startLbankRunner();
       return;
     }
     if (action === 'restart-project') {
@@ -491,5 +491,5 @@ server.listen(port, '127.0.0.1', () => {
   if (previous && process.connected) process.send('dashboard-listening', () => {
     if (process.connected) process.disconnect();
   });
-  if (runnerConfigured && process.argv.includes('--resume-live')) startLbankRunner(true);
+  if (runnerConfigured && process.argv.includes('--resume-live')) startLbankRunner();
 });

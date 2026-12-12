@@ -53,10 +53,10 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
       const history = await readJournal(path);
       const lastTrade = history.events.findLast(row => row.event === 'entry_intent' || row.event === 'trade_terminal');
       if (history.truncatedTail || lastTrade?.event === 'entry_intent') throw Error('Previous Bitbase trade is unresolved');
-      const [account, positions] = await Promise.all([adapter.status(), adapter.positions()]);
-      if (!/^[a-z0-9]+_usdt$/.test(account.symbol) || account.reconnecting || account.positions !== 0 ||
-          account.openOrders !== 0 || positions.length !== 0 || !(account.availableMargin > 0) ||
-          !(account.leverage > 0)) throw Error('Bitbase startup requires a verified flat account');
+      const account = await adapter.status();
+      if (!/^[a-z0-9]+_usdt$/.test(account.symbol) || account.reconnecting)
+        throw Error('Bitbase futures tab is not connected');
+      if (!(account.availableMargin > 0)) throw Error('Bitbase available margin must be positive');
       if (draining) throw Error('Bitbase start canceled');
       leveragePlanner?.start(account, () => state.status === 'live' && !state.busy && !draining, reason => {
         blockedReason = state.lastReason = reason;

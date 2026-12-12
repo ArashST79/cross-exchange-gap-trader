@@ -111,7 +111,7 @@ function runnerStatus() {
     ...bitbaseControls(live.state, { restarting, saving }),
     canSetHours: false, leveragePlanner: paper.leveragePlanner.state, marginPolicy: entryMarginPolicy, exitPolicy: live.state.exitPolicy, activeExit: live.state.activeExit,
     gapThreshold: paper.state.thresholdBps, entryPriceWeight: weight, entrySchedule,
-    status: restartError ?? (restarting ? 'Restart queued. Waiting for a flat account.' :
+    status: restartError ?? (restarting ? 'Restart queued. Waiting for the current operation to finish.' :
       status === 'halted' ? 'Live runner halted · ' + live.state.lastReason :
       status === 'live' ? liveLabel + ' · ' + exitLabel :
       status === 'starting' ? 'Live runner starting' :
@@ -123,7 +123,7 @@ function runnerStatus() {
   };
 }
 
-async function restartWhenFlat({ project = false, resumeLive = true } = {}) {
+async function restartRunner({ project = false, resumeLive = true } = {}) {
   try {
     // A halted runner can still own a journal, upload worker and live lock.
     // Release them before replacement without resuming or clearing its incident.
@@ -234,14 +234,14 @@ const server = createServer(async (request, response) => {
         if (!runnerStatus().canRestartProject) return reply(409, { error: 'Bitbase is not ready to restart.' });
         const resumeLive = live.state.status === 'live';
         restarting = true;
-        response.once('finish', () => void restartWhenFlat({ project: true, resumeLive }));
+        response.once('finish', () => void restartRunner({ project: true, resumeLive }));
         return reply(202, runnerStatus());
       }
       if (action === 'start' || action === 'start-live') await live.start();
       else if (action === 'stop' || action === 'stop-live') await live.stop({ flatten: action === 'stop' });
       else if (action === 'restart-live' && runnerStatus().canStop) {
         restarting = true;
-        void restartWhenFlat();
+        void restartRunner();
         return reply(202, runnerStatus());
       }
       else return reply(400, { error: 'Unknown Bitbase action' });
