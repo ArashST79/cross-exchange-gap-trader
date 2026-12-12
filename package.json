@@ -16,7 +16,7 @@
     "lbank:check": "node src/run-lbank-live.mjs check",
     "lbank:probe": "node src/run-lbank-live.mjs probe",
     "dashboard": "node --env-file-if-exists=.env src/dashboard/dashboard.mjs",
-    "dashboard:bitbase": "node src/bitbase/dashboard.mjs",
+    "dashboard:bitbase": "node --env-file-if-exists=.env src/bitbase/dashboard.mjs",
     "bitbase:probe": "node scripts/bitbase-probe.mjs",
     "lbank:cycle": "node scripts/run-lbank-cycle.mjs",
     "lbank:v3-history": "node --env-file-if-exists=.env scripts/lbank-v3-history.mjs",

@@ -22,6 +22,20 @@ The web app is a Next.js bundle on `www.bitbase.com`. It talks to its own same-o
 
 ### Browser automation caveat (important)
 
+Run `node --env-file-if-exists=.env scripts/start-bitbase-chrome.mjs` from
+the checkout to open a dedicated Bitbase Chrome profile. Sign in to Bitbase
+Futures and run `npm run dashboard:bitbase` to open the local dashboard.
+Both commands read `BITBASE_CDP_PORT` from `.env` and default to port
+18800. Set it to a free port if another exchange already uses 18800.
+The launcher uses `chrome-profile/bitbase` by default. Set
+`BITBASE_CHROME_PROFILE_DIR` to an existing dedicated Bitbase profile to reuse it.
+
+The dedicated launcher disables Chrome's background timer and renderer
+throttling. A browser already running with that profile must be closed and
+relaunched for the flags to take effect. Stop live trading before closing it.
+An expired entry still skips the order. The journal reports whether the
+browser reached the deadline before or after its pre-send checks.
+
 The existing LBank transport attaches to a tab's `webSocketDebuggerUrl`. On this Chrome (158) and this long-lived trading tab, that path is unreliable: the CDP WebSocket opens and `Target.*` answers, but `Runtime.evaluate`, `DOM.*`, `Page.*` and `CSS.*` time out. A **child session** (`Target.attachToTarget` with `flatten: true`, all page commands carrying `sessionId`) works on the same tab.
 
 [src/bitbase/cdp-session.mjs](../src/bitbase/cdp-session.mjs) does discovery over `/json/list` (no attach) and every call through the browser endpoint with a child session. [src/bitbase/adapter.mjs](../src/bitbase/adapter.mjs) now uses it, so read paths work again without touching the LBank tab or restarting Chrome. If the tab ever seems dead, check with the child-session path before concluding the page crashed.

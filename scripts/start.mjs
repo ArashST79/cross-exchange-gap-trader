@@ -53,7 +53,7 @@ async function json(url) {
   return response.json();
 }
 
-async function freePort(port) {
+export async function freePort(port) {
   return new Promise(resolve => {
     const server = createServer();
     server.once('error', () => resolve(false));
@@ -61,7 +61,7 @@ async function freePort(port) {
   });
 }
 
-function launch(command, args, options = {}) {
+export function launch(command, args, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { detached: true, stdio: 'ignore', ...options });
     child.once('error', reject);

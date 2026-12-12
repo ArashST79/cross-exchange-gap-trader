@@ -160,18 +160,18 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
         return;
       }
       priceWindows?.event({ event: 'entry_dispatch', signalId: entry.id, at: dispatch, price, quantity: size.quantity });
-      let wire = null, browserSkip;
+      let wire = null, browserSkip, browserExpiry;
       const orderId = await adapter.limitEntry({ symbol, side: side === 'buy' ? 'long' : 'short',
         price, quantity: size.quantity, leverage: entry.leverage, defaultLeverage: entry.defaultLeverage,
         accountUid: leveragePlanner?.accountUid(), requiredMargin: size.estimatedMargin,
         expiresAt, timeInForce, recordTiming: value => { wire = value; },
-        recordSkip: reason => { browserSkip = reason; } });
+        recordSkip: (reason, expiry) => { browserSkip = reason; browserExpiry = expiry; } });
       if (orderId === null) {
         const reason = browserSkip ?? 'entry_skipped_in_browser';
         // A definitive risk rejection ends this attempt and the live session.
         // Do not retry, or mistake it for a lost acknowledgement on restart.
         if (reason === 'venue_risk_control') draining = true;
-        await append({ event: 'trade_terminal', reason });
+        await append({ event: 'trade_terminal', reason, browserExpiry });
         state.lastReason = reason;
         return;
       }

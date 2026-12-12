@@ -43,6 +43,18 @@ test('entry does not rely on the position or order labels and still skips a reco
   }
 });
 
+test('expired browser entry records the pre-send stage and sends no order', async () => {
+  const { adapter, calls } = simulatedVenue();
+  let skip;
+  assert.equal(await adapter.limitEntry({
+    ...order, recordSkip: (reason, timing) => { skip = { reason, timing }; },
+  }), null);
+  assert.equal(calls.length, 0);
+  assert.equal(skip.reason, 'browser_entry_expired');
+  assert.equal(skip.timing.stage, 'before_checks');
+  assert.ok(skip.timing.evalStartedAt >= skip.timing.evalRequestedAt);
+});
+
 test('entry uses cached leverage and one order request, even above the old local margin cap', async () => {
   const { adapter, paths, calls, snapshot } = simulatedVenue();
   const entry = { ...order, defaultLeverage: 20, requiredMargin: 900, accountUid: '123', expiresAt: Date.now() + 5000 };

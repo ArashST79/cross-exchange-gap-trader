@@ -20,12 +20,12 @@ const readShownLeverage = String.raw`(() => {
 // Browser session: connect() attaches a child debugger session on the existing
 // tab. Plain page-target attachment tests fine on a fresh tab, but hangs on this
 // long-lived trading tab (see docs/bitbase.md).
-const createSession = ({ onConnect } = {}) => {
+const createSession = ({ port, onConnect } = {}) => {
   let current = null, connecting = null;
   return {
     async run(fn) {
       if (!current || !current.connected) {
-        connecting ??= connectBitbase().then(async cdp => {
+        connecting ??= connectBitbase({ port }).then(async cdp => {
           try {
             await onConnect?.(cdp);
             return cdp;
@@ -46,6 +46,7 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw Error('Invalid Bitbase CDP port');
   const orderUpdates = createOrderUpdates();
   const session = browserSession ?? createSession({
+    port,
     onConnect: async cdp => {
       cdp.on('Network.webSocketFrameReceived', orderUpdates.receive);
       await cdp.send('Network.enable', { maxPostDataSize: 4096 });
@@ -227,18 +228,23 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
           !Number.isFinite(expiresAt) || !['GTC', 'IOC'].includes(timeInForce))
         throw Error('Invalid Bitbase limit entry');
       const attempt = randomUUID();
-      let trace;
+      let trace, evalRequestedAt;
+      const reportSkip = outcome => recordSkip?.(outcome.reason, outcome.expiry && {
+        evalRequestedAt, ...outcome.expiry,
+      });
       try {
         const result = await inPage(`
         const { leverage, defaultLeverage, accountUid, requiredMargin, expiresAt, attempt, marginPolicy, ...order } = args;
+        const evalStartedAt = Date.now();
         const outcomes = window.__bitbaseOrderOutcomes ??= new Map();
         while (outcomes.size >= 50) outcomes.delete(outcomes.keys().next().value);
-        const skip = reason => {
+        const skip = (reason, stage) => {
           const outcome = { status: 'skipped', reason };
+          if (stage) outcome.expiry = { stage, evalStartedAt, checkedAt: Date.now(), visibility: document.visibilityState };
           outcomes.set(attempt, outcome);
           return outcome;
         };
-        if (Date.now() > expiresAt) return skip('browser_entry_expired');
+        if (Date.now() > expiresAt) return skip('browser_entry_expired', 'before_checks');
         const lines = document.body.innerText.split('\\n').map(line => line.trim());
         const margin = window.__bitbaseMarginSnapshot;
         const available = margin && Date.now() - margin.at <= 15_000 ? margin.availableMargin : null;
@@ -255,7 +261,7 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
         if (!Number.isFinite(available)) return skip('browser_wallet_margin_unavailable_or_stale');
         if (!(available * marginPolicy.maxFraction >= requiredMargin))
           return skip('browser_margin_budget_insufficient');
-        if (Date.now() > expiresAt) return skip('browser_entry_expired');
+        if (Date.now() > expiresAt) return skip('browser_entry_expired', 'after_checks');
         outcomes.set(attempt, { status: 'pending' });
         let result;
         try {
@@ -283,12 +289,13 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
           orderSide: side === 'long' ? 'BUY' : 'SELL', positionSide: side.toUpperCase(),
           leverage, defaultLeverage, accountUid, requiredMargin, expiresAt, attempt, marginPolicy: entryMarginPolicy }, {
           retry: false,
-          beforeEval: typeof recordTiming === 'function' ? cdp => {
-            trace = traceOrderLatency(cdp, { symbol, side, price, quantity });
-          } : undefined,
+          beforeEval: cdp => {
+            if (typeof recordTiming === 'function') trace = traceOrderLatency(cdp, { symbol, side, price, quantity });
+            evalRequestedAt = Date.now();
+          },
         });
         if (result?.status === 'skipped') {
-          recordSkip?.(result.reason);
+          reportSkip(result);
           return null;
         }
         return result;
@@ -303,7 +310,7 @@ export function createBitbaseAdapter({ port = Number(process.env.BITBASE_CDP_POR
           } catch { /* original result still unknown */ }
           if (outcome?.status === 'acknowledged') return outcome.orderId;
           if (outcome?.status === 'skipped') {
-            recordSkip?.(outcome.reason);
+            reportSkip(outcome);
             return null;
           }
         }
