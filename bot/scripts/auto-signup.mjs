@@ -196,7 +196,7 @@ const summary = { email, startedAt: new Date().toISOString() };
 if (providedPassword) summary.password = providedPassword;
 try {
   log('opening signup page');
-  await navigate('https://www.lbank.com/signup?tab=register');
+  await navigate('https://www.lbank.info/ref/680AV?qcode=9i49x');
   const state = await step();
   if (!state.onSignup) {
     // Landed on the login wizard: switch to the Sign up tab.
