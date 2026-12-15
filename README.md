@@ -12,6 +12,10 @@ On a server using a signed-in **Classic (V2) futures** account, set `LBANK_PRESE
 
 Kharaki monitors gaps around the clock and sends IOC entries. It uses fixed **20×** leverage and sizes each entry against **90% of available margin** and **90% of the verified contract and tier limits**, rounded down to the quantity step. Contracts without verified 20× support are skipped. It targets a reduce-only market close after **1–2 seconds** for full and partial fills. Exchange acknowledgement, reconciliation and execution can delay the actual close. Hunter schedules and random BTC/ETH/SOL entries are disabled in this preset.
 
+**Two consecutive losses on a pair block new Kharaki entries for that pair by default.** Each pair has its own streak. The runner counts closed positions using entry and exit fills after trading fees. A win or break-even resets the streak. Unfilled orders and trades on other pairs leave it unchanged. While fills are incomplete the pair stays on hold. Reduce-only exits remain available.
+
+Locks have no automatic expiry. The runner stores them per account in `pair-loss-locks-<account-hash>.json` under the local LBank runtime directory (normally `journals/lbank-cycle/`). They survive restarts on the same installation. A fresh installation starts with no pair history.
+
 ## Quick start on Windows
 
 If you are moving an LBank account to another server, first [identify its trading engine and check runner compatibility](docs/lbank-engines.md).

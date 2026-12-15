@@ -117,7 +117,7 @@ export class LbankFuturesBroker {
     now = clock, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
     pollMs = 250, reconcileTimeoutMs = 5000, cancelTimeoutMs = 3000,
     entryFillGraceMs = 0, flatConfirmMs = 400, closeFillGraceMs = 350, capabilities = null,
-    ruleTtlMs = 300000, venueSymbols = new Map() } = {}) {
+    ruleTtlMs = 300000, venueSymbols = new Map(), pairLocks = null } = {}) {
     if (!transport || typeof transport.request !== 'function') throw new Error('transport_required');
     if (!journal || typeof journal !== 'function') throw new Error('journal_required');
     this.transport = transport;
@@ -125,6 +125,7 @@ export class LbankFuturesBroker {
     this.authorization = authorization;
     this.volumeMultiple = volumeMultiple;
     this.venueSymbols = venueSymbols;
+    this.pairLocks = pairLocks;
     this.now = now;
     this.sleep = sleep;
     this.pollMs = pollMs;
@@ -306,6 +307,7 @@ export class LbankFuturesBroker {
     if (typeof clientOrderId !== 'string' || !/^[\w-]{1,120}$/.test(clientOrderId)) throw new GateError('client_order_id_invalid');
     if (side !== 'buy' && side !== 'sell') throw new GateError('order_side_invalid');
     if (typeof reduceOnly !== 'boolean') throw new GateError('reduce_only_flag_invalid');
+    if (!reduceOnly && this.pairLocks?.blocked(symbol)) throw new GateError('pair_entry_locked');
     this.#assertOrderWithinLimits({ symbol, side, price, quantity, reduceOnly });
     const scheduled = SCHEDULED_ORDER_TYPES.get(orderKind);
     const close = reduceOnly && request.phase?.startsWith('close');
