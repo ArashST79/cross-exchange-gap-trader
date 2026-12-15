@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { KHARAKI } from './live/lbank-kharaki.mjs';
+import { atFixedLeverage, supportsFixedLeverage, classicSettings } from './live/lbank-kharaki-settings.mjs';
 import { createResearchRecorder } from './research/recorder.mjs';
 import { entryPriceWeightFile, readEntryPriceWeight, validEntryPriceWeight } from './live/jump-gap-entry.mjs';
 import { jumpGapEntry } from './live/jump-gap-entry.mjs';
@@ -31,7 +33,6 @@ let experimentError = null;
 let entryPolicyRevision=0;
 let operatorDrain = false;
 let restartDrain = false;
-const operatorVerifiedFlat = Boolean(process.connected && process.argv.includes('--operator-verified-flat'));
 let entryOverride = null;
 let dailyEntrySchedule = null;
 let receivedEntryOverride = false;
@@ -57,6 +58,7 @@ if (existsSync('lbank-live.pause')) {
 
 process.env.CDP_HOST ??= '127.0.0.1';
 process.env.CDP_PORT ??= '18800';
+const kharaki = process.env.LBANK_PRESET === 'kharaki';
 const { createLbankTransport } = await import('./live/lbank-transport.mjs');
 
 const maxSeconds = Number(process.argv[2] ?? 0); // 0 = no deadline
@@ -107,15 +109,21 @@ const authorization = {
   // above that or every entry becomes a sizing halt.
   scope: { symbols: [...symbols], maxOrderNotionalUsdt: 100000, maxBaseQuantity: 1e9,
     maxTotalNotionalUsdt: 100000, leveragePolicy: 'accept_current' },
-  grants: { submitOrders: true, cancelOrders: true, setLeverage: false, transferFunds: false },
+  grants: { submitOrders: true, cancelOrders: true, setLeverage: kharaki, transferFunds: false },
   execution: { slippageBps: 10 },
   exit: { holdMsMin: 3000, holdMsMax: 5000 },
 };
 
+if (kharaki) {
+  Object.assign(authorization.scope, { preset: KHARAKI.name, leveragePolicy: 'fixed', leverage: KHARAKI.leverage,
+    maxOrderNotionalUsdt: Number.MAX_VALUE, maxBaseQuantity: Number.MAX_VALUE, maxTotalNotionalUsdt: Number.MAX_VALUE });
+  authorization.exit = { holdMsMin: KHARAKI.minHoldMs, holdMsMax: KHARAKI.maxHoldMs };
+}
+
 const market = new Market({ historyMs: 12_000 });
 const stop = new AbortController();
 const volatility = new MinuteVolatility();
-void prefillMinuteVolatility(volatility, [...movers, ...pairs], stop.signal);
+if (!kharaki) void prefillMinuteVolatility(volatility, [...movers, ...pairs], stop.signal);
 const sockets = new Set();
 const timers = new Set();
 const pending = new Set();
@@ -133,11 +141,7 @@ let balance = null;
 // Profit-target drain: when the balance has grown this much above the session's
 // starting balance, block new entries and let the verified-flat drain path close
 // the run. 0 disables it. Never used to kill the process directly.
-// A multiple (e.g. 4) targets a balance of N x the starting balance instead:
-// with a 5 USDT start, 4 halts at 20 USDT (profit = 3 x start).
 const profitTargetUsdt = Number(process.env.LBANK_PROFIT_TARGET_USDT ?? 0);
-const profitTargetMultiple = Number(process.env.LBANK_PROFIT_TARGET_MULTIPLE ?? 0);
-let profitTarget = profitTargetUsdt;
 let startingBalance = null;
 let rotationPending = false;
 let majorEntryCycle;
@@ -159,6 +163,10 @@ function updateMajorCycle(update) {
 
 async function changeControls({ id, action, threshold, schedule, profile }) {
   const reply = status => process.connected && process.send({ type: 'lbank-controls-result', id, status }, () => {});
+  if (kharaki && !['set-gap','set-entry-price-weight'].includes(action)) {
+    reply('Kharaki uses gap entries around the clock.');
+    return;
+  }
   if (!strategyRef || operatorDrain || changingControls || (!['set-gap','set-experiment-profile'].includes(action) && checkingSchedule)) {
     reply('The runner is busy with another change or a major entry. Try again shortly.');
     return;
@@ -244,7 +252,7 @@ async function tap(row) {
   if (row.event === 'order_send_returned' && row.reduceOnly === false && row.code === 26001) {
     conservativeSizing.add(row.symbol);
   }
-  if (!experimentProfile.enabled && majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
+  if (!kharaki && !experimentProfile.enabled && majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
       row.status === 'accepted' && row.orderId) {
     await updateMajorCycle(state => countGapOrder(state, row));
   }
@@ -256,12 +264,11 @@ async function tap(row) {
     console.error('trade_completed count=' + completedTrades + ' event=' + row.event);
     await refreshMargin('confirmed_close');
     // The next refresh carries the post-close balance; evaluate the target on it.
-    if (profitTarget > 0 && startingBalance !== null && Number.isFinite(balance) &&
-        balance - startingBalance >= profitTarget && !operatorDrain) {
+    if (profitTargetUsdt > 0 && startingBalance !== null && Number.isFinite(balance) &&
+        balance - startingBalance >= profitTargetUsdt && !operatorDrain) {
       operatorDrain = true;
       await durable.append({ event: 'profit_target_reached', startingBalance, balance,
-        profitUsdt: +(balance - startingBalance).toFixed(2), profitTargetUsdt: profitTarget,
-        profitTargetMultiple });
+        profitUsdt: +(balance - startingBalance).toFixed(2), profitTargetUsdt });
       console.error('profit_target_reached: draining; closing and verifying before exit');
     }
   }
@@ -310,8 +317,8 @@ async function tap(row) {
   }
 }
 
-const transport = await createLbankTransport();
-const marginRefreshIntervalMs = 30_000;
+const transport = await createLbankTransport(kharaki ? { sessionFile: null, directOrders: false, directH2: false } : {});
+const marginRefreshIntervalMs = kharaki ? 10_000 : 30_000;
 let lastMarginReadAt = 0;
 async function refreshMargin(reason) {
   const previousBalance = balance;
@@ -330,14 +337,9 @@ async function refreshMargin(reason) {
   await durable.append({ event: 'margin_balance_refreshed', reason, previousBalance, balance: refreshed });
   if (startingBalance === null && Number.isFinite(refreshed) && refreshed > 0) {
     startingBalance = refreshed;
-    if (profitTargetMultiple > 0) {
-      profitTarget = +(startingBalance * (profitTargetMultiple - 1)).toFixed(2);
-    }
-    if (profitTarget > 0) {
-      console.error('profit_target armed: start=' + startingBalance + ' target=+' + profitTarget +
-        (profitTargetMultiple > 0 ? ' (' + profitTargetMultiple + 'x balance)' : ''));
-      await durable.append({ event: 'profit_target_armed', startingBalance, profitTargetUsdt: profitTarget,
-        profitTargetMultiple });
+    if (profitTargetUsdt > 0) {
+      console.error('profit_target armed: start=' + startingBalance + ' target=+' + profitTargetUsdt);
+      await durable.append({ event: 'profit_target_armed', startingBalance, profitTargetUsdt });
     }
   }
   balance = refreshed;
@@ -347,8 +349,8 @@ async function refreshMargin(reason) {
 console.error('live-multi: transport created');
 await durable.append({ event: 'startup_env_snapshot', cwd: process.cwd(),
   sizingLeverage: entrySizingLeverage, leverageChangesEnabled: authorization.grants.setLeverage,
-  directOrders: process.env.LBANK_DIRECT_ORDERS ?? null,
-  directH2: process.env.LBANK_DIRECT_H2 ?? null,
+  directOrders: kharaki ? '0' : process.env.LBANK_DIRECT_ORDERS ?? null,
+  directH2: kharaki ? '0' : process.env.LBANK_DIRECT_H2 ?? null,
   directAfterEntries: process.env.LBANK_DIRECT_AFTER_ENTRIES ?? null,
   signingKeyPresent: Boolean(process.env.LBANK_WEB_SIGNING_KEY_B64),
   cdpPort: process.env.CDP_PORT ?? null });
@@ -359,55 +361,111 @@ let ruleRefresh;
 try {
   await transport.warm();
   console.error('live-multi: transport warm');
+  const readClassicAccount = kharaki ? (await import('./lbank/lbank-lib.mjs')).withPage : null;
+  const accountFingerprint = () => readClassicAccount(c => c.eval(`(() => {
+    const profile = JSON.parse(localStorage.getItem('userInfo') || '{}');
+    const root = JSON.parse(localStorage.getItem('persist:root') || '{}');
+    const uid = (root.state || root).userInfo?.openId || profile.openId;
+    if (profile.openId && String(profile.openId) !== String(uid)) return null;
+    return Number(profile.accountMode) === 1 && location.pathname.split('/').includes('futures')
+      && uid ? String(uid) : null;
+  })()`));
+  const originalAccount = kharaki ? await accountFingerprint() : null;
+  if (kharaki && !originalAccount) throw Error('kharaki_requires_signed_in_classic_futures');
   try {
-    const accountUid = await transport.researchAccountUid().catch(() => null);
+    const accountUid = kharaki ? originalAccount : await transport.researchAccountUid().catch(() => null);
     research = createResearchRecorder({ market, runtime: process.cwd(), journalPath,
       sessionId: stamp, startedAt: started, accountUid,
       accountLabel: process.env.RESEARCH_ACCOUNT_LABEL || null,
-      settings: { experimentProfile, legacyConstructorMoveThresholdBps: moveThresholdBps } });
+      settings: { ...(kharaki ? {preset: KHARAKI.name} : {}), experimentProfile, legacyConstructorMoveThresholdBps: moveThresholdBps } });
   } catch (error) { console.error('Research recorder startup failed:', error.code || error.name); }
 
   broker = new LbankFuturesBroker({ transport, journal: tap, authorization,
     volumeMultiple: 1, entryFillGraceMs: 800, ruleTtlMs: 30 * 60_000,
     venueSymbols: new Map(pairs.map(pair => [pair.symbol, pair.lbank.symbol])) });
   console.error('live-multi: broker ready');
-  if (!operatorVerifiedFlat) {
-    const startup = await broker.account(pairs[0].symbol);
-    if (startup.flat !== true || startup.openOrderCount !== 0) {
-      throw new Error('account_not_flat_at_startup');
-    }
+  const startupExposureSource = kharaki ? 'kharaki_startup_flat_verified' : 'operator_managed_startup';
+  if (kharaki) {
+    const snapshot = await broker.account(pairs[0].symbol);
+    if (!snapshot.flat || snapshot.openOrderCount !== 0) throw Error('account_not_flat_at_startup');
   }
-  const startupExposureSource = operatorVerifiedFlat ? 'operator_verified_flat_for_restart' : 'startup_flat_verified';
   console.error('live-multi: ' + startupExposureSource);
-  if (!await refreshMargin('startup')) throw new Error('margin_balance_unavailable');
-  const previousMajorCycle = await readMajorEntryCycle(majorEntryCycleFile);
-  majorEntryCycle = prepareMajorEntryCycle(previousMajorCycle,
-    previousMajorCycle?.customOrderCount ? previousMajorCycle.ordersPerMajor : ordersPerMajor);
-  if (majorEntryCycle !== previousMajorCycle) {
-    await saveSchedule(majorEntryCycleFile, majorEntryCycle);
-    await durable.append({ event: 'major_entry_cycle_reset', ordersPerMajor: majorEntryCycle.ordersPerMajor });
+  if (!await refreshMargin('startup') && !kharaki) throw new Error('margin_balance_unavailable');
+  if (!kharaki) {
+    const previousMajorCycle = await readMajorEntryCycle(majorEntryCycleFile);
+    majorEntryCycle = prepareMajorEntryCycle(previousMajorCycle,
+      previousMajorCycle?.customOrderCount ? previousMajorCycle.ordersPerMajor : ordersPerMajor);
+    if (majorEntryCycle !== previousMajorCycle) {
+      await saveSchedule(majorEntryCycleFile, majorEntryCycle);
+      await durable.append({ event: 'major_entry_cycle_reset', ordersPerMajor: majorEntryCycle.ordersPerMajor });
+    }
   }
   console.error('live-multi: margin balance ' + balance);
-  const orderReady = symbol => broker.rulesCache.get(symbol)?.rules.contractMultiplier === 1;
-  // Instrument rules are static for the session. Warm the cache at startup so a
-  // signal never pays for a rules round trip on the dispatch path.
-  let rulesReady = 0;
-  const rulesMissing = [];
-  // Wider spacing: a 60 ms burst made the signed page fail evaluation on several
-  // symbols, which looked like unsupported instruments but was contention.
-  for (const pass of [220, 400, 700]) {
-    for (const pair of pairs) {
-      if (broker.rulesCache?.has?.(pair.symbol)) continue;
-      try { await broker.rules(pair.symbol); }
-      catch (error) { rulesMissing.push(pair.symbol + ':' + String(error?.message ?? error).slice(0, 40)); }
-      await new Promise(resolve => setTimeout(resolve, pass));
+  const settings = kharaki ? classicSettings(broker) : null;
+  const priority = new Map();
+  const confirmed20 = new Set();
+  let nextFixedChangeAt = 0;
+  let leverageChanging = false, refreshCursor=0, coldSignal=false;
+  let lastIdentityAt=0;
+  const walletFresh=()=>balance>0 && Date.now()-lastMarginReadAt<=15000;
+  const orderReady = symbol => (!kharaki || atFixedLeverage(settings.get(symbol))) &&
+    broker.rulesCache.get(symbol)?.rules.contractMultiplier === 1;
+  async function syncFixedLeverage(symbol) {
+    const row = await settings.refresh(symbol);
+    if (atFixedLeverage(row)) { confirmed20.add(symbol); return true; }
+    confirmed20.delete(symbol);
+    if (!supportsFixedLeverage(row) || operatorDrain || stop.signal.aborted || strategyRef?.busy) return false;
+    if (Date.now() < nextFixedChangeAt) return false;
+    leverageChanging = true;
+    try {
+      const account = await broker.account(symbol);
+      if (!account.flat || account.openOrderCount !== 0 || originalAccount !== await accountFingerprint() ||
+          operatorDrain || stop.signal.aborted || strategyRef?.busy || rotationPending) return false;
+      settings.invalidate(symbol);
+      await broker.setLeverage(symbol, KHARAKI.leverage);
+      broker.rulesCache.delete(symbol);
+      const verified = await settings.refresh(symbol);
+      if (!atFixedLeverage(verified)) throw Error('fixed_leverage_readback_failed');
+      confirmed20.add(symbol);
+      return true;
+    } catch (error) {
+      settings.invalidate(symbol);
+      nextFixedChangeAt = Date.now() + 30000;
+      console.error('LBank 20x setup deferred for ' + symbol + ': ' + error.message);
+      return false;
+    } finally {
+      nextFixedChangeAt = Math.max(nextFixedChangeAt, Date.now() + 2000);
+      leverageChanging = false;
     }
-    rulesReady = pairs.filter(pair => broker.rulesCache?.has?.(pair.symbol)).length;
-    if (rulesReady === pairs.length) break;
   }
-  const stillMissing = pairs.filter(pair => !broker.rulesCache?.has?.(pair.symbol)).map(pair => pair.symbol);
-  console.error('live-multi: rules cached ' + rulesReady + '/' + pairs.length +
-    (stillMissing.length ? ' missing=' + stillMissing.join(',') : ''));
+  if (kharaki) {
+    for (const pair of new Set([pairs[0], ...movers.slice(0, 3)])) {
+      if (balance > 0) await syncFixedLeverage(pair.symbol);
+    }
+    lastIdentityAt = originalAccount === await accountFingerprint() ? Date.now() : 0;
+    await durable.append({ event: 'kharaki_setup', leverage: KHARAKI.leverage, verified: confirmed20.size,
+      monitored: symbols.length, marginShare: KHARAKI.marginShare, holdMs: [KHARAKI.minHoldMs, KHARAKI.maxHoldMs] });
+  } else {
+    // Instrument rules are static for the session. Warm the cache at startup so a
+    // signal never pays for a rules round trip on the dispatch path.
+    let rulesReady = 0;
+    const rulesMissing = [];
+    // Wider spacing: a 60 ms burst made the signed page fail evaluation on several
+    // symbols, which looked like unsupported instruments but was contention.
+    for (const pass of [220, 400, 700]) {
+      for (const pair of pairs) {
+        if (broker.rulesCache?.has?.(pair.symbol)) continue;
+        try { await broker.rules(pair.symbol); }
+        catch (error) { rulesMissing.push(pair.symbol + ':' + String(error?.message ?? error).slice(0, 40)); }
+        await new Promise(resolve => setTimeout(resolve, pass));
+      }
+      rulesReady = pairs.filter(pair => broker.rulesCache?.has?.(pair.symbol)).length;
+      if (rulesReady === pairs.length) break;
+    }
+    const stillMissing = pairs.filter(pair => !broker.rulesCache?.has?.(pair.symbol)).map(pair => pair.symbol);
+    console.error('live-multi: rules cached ' + rulesReady + '/' + pairs.length +
+      (stillMissing.length ? ' missing=' + stillMissing.join(',') : ''));
+  }
   // Owner rule: margin per trade is 60%-90% of the BALANCE (not of a fraction of
   // it). At 20x that is a large position, so the stop and the 10 s window matter.
   // Margin rule, in order of precedence:
@@ -425,8 +483,9 @@ try {
   const jumpThreshold = await readJumpThreshold(jumpThresholdFile);
   const entryReferenceShare = await readEntryPriceWeight(entryPriceWeightFile) / 100;
   if (!receivedEntryOverride) entryOverride = persistedEntryOverride;
-  experiment = new ExperimentProfiles(experimentProfile, profileStateFile);
+  if (!kharaki) experiment = new ExperimentProfiles(experimentProfile, profileStateFile);
   const allowNewEntries = (at = Date.now()) => {
+    if (kharaki) return !changingControls && !operatorDrain && !leverageChanging && Date.now()-lastIdentityAt<=15000 && walletFresh();
     if(changingControls||experimentError)return false;
     if (!experimentProfile.enabled) return entriesActive(at, entryOverride, dailyEntrySchedule);
     if (entryOverride?.alwaysActive === true) return true;
@@ -435,16 +494,25 @@ try {
   };
   strategyRef = null;
   const strategy = new Strategy({ market, broker, journal: tap, now: clock,
-    moveThresholdBps, globalCooldownMs: 60000, pairCooldownMs: 60000, minAttemptGapMs: 20000,
+    moveThresholdBps, globalCooldownMs: kharaki ? 0 : 60000, pairCooldownMs: kharaki ? 0 : 60000, minAttemptGapMs: kharaki ? 0 : 20000,
     cooldownJitter: 0.3,
-    readyMaxAgeMs: 15_000,
+    // Ready stays valid until a bot action invalidates it. Reconcile unknown outcomes only.
+    readyMaxAgeMs: kharaki ? 15000 : Infinity,
     canEnter: signal => !changingControls && !operatorDrain && !rotationPending && !checkingSchedule &&
-      !(majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
+      !(!kharaki && majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
       balance > 0 && orderReady(signal.symbol),
-    risk: { maxNotionalUsdt: 100000, marginPlan,
-      maxBaseQuantity: 1e9, slippageBps: 10,
-      holdMsMin: 3000, holdMsMax: 5000, leveragePolicy: 'accept_current', leverage: entrySizingLeverage,
-      lbankStagedExits: true,
+    risk: { preset: kharaki ? KHARAKI.name : null,
+      prepareCandidate: kharaki ? ({symbol}) => {
+        priority.set(symbol,Date.now());
+        if (settings.get(symbol) || strategy.busy || coldSignal || operatorDrain || !allowNewEntries()) return;
+        coldSignal = true;
+        return settings.refresh(symbol).finally(() => { coldSignal = false; });
+      } : undefined,
+      kharakiSize:(symbol,side,price)=>allowNewEntries() ? settings?.size(symbol,side,price,balance) : null,
+      maxNotionalUsdt: kharaki ? Number.MAX_VALUE : 100000, marginPlan,
+      maxBaseQuantity: kharaki ? Number.MAX_VALUE : 1e9, slippageBps: 10,
+      holdMsMin: kharaki ? KHARAKI.minHoldMs : 3000, holdMsMax: kharaki ? KHARAKI.maxHoldMs : 5000, leveragePolicy: 'accept_current', leverage: entrySizingLeverage,
+      lbankStagedExits: !kharaki,
       emergencySlippageBps: 30, feeRate: 0.0006,
       marketStopExit: true, closeIocFallbackMs: 1000,
       stopPolicyFor: (symbol, at) => volatility.plan(symbol, at),
@@ -455,12 +523,12 @@ try {
       entriesActive: allowNewEntries,
       entryPolicyRevision:()=>entryPolicyRevision,
       observeCandidate: (signal, quote) => {
-        if (experimentProfile.enabled) {
+        if (!kharaki && experimentProfile.enabled) {
           const plan = jumpGapEntry(signal, quote, broker.cachedRules(signal.symbol), strategy.risk.entryReferenceShare);
           if (plan.ok && Number.isFinite(plan.price)) experiment.observe(signal.symbol, signal.at.wallMs, quote, signal.side, plan.price);
         }
       },
-      entryExperiment: ({ order, quote, at }) => {
+      entryExperiment: kharaki ? undefined : ({ order, quote, at }) => {
         if(!experimentProfile.enabled)return {allowed:true};
         const features = order.random ? null : entryFeatures(quote, order);
         const decision = order.random ? { allowed: true, reason: 'scheduled_major_entry' }
@@ -475,7 +543,7 @@ try {
         }
         return { ...decision, audit };
       },
-      requireDepth: true } });
+      requireDepth: !kharaki } });
   strategy.signals.setThreshold(jumpThreshold);
   strategyRef = strategy;
   function checkConfirmedJump(symbol, at) {
@@ -490,7 +558,8 @@ try {
   await durable.append({ event: 'entry_signal_policy', signalMode: 'confirmed_binance_jump',
     ...confirmedJumpPolicy, thresholdBps: jumpThreshold, confirmations: strategy.signals.confirmations,
     maxAttempts: 1, orderKind: 'ioc', entryReferenceShare });
-  await durable.append({ event: 'exit_order_policy', firstOrderKind: 'ioc', fallbackOrderKind: 'market',
+  await durable.append(kharaki ? { event: 'exit_order_policy', preset: KHARAKI.name, firstOrderKind: 'market', reduceOnly: true,
+    holdMsMin: KHARAKI.minHoldMs, holdMsMax: KHARAKI.maxHoldMs } : { event: 'exit_order_policy', firstOrderKind: 'ioc', fallbackOrderKind: 'market',
     fallbackDelayMs: strategy.risk.closeIocFallbackMs, stopOrderKind: 'market', reduceOnly: true });
   if (process.env.LBANK_CONTINUOUS_CAPTURE === '1') {
     capture = await createMarketCapture('market-capture',
@@ -583,7 +652,7 @@ try {
     capture?.record(symbol, 'binance-trade', at.wallMs, d.T, [price, Number(d.q), d.a]);
     if (captureOnly) return true;
     feeds[symbol].binance++; feeds[symbol].binanceAt = at.wallMs; feeds[symbol].binanceExchangeMs = d.T;
-    if (Math.abs(at.wallMs - d.T) <= 500) volatility.observe(symbol, price, d.T);
+    if (!kharaki && Math.abs(at.wallMs - d.T) <= 500) volatility.observe(symbol, price, d.T);
     feeds[symbol].binanceWireLagMs = at.wallMs - d.E;
     const work = strategy.trade(symbol, { at, price, exchangeMs: d.T, eventMs: d.E, id: d.a });
     pending.add(work);
@@ -726,8 +795,6 @@ try {
         await new Promise(resolve => setTimeout(resolve, 500));
       }
       if (stop.signal.aborted) return;
-      const account = await broker.account('BTCUSDT');
-      if (account.flat !== true || account.openOrderCount !== 0) throw Error('rotation_account_not_flat');
       await ruleRefresh;
       for (const pair of nextPairs) {
         if (!before.has(pair.symbol)) {
@@ -788,10 +855,14 @@ try {
     }
     const now = Date.now();
     if (now >= nextExposureCheckAt && !strategy.halted && !strategy.entriesBlocked &&
-        (strategy.exposureState !== 'ready' || now - strategy.stateVerifiedAt >= 10_000)) {
+        (strategy.exposureState !== 'ready' || (kharaki && now - lastIdentityAt >= 10000))) {
       nextExposureCheckAt = now + 2500;
       const revision = strategy.exposureRevision;
-      ruleRefresh = broker.account('BTCUSDT').then(account => {
+      ruleRefresh = broker.account('BTCUSDT').then(async account => {
+        if (kharaki) {
+          if (originalAccount !== await accountFingerprint()) { lastIdentityAt=0; operatorDrain=true; return; }
+          if (account.flat && account.openOrderCount===0) lastIdentityAt=Date.now();
+        }
         if (strategy.busy || strategy.exposureRevision !== revision || operatorDrain) return;
         if (account.flat === true && account.openOrderCount === 0) {
           strategy.markExposureReady('background_account_verified');
@@ -803,6 +874,21 @@ try {
           strategy.markExposureUnknown('background_account_unavailable');
         }
       }).finally(() => { ruleRefresh = null; });
+      return;
+    }
+    if (kharaki) {
+      if(strategy.halted || strategy.entriesBlocked || strategy.exposureState!=='ready' ||
+          coldSignal || !walletFresh() || now-lastIdentityAt>15000) return;
+      for (const [s,t] of priority) if(now-t>90000 || !symbols.includes(s)) priority.delete(s);
+      const recent=[...priority.keys()].reverse();
+      // Alternate recently signalled instruments with the full catalog so a
+      // restricted instrument cannot starve the rest of the scan.
+      const cursor = refreshCursor++;
+      const prioritySymbol = recent.find(s => !orderReady(s));
+      const symbol = cursor % 2 === 0 && prioritySymbol ? prioritySymbol : symbols[refreshIndex++ % symbols.length];
+      ruleRefresh = syncFixedLeverage(symbol)
+        .catch(error => console.error('LBank leverage refresh failed for ' + symbol + ': ' + error.message))
+        .finally(() => { ruleRefresh = null; });
       return;
     }
     for (let offset = 0; offset < symbols.length; offset++) {
@@ -823,7 +909,7 @@ try {
   let nextMajorAccountCheckAt = 0;
   let nextMajorEntryAttemptAt = 0;
   const randomTimer = setInterval(async () => {
-    if (checkingSchedule || changingControls || stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
+    if (kharaki || checkingSchedule || changingControls || stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
     checkingSchedule = true;
     try {
       const now = Date.now();
@@ -884,6 +970,10 @@ try {
     void durable.append({ event: 'heartbeat', bookUpdates, tradeUpdates: 0,
       ordersSubmitted: 0, tradingState: operatorDrain ? 'draining' : 'waiting',
       at: { wallMs: Date.now() } }, { sync: false }).catch(() => {});
+    if (kharaki) {
+      console.error('Kharaki: ' + symbols.filter(orderReady).length + ' currently verified at 20x out of ' + symbols.length + ' monitored.');
+      return;
+    }
     try { experiment?.tick(); } catch { experimentError = 'experiment_persistence_failed'; }
     void durable.append({ event: 'experiment_health', experimentProfile, experimentError, hunterPlan: experiment?.state.plan, at: { wallMs: Date.now() } }, { sync: false }).catch(error => console.error('experiment health journal failed ' + error.message));
   }, 30000);
@@ -893,7 +983,12 @@ try {
   let operatorRestartCompleted = false;
   while (!stop.signal.aborted && Date.now() < deadline) {
     if (operatorDrain && !strategy.busy && !checkingSchedule && !rotationWork && pending.size === 0) {
-      if (restartDrain && !strategy.halted && !strategy.entriesBlocked) {
+      if (restartDrain) {
+        if (strategy.managing || exposureUnknown) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          continue;
+        }
+        if (strategy.halted || strategy.entriesBlocked) failure ??= haltedReason ?? 'runner_blocked';
         operatorRestartCompleted = true;
         break;
       }
@@ -941,10 +1036,9 @@ try {
   const summary = { mode: 'live_multi_supervised', gate: 'removed_by_owner', startedAt: started,
     finishedAt: Date.now(), elapsedMs: Date.now() - started, pairs: symbols.length,
     success, failure, haltedReason, entrySeen, fill: fillRow, moveThresholdBps,
-    completedTrades, lastFlatAt, balance, startingBalance, profitTargetUsdt: profitTarget,
-    profitTargetMultiple,
+    completedTrades, lastFlatAt, balance, startingBalance, profitTargetUsdt,
     profitUsdt: startingBalance !== null && Number.isFinite(balance) ? +(balance - startingBalance).toFixed(2) : null,
-    marginRange: marginPlan(),
+    ...(kharaki ? { preset: KHARAKI.name, marginShare: KHARAKI.marginShare } : { marginRange: marginPlan() }),
     sizingLeverage: entrySizingLeverage,
     flat: flatRow, finalAccount, operatorRestartCompleted, journal: journalPath, authorization: { approvalId: authorization.approvalId,
       symbols: symbols.length, maxOrderNotionalUsdt: authorization.scope.maxOrderNotionalUsdt,

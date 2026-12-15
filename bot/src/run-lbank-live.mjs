@@ -218,14 +218,7 @@ async function runMode() {
       return 5;
     }
 
-    const preflight = await broker.account(PLAN.symbol);
-    if (preflight.flat !== true || preflight.openOrderCount !== 0) {
-      await writeBlockedStatus(statusPath, { state: 'blocked', updatedAt: clock().wallMs,
-        entriesBlocked: true, blockReason: 'account_not_flat', account: preflight });
-      print({ mode: 'run', refused: true, reason: 'account_not_flat', account: preflight });
-      await shutdown(4, 'account_not_flat');
-      return 4;
-    }
+    const preflight = recovery.account;
     if (authorization.scope.leveragePolicy !== 'accept_current' &&
         (preflight.leverage !== authorization.scope.leverage || preflight.marginMode !== 'isolated')) {
       await writeBlockedStatus(statusPath, { state: 'blocked', updatedAt: clock().wallMs,
@@ -250,6 +243,7 @@ async function runMode() {
       authorization, now: clock });
     baseSession.strategy = strategy;
     baseSession.setAccount(preflight);
+    strategy.markExposureReady('operator_managed_startup');
     baseSession.state = 'running';
     session = baseSession;
 

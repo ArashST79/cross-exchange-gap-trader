@@ -310,7 +310,7 @@ export class LbankFuturesBroker {
     const scheduled = SCHEDULED_ORDER_TYPES.get(orderKind);
     const close = reduceOnly && request.phase?.startsWith('close');
     const policyClose = close && (orderKind === 'ioc' ||
-      (orderKind === 'market' && (request.stopLoss === true || request.iocFallback === true)));
+      (orderKind === 'market' && (request.stopLoss === true || request.iocFallback === true || (auth.scope?.preset === 'Kharaki' && request.timedMarketExit === true))));
     const entryIoc = orderKind === 'ioc' && request.phase === 'open' && !reduceOnly;
     if (orderKind !== undefined && (!scheduled || (!policyClose && !entryIoc && (request.random !== true || reduceOnly)))) {
       throw new GateError('scheduled_order_kind_invalid');

@@ -1,7 +1,8 @@
+import { kharakiHold, kharakiClock } from './live/lbank-kharaki.mjs';
 import { drawLbankExitPolicy, stagedExitGapBps } from './live/lbank-exit-policy.mjs';
 import {runCycleEntries} from './live/cycle-retries.mjs';
 import {LbankCycleClock,awaitEntryCycle} from './live/cycle-entry.mjs';
-import { jumpGapEntry } from './live/jump-gap-entry.mjs';
+import { jumpGapEntry, ENTRY_GAP_BPS } from './live/jump-gap-entry.mjs';
 import { randomInt, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { MultiWindowSignals } from './live/multi-window-signals.mjs';
@@ -53,6 +54,16 @@ const clock = () => ({
   monoMs: performance.now(),
 });
 const positive = n => Number.isFinite(n) && n > 0;
+
+// The trade list may publish an IOC's executions separately. The strategy owns
+// one entry from flat. Bound any position it adopts by the actual order sent.
+function verifiedKharakiPosition(account, entryState) {
+  const sent = entryState.entry?.submittedQuantity;
+  return Boolean(entryState.orderId && positive(sent) && account?.flat === false &&
+    account.accountPositionCount === 1 && account.openOrderCount === 0 &&
+    account.positionSide === entryState.side && positive(account.positionQuantity) &&
+    account.positionQuantity <= sent * (1 + 1e-12));
+}
 const isStopLoss = reason => /^stop_loss_\d+bps$/.test(reason ?? '');
 const duration = (from, to) => to && from && to.monoMs - from.monoMs;
 
@@ -448,6 +459,10 @@ export class Strategy {
     for (;;) {
       const now = this.now();
       const elapsed = now.wallMs - plan.clockStart;
+      if (plan.gapMode === 'timed_market') {
+        if (now.wallMs < plan.deadlineAt) { await this.sleep(plan.deadlineAt-now.wallMs); continue; }
+        return {reason:'kharaki_deadline'};
+      }
       if (positive(this.risk?.manualClosePollMs)) {
         this.checkForExternalClose(entryState, now);
         if (entryState.externallyFlat) {
@@ -527,12 +542,15 @@ export class Strategy {
     }
     const marketStop = this.risk?.marketStopExit === true && isStopLoss(reason);
     const fallback = entryState.closeIocAttempted === true;
-    const marketClose = marketStop || fallback;
+    const timedMarketExit = this.risk?.preset === 'Kharaki' && reason === 'kharaki_deadline';
+    const marketClose = marketStop || fallback || timedMarketExit;
     const firstIoc = !marketClose && positive(this.risk?.closeIocFallbackMs);
     if ((marketClose || firstIoc) && (!positive(before?.positionQuantity) || before.positionSide !== side ||
-        ((firstIoc || fallback) && before.openOrderCount !== 0))) {
+        ((firstIoc || fallback || timedMarketExit) && before.openOrderCount !== 0))) {
       return { closed: false, account: before };
     }
+    if (timedMarketExit && before.positionQuantity > entryState.quantity * (1 + 1e-9) &&
+        !verifiedKharakiPosition(before, entryState)) return { closed: false, account: before };
     const remaining = before && positive(before.positionQuantity) && before.positionSide === side
       ? before.positionQuantity : (plan?.quantity ?? 0);
     if (!positive(remaining)) return { closed: false, account: before };
@@ -554,7 +572,7 @@ export class Strategy {
     const planRef = entryState.exitPlan;
     const orderKind = marketClose ? 'market' : firstIoc ? 'ioc' : 'limit';
     await this.journal({ event: 'exit_dispatch', signalId: signal.id, symbol,
-      holdBasis: 'first_confirmed_entry_fill', holdPolicy: 'exit_policy',
+      holdBasis: timedMarketExit?'venue_terminal_or_acknowledgement':'first_confirmed_entry_fill', holdPolicy: timedMarketExit?'timed_market':'exit_policy',
       holdMs: planRef ? this.now().wallMs - planRef.clockStart : null,
       ackToExitDispatchMs: entryState.entry?.ackAt ? duration(entryState.entry.ackAt, this.now()) : null,
       submitToExitDispatchMs: entryState.entry?.dispatch ? duration(entryState.entry.dispatch, this.now()) : null,
@@ -574,7 +592,7 @@ export class Strategy {
       }
       const attempt = await this.order(signal, 'close', { quantity: remaining, price, side: exitSide, reduceOnly: true,
         contractMultiplier: rules?.contractMultiplier, guardBps: slipBps,
-        ...(marketClose ? { orderKind, stopLoss: marketStop, iocFallback: fallback } : firstIoc ? { orderKind } : {}) });
+        ...(marketClose ? { orderKind, stopLoss: marketStop, iocFallback: fallback, ...(timedMarketExit ? {timedMarketExit:true} : {}) } : firstIoc ? { orderKind } : {}) });
       if (firstIoc) {
         started = attempt?.dispatch?.monoMs ?? started;
         audit = attempt?.audit;
@@ -735,8 +753,13 @@ export class Strategy {
     return Number((cap * u).toPrecision(12));
   }
 
-  // Staged LBank deadlines are uniform; legacy plans retain their original draw.
+  kharakiAnchor(entry) {
+    return kharakiClock({dispatchMs:entry?.dispatch?.wallMs, acknowledgedMs:entry?.ackAt?.wallMs,
+      observedMs:entry?.observed?.wallMs ?? this.now().wallMs,
+      terminalMs:entry?.terminalMs}).at;
+  }
   drawPositionPolicy() {
+    if (this.risk.preset === 'Kharaki') return { maxHoldMs: kharakiHold(), gapMode: 'timed_market', gapGateMs: 0 };
     if (this.risk.lbankStagedExits === true) return drawLbankExitPolicy(this.exitGapMode);
     const gapMode = this.exitGapMode === 'random'
       ? (Math.random() < EXIT_LATE_GAP_SHARE ? 'late' : 'standard') : this.exitGapMode;
@@ -798,6 +821,9 @@ export class Strategy {
   }
 
   async onSignal(signal) {
+    // Both the trade and book handlers can be first to detect the same gap.
+    const preparation = this.risk?.prepareCandidate?.(signal);
+    if (preparation) await preparation;
     const quote = this.market.snapshot(signal.symbol, signal.side, signal.at.wallMs);
     this.risk?.observeCandidate?.(signal, quote);
     // Jump-proportional pricing is implemented but NOT enabled: the entry guard
@@ -881,53 +907,66 @@ export class Strategy {
             signalAgeMs: duration(signal.at, before) } });
         return;
       }
-      const marginPlan = typeof this.risk.marginPlan === 'function' ? this.risk.marginPlan(signal.symbol) : null;
-      let sizeNotional, selectedMargin = null, sizingLeverage = null;
-      if (marginPlan && positive(marginPlan.minUsdt) && positive(marginPlan.maxUsdt) &&
-          marginPlan.maxUsdt >= marginPlan.minUsdt && positive(marginPlan.leverage)) {
-        const minCents = Math.ceil(marginPlan.minUsdt * 100);
-        const maxCents = Math.floor(marginPlan.maxUsdt * 100);
-        if (maxCents < minCents) throw Error('size_margin_range_invalid');
-        selectedMargin = randomInt(minCents, maxCents + 1) / 100;
-        sizingLeverage = marginPlan.leverage;
-        sizeNotional = Number((selectedMargin * sizingLeverage).toFixed(2));
-      } else if (positive(this.risk.notionalMinUsdt) && positive(this.risk.notionalMaxUsdt)) {
-        sizeNotional = randomInt(this.risk.notionalMinUsdt, this.risk.notionalMaxUsdt + 1);
+      let entryLimits, sizeNotional, entryLeverage;
+      if (this.risk.preset === 'Kharaki') {
+        const plan = jumpGapEntry(signal,current,rules,this.risk.entryReferenceShare);
+        const size = plan.ok && this.risk.kharakiSize(signal.symbol,signal.side,plan.price);
+        if (!size) {
+          await this.journal({event:'skipped_before_submit',signalId:signal.id,symbol:signal.symbol,
+            reason:plan.reason ?? 'kharaki_verified_size_unavailable',at:before});
+          return;
+        }
+        entryLimits={price:plan.price,quantity:size.quantity};
+        sizeNotional=size.notional; entryLeverage=size.leverage;
       } else {
-        sizeNotional = this.risk.maxNotionalUsdt;
-      }
-      // Oversized size is a skip, not a reason to halt the whole run.
-      if (!(sizeNotional > 0) || sizeNotional > this.risk.maxNotionalUsdt) {
-        await this.journal({ event: 'skipped_before_submit', signalId: signal.id, symbol: signal.symbol,
-          reason: 'size_above_notional_cap', notionalUsdt: +sizeNotional.toFixed(2),
-          capUsdt: this.risk.maxNotionalUsdt, at: this.now() });
-        this.markExposureReady('size_skipped');
-        return;
-      }
-      // Size DOWN to the venue's per-symbol cap instead of skipping the trade.
-      if (positive(rules.riskLimit) && sizeNotional > rules.riskLimit) {
-        const chosen = this.drawWithinCap(rules.riskLimit) ?? rules.riskLimit;
-        await this.journal({ event: 'size_clamped_to_risk_limit', signalId: signal.id, symbol: signal.symbol,
-          requestedNotionalUsdt: +sizeNotional.toFixed(2), riskLimit: rules.riskLimit,
-          clampedNotionalUsdt: +chosen.toFixed(2), at: this.now() });
-        sizeNotional = chosen;
-      }
-      await this.journal({ event: 'size_selected', signalId: signal.id, symbol: signal.symbol,
-        notionalUsdt: sizeNotional, marginUsdt: selectedMargin, sizingLeverage,
-        moveBps: signal.moveBps, limitThroughBps, maxSpreadBps,
-        at: before });
-      const gapPlan = binanceJump ? jumpGapEntry(signal,current,rules,this.risk.entryReferenceShare) : null;
-      if(gapPlan && !gapPlan.ok){await this.journal({event:'skipped_before_submit',signalId:signal.id,symbol:signal.symbol,reason:gapPlan.reason,at:this.now()});return;}
-      let entryLimits;
-      try {
-        // The gap planner already rounded and verified this price against its cap.
-        entryLimits = limits(rules, signal.side, current.lbank.executablePrice,
-          sizeNotional, limitThroughBps, this.risk.maxBaseQuantity, false, gapPlan?.price ?? null);
-      } catch (error) {
-        if (error?.message !== 'size_or_price_outside_rules') throw error;
-        await this.journal({ event: 'skipped_before_submit', signalId: signal.id,
-          symbol: signal.symbol, reason: error.message, at: this.now() });
-        return;
+        const marginPlan = typeof this.risk.marginPlan === 'function' ? this.risk.marginPlan(signal.symbol) : null;
+        let selectedMargin = null, sizingLeverage = null;
+        if (marginPlan && positive(marginPlan.minUsdt) && positive(marginPlan.maxUsdt) &&
+            marginPlan.maxUsdt >= marginPlan.minUsdt && positive(marginPlan.leverage)) {
+          const minCents = Math.ceil(marginPlan.minUsdt * 100);
+          const maxCents = Math.floor(marginPlan.maxUsdt * 100);
+          if (maxCents < minCents) throw Error('size_margin_range_invalid');
+          selectedMargin = randomInt(minCents, maxCents + 1) / 100;
+          sizingLeverage = marginPlan.leverage;
+          sizeNotional = Number((selectedMargin * sizingLeverage).toFixed(2));
+        } else if (positive(this.risk.notionalMinUsdt) && positive(this.risk.notionalMaxUsdt)) {
+          sizeNotional = randomInt(this.risk.notionalMinUsdt, this.risk.notionalMaxUsdt + 1);
+        } else {
+          sizeNotional = this.risk.maxNotionalUsdt;
+        }
+        // Oversized size is a skip, not a reason to halt the whole run.
+        if (!(sizeNotional > 0) || sizeNotional > this.risk.maxNotionalUsdt) {
+          await this.journal({ event: 'skipped_before_submit', signalId: signal.id, symbol: signal.symbol,
+            reason: 'size_above_notional_cap', notionalUsdt: +sizeNotional.toFixed(2),
+            capUsdt: this.risk.maxNotionalUsdt, at: this.now() });
+          this.markExposureReady('size_skipped');
+          return;
+        }
+        // Size DOWN to the venue's per-symbol cap instead of skipping the trade.
+        if (positive(rules.riskLimit) && sizeNotional > rules.riskLimit) {
+          const chosen = this.drawWithinCap(rules.riskLimit) ?? rules.riskLimit;
+          await this.journal({ event: 'size_clamped_to_risk_limit', signalId: signal.id, symbol: signal.symbol,
+            requestedNotionalUsdt: +sizeNotional.toFixed(2), riskLimit: rules.riskLimit,
+            clampedNotionalUsdt: +chosen.toFixed(2), at: this.now() });
+          sizeNotional = chosen;
+        }
+        await this.journal({ event: 'size_selected', signalId: signal.id, symbol: signal.symbol,
+          notionalUsdt: sizeNotional, marginUsdt: selectedMargin, sizingLeverage,
+          moveBps: signal.moveBps, limitThroughBps, maxSpreadBps,
+          at: before });
+        const gapPlan = binanceJump ? jumpGapEntry(signal,current,rules,this.risk.entryReferenceShare) : null;
+        if(gapPlan && !gapPlan.ok){await this.journal({event:'skipped_before_submit',signalId:signal.id,symbol:signal.symbol,reason:gapPlan.reason,at:this.now()});return;}
+
+        try {
+          // The gap planner already rounded and verified this price against its cap.
+          entryLimits = limits(rules, signal.side, current.lbank.executablePrice,
+            sizeNotional, limitThroughBps, this.risk.maxBaseQuantity, false, gapPlan?.price ?? null);
+        } catch (error) {
+          if (error?.message !== 'size_or_price_outside_rules') throw error;
+          await this.journal({ event: 'skipped_before_submit', signalId: signal.id,
+            symbol: signal.symbol, reason: error.message, at: this.now() });
+          return;
+        }
       }
       // Depth is recorded but never blocks an entry: a thin book simply means a
       // partial or unfilled order, which the reconciler already handles.
@@ -985,8 +1024,13 @@ export class Strategy {
       const entry = await submitEntry(signal, 'open', { ...entryLimits, side: signal.side, reduceOnly: false,
         contractMultiplier: rules.contractMultiplier, guardBps: limitThroughBps,
         ...(binanceJump && this.risk.gapEntryOrderKind ? { orderKind: this.risk.gapEntryOrderKind } : {}),
+        ...(entryLeverage ? {preset:'Kharaki',entryLeverage} : {}),
         ...(binanceJump ? { jumpGapRules: rules, notionalCap: sizeNotional } : {}) });
       let filled = entry.fills.reduce((sum, fill) => sum + fill.quantity, 0);
+      if (this.risk.preset === 'Kharaki') {
+        entryState.entry = entry;
+        entryState.orderId = entry.orderId;
+      }
       if (filled > 0) {
         entryState.quantity = filled; entryState.entry = entry; entryState.orderId = entry.orderId;
         this.exposureState = 'open';
@@ -1009,7 +1053,8 @@ export class Strategy {
       // only part of an order's fills; a position LARGER than the fills we saw is
       // the same order with missing rows, not a different position. Adopt the
       // account size and manage the whole thing instead of halting.
-      if (filled > 0 && currentAccount?.flat === false && currentAccount.positionSide === signal.side &&
+      const kharakiPosition = this.risk.preset === 'Kharaki' && verifiedKharakiPosition(currentAccount, entryState);
+      if ((kharakiPosition || (this.risk.preset !== 'Kharaki' && filled > 0)) && currentAccount?.flat === false && currentAccount.positionSide === signal.side &&
           positive(currentAccount.positionQuantity) &&
           currentAccount.positionQuantity > filled * (1 + 1e-9)) {
         await this.journal({ event: 'entry_quantity_adopted', signalId: signal.id, symbol: signal.symbol,
@@ -1017,6 +1062,10 @@ export class Strategy {
           reason: 'account_exceeds_reconciled_fills', at: this.now() });
         filled = currentAccount.positionQuantity;
         entryState.quantity = filled;
+        if (kharakiPosition) {
+          this.exposureState = 'open';
+          this.localPosition = { side: signal.side, quantity: filled, orderId: entry.orderId };
+        }
       }
       if (currentAccount?.openOrderCount !== 0 ||
           (filled === 0 && currentAccount.flat !== true) ||
@@ -1029,21 +1078,23 @@ export class Strategy {
       }
       const exitSide = signal.side === 'buy' ? 'sell' : 'buy';
       const entryQty = entry.fills.reduce((sum, fill) => sum + fill.quantity, 0);
-      const entryPrice = entry.fills.reduce((sum, fill) => sum + fill.price * fill.quantity, 0) / entryQty;
+      const entryPrice = kharakiPosition && filled > entryQty && positive(currentAccount.positionOpenPrice)
+        ? currentAccount.positionOpenPrice : entryQty > 0
+          ? entry.fills.reduce((sum, fill) => sum + fill.price * fill.quantity, 0) / entryQty : null;
       const entryFees = entry.fills.reduce((sum, fill) =>
         sum + (Number.isFinite(fill.fee) && fill.fee > 0 ? fill.fee : 0), 0);
       const feeRate = Number.isFinite(this.risk.feeRate) ? this.risk.feeRate : 0.0006;
       // The holding clock starts at the first confirmed fill and is never restarted
       // by recovery, reconnection or additional partial fills.
-      const clockStart = entry.observed.wallMs;
+      const clockStart = this.risk.preset === 'Kharaki' ? this.kharakiAnchor(entry) : entry.observed.wallMs;
       const holdPolicy = entryState.holdPolicy ??= this.drawPositionPolicy();
       const { maxHoldMs, gapMode, gapGateMs, gapSteps } = holdPolicy;
       const deadlineAt = clockStart + maxHoldMs;
-      const stopPolicy = this.risk.stopPolicyFor?.(signal.symbol, clockStart) ?? { stopBps: EXIT_STOP_BPS };
+      const stopPolicy = this.risk.preset==='Kharaki'?{}:this.risk.stopPolicyFor?.(signal.symbol, clockStart) ?? { stopBps: EXIT_STOP_BPS };
       entryState.exitPlan = { clockStart, deadlineAt, maxHoldMs, entryPrice, entryFees, feeRate,
-        quantity: entryQty, side: signal.side, gapMode, gapGateMs, gapSteps, ...stopPolicy };
+        quantity: kharakiPosition ? filled : entryQty, side: signal.side, gapMode, gapGateMs, gapSteps, ...stopPolicy };
       await this.journal({ event: 'exit_plan', signalId: signal.id, symbol: signal.symbol,
-        entryFillAt: clockStart, maxHoldMs, deadlineAt, quantity: entryQty, entryPrice,
+        entryFillAt: clockStart, maxHoldMs, deadlineAt, quantity: kharakiPosition ? filled : entryQty, entryPrice,
         entryFees: +entryFees.toFixed(8), feeRate, ...stopPolicy,
         minHoldMs: gapGateMs, gapEarlyBps: EXIT_GAP_EARLY_BPS, gapLateBps: EXIT_GAP_LATE_BPS,
         gapMode, gapGateMs, gapSteps: holdPolicy.gapSteps,
@@ -1087,6 +1138,8 @@ export class Strategy {
       // read fails. Never clear busy until exposure is flat or an incident is open.
       if (entryState) {
         if (!entryState.orderId) entryState.orderId = this.currentOrderId ?? null;
+        if (!entryState.entry && this.kharakiEntryAck?.signalId===signal.id)
+          entryState.entry={...this.kharakiEntryAck,fills:[]};
         await this.manageExposure(entryState, safe);
       }
     } finally {
@@ -1198,7 +1251,8 @@ export class Strategy {
     }
     // A position larger than the reconciled entry quantity means the fills we saw
     // were partial. Manage the whole position rather than declaring a mismatch.
-    if (account.positionSide === side && positive(account.positionQuantity) &&
+    const kharakiPosition = this.risk.preset === 'Kharaki' && verifiedKharakiPosition(account, entryState);
+    if ((this.risk.preset !== 'Kharaki' || kharakiPosition) && account.positionSide === side && positive(account.positionQuantity) &&
         account.positionQuantity > quantity * (1 + 1e-9)) {
       const reconciledQuantity = quantity;
       quantity = account.positionQuantity;
@@ -1225,10 +1279,10 @@ export class Strategy {
       // Entry price order of authority: venue fills, then the venue's own position
       // open price, then nothing. A missing price disables the stop rather than
       // inventing one - but it never falls back to a fixed-time close.
-      const qty = fills.length
-        ? fills.reduce((sum, fill) => sum + fill.quantity, 0) : account.positionQuantity;
-      const fillPrice = fills.length && qty > 0
-        ? fills.reduce((sum, fill) => sum + fill.price * fill.quantity, 0) / qty : null;
+      const reportedFillQty = fills.reduce((sum, fill) => sum + fill.quantity, 0);
+      const qty = kharakiPosition || !reportedFillQty ? account.positionQuantity : reportedFillQty;
+      const fillPrice = reportedFillQty > 0 && (!kharakiPosition || qty <= reportedFillQty)
+        ? fills.reduce((sum, fill) => sum + fill.price * fill.quantity, 0) / reportedFillQty : null;
       const entryPrice = positive(fillPrice) ? fillPrice
         : positive(account.positionOpenPrice) ? account.positionOpenPrice : null;
       const priceSource = positive(fillPrice) ? 'venue_trade_history'
@@ -1239,7 +1293,7 @@ export class Strategy {
       const maxHoldMs = holdPolicy.maxHoldMs;
       const feeRate = Number.isFinite(this.risk.feeRate) ? this.risk.feeRate : 0.0006;
       if (positive(qty)) {
-      const clockStart = entryState.entry?.observed?.wallMs ?? this.now().wallMs;
+      const clockStart = this.risk.preset === 'Kharaki' ? this.kharakiAnchor(entryState.entry) : entryState.entry?.observed?.wallMs ?? this.now().wallMs;
       const gapMode = signal.random === true ? 'none' : holdPolicy.gapMode;
       const gapGateMs = holdPolicy.gapGateMs ?? EXIT_MIN_HOLD_MS;
       const stopPolicy = this.risk.stopPolicyFor?.(signal.symbol, clockStart) ?? { stopBps: EXIT_STOP_BPS };
@@ -1396,7 +1450,7 @@ export class Strategy {
     let quote = this.market.snapshot(signal.symbol, order.side, dispatch.wallMs);
     const signalEntry = phase === 'open' && order.random !== true;
     const marketStop = order.orderKind === 'market' && order.reduceOnly === true &&
-      (order.stopLoss === true || (phase.startsWith('close') && order.iocFallback === true));
+      (order.stopLoss === true || (phase.startsWith('close') && (order.iocFallback === true || (this.risk.preset === 'Kharaki' && order.timedMarketExit === true))));
     const binanceJumpEntry = signalEntry && this.entryPricing === 'binance_jump';
     const confirmedJumpEntry = binanceJumpEntry && signal.triggerMode === 'confirmed_binance_jump';
     const singleJumpEntry = confirmedJumpEntry ||
@@ -1482,16 +1536,25 @@ export class Strategy {
       const refuse=reason=>{const error=new Error(reason);error.entryNotSent=true;throw error;};
       if (this.risk.cachedOnlyPreflight === true &&
           this.broker.cachedRules(signal.symbol) !== order.jumpGapRules) refuse('instrument_rules_not_cached');
-      if(duration(signal.at,dispatch)>500)refuse('jump_gap_signal_stale');
+      if(duration(signal.at,dispatch)>(this.risk.preset==='Kharaki'?300:500))refuse('jump_gap_signal_stale');
       if(!plan.ok)refuse(plan.reason);
-      if (confirmedJumpEntry && !this.signals.canDispatch(signal, dispatch)) refuse('binance_confirmation_expired');
+      if (this.risk.preset !== 'Kharaki' && confirmedJumpEntry && !this.signals.canDispatch(signal, dispatch)) refuse('binance_confirmation_expired');
       if (singleJumpEntry && dispatch.monoMs < this.dispatchCooldownUntil) {
         refuse('attempt_gap');
       }
       const rules=order.jumpGapRules;
       const cap=Math.min(order.notionalCap,rules.riskLimit>0?rules.riskLimit:Infinity);
-      const quantity=Number((Math.floor(Math.min(order.quantity,cap/(plan.price*order.contractMultiplier))/rules.volumeTick)*rules.volumeTick).toPrecision(15));
-      if(!(quantity>=rules.minVolume)||quantity*plan.price*order.contractMultiplier>cap||
+      if (this.risk.preset==='Kharaki') {
+        const buy=order.side==='buy';
+        const retained=(buy?plan.reference/order.price-1:order.price/plan.reference-1)*10000;
+        if (!(retained>=ENTRY_GAP_BPS-1e-8) || (buy?order.price<plan.touch:order.price>plan.touch)) refuse('kharaki_entry_quote_changed');
+        plan.price=order.price;plan.retainedGapBps=retained;
+      }
+      const verified=this.risk.preset==='Kharaki' ? this.risk.kharakiSize(signal.symbol,order.side,plan.price) : null;
+      if (this.risk.preset==='Kharaki' && (!verified || verified.leverage!==order.entryLeverage)) refuse('kharaki_settings_changed');
+      if(verified && verified.quantity<order.quantity)refuse('kharaki_verified_capacity_changed');
+      const quantity=verified ? order.quantity : Number((Math.floor(Math.min(order.quantity,cap/(plan.price*order.contractMultiplier))/rules.volumeTick)*rules.volumeTick).toPrecision(15));
+      if(!(quantity>=rules.minVolume)||(!verified && quantity*plan.price*order.contractMultiplier>cap)||
         (rules.minNotional>0&&quantity*plan.price*order.contractMultiplier<rules.minNotional))refuse('jump_gap_size_outside_rules');
       entryRevalidation={...plan,originalPrice:order.price,originalQuantity:order.quantity};
       order={...order,price:plan.price,quantity};
@@ -1563,6 +1626,8 @@ export class Strategy {
     if(binanceJumpEntry&&this.risk.cycleEntry===true)this.cycleClock.transportSample(ack?.wire?.sendToHeadersMs??ack?.wire?.fetchToHeadersMs);
     const orderId = typeof ack?.orderId === 'string' && /^[\w-]{1,120}$/.test(ack.orderId) ? ack.orderId : null;
     this.currentOrderId = orderId;
+    if(phase==='open' && this.risk.preset==='Kharaki')
+      this.kharakiEntryAck={signalId:signal.id,dispatch,ackAt,submittedQuantity:order.quantity};
     await this.journal({ event: 'order_dispatch', phase, signalId: signal.id,
       clientOrderId, dispatch, quote, timing, submittedPrice:order.price,submittedQuantity:order.quantity,entryRevalidation,cycleTiming,attemptNumber:order.attemptNumber??1,experimentDecision });
     await this.journal({ event: 'order_ack', phase, signalId: signal.id, clientOrderId,
@@ -1644,7 +1709,7 @@ export class Strategy {
       aggregate: reconciliation.aggregate === true });
     // noExposure means the adapter already proved a flat account with no open
     // order while resolving this submission, so no further read is needed.
-    return { fills, dispatch, observed, ackAt, orderId, entryClientOrderId:clientOrderId,attemptNumber:order.attemptNumber??1, cycleTiming, noExposure: reconciliation.noExposure === true };
+    return { fills, dispatch, observed, ackAt, orderId, submittedQuantity:order.quantity, terminalMs:reconciliation.terminalMs, entryClientOrderId:clientOrderId,attemptNumber:order.attemptNumber??1, cycleTiming, noExposure: reconciliation.noExposure === true };
   }
 }
 

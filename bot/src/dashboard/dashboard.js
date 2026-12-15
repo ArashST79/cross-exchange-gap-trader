@@ -865,6 +865,8 @@ async function refreshLbankRunner() {
       set('majorSettingsCurrent', (state.majorSettings.ordersPerMajor ?? 10) + ' orders · 20× sizing assumption');
     }
     try {
+      document.documentElement.classList.toggle('kharaki', !isBitbase && state.preset === 'Kharaki');
+      $('kharakiSummary').hidden = isBitbase || state.preset !== 'Kharaki';
       renderEntryHours(state.entrySchedule, state.canSetHours);
       refreshDailyHours(state);
       renderExperiment(state);
@@ -977,8 +979,8 @@ restartLbankButton.addEventListener('click', () => {
   lbankRestartConfirmed = true;
   restartLbankButton.textContent = 'Confirm restart';
   cancelLbankStart.hidden = false;
-  lbankRunnerStatus.textContent = isBitbase ? 'The bot will wait until flat, then restart the live runner.' :
-    'The bot will wait until flat, then load the latest code and resume live trading.';
+  lbankRunnerStatus.textContent = isBitbase ? 'The bot will finish its current operation, then restart the live runner.' :
+    'The bot will finish its current operation, then load the latest code and resume live trading.';
 });
 cancelLbankStart.addEventListener('click', () => {
   resetLbankConfirmation();

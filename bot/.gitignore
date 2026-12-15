@@ -1,0 +1,43 @@
+node_modules/
+.env
+.env.*
+!.env.example
+*.jsonl
+*.lock
+*.stop
+*.log
+*.har
+*.pem
+*.key
+*.zip
+*.png
+chrome-profile/
+auth/
+runtime/
+# Harvested LBank sessions carry live tokens; never commit them.
+sessions/
+journals/
+position-timelines/
+scheduled-entry-state.json
+*.status.json
+*.status.json.pause
+*authorization.local.json
+
+# Local LBank cycle-run state and captured market/account data
+price-windows/
+market-capture/
+telemetry/
+random-trade-schedule.json
+major-entry-cycle.json
+entry-hours-override.json
+entry-hours-schedule.json
+live-multi-result-*.json
+universe-validation.json
+lbank-live.pause*
+live-rotation.request
+
+# Explicitly reviewed, sanitized research snapshots only
+!data/trading-data-2026-11-19.zip
+
+# Local investigation scratch (never committed)
+/scratch/

@@ -1264,3 +1264,12 @@ test('marginPlan sizes notional from margin and pinned leverage', async () => {
   assert.ok(selected.notionalUsdt >= 320 && selected.notionalUsdt <= 480);
   assert.equal(strategy.halted, false);
 });
+
+test('startup permits existing positions and orders without a separate open order query', async () => {
+  const { path } = await temp('existing-exposure.jsonl');
+  const broker = { account: async () => ({ flat: false, openOrderCount: 2 }),
+    openOrders: async () => assert.fail('startup queried open orders') };
+  const recovery = await recoverLiveState({ journalPath: path, broker, symbol: 'BTCUSDT' });
+  assert.equal(recovery.entriesAllowed, true);
+  assert.equal(recovery.account.flat, false);
+});

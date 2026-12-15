@@ -2,11 +2,19 @@
 
 Node.js strategy runners and local dashboards for Binance → LBank and Binance → Bitbase, with separate Bitunix tooling and historical LBank cycle research.
 
-This is the **base trading script**: one bot VPS (or your own machine), one Chrome session, one LBank account, started and stopped by hand. For the automation layer that provisions and retires fleets of such bot VPSes — controller, Kamatera API, mailbox pool, profit-target halts — see [../automation/README.md](../automation/README.md).
+This is the **base trading script**: one bot VPS (or your own machine), one Chrome session, one LBank account, started and stopped by hand. For the automation layer that provisions and retires fleets of such bot VPSes — controller, Kamatera API, mailbox pool, profit-target halts — see [fleet/README.md](fleet/README.md).
 
 The live gap runners evaluate the first qualifying Binance move and send a price-capped IOC order when the execution venue still offers sufficient edge. See the [current strategy and risk rules](docs/live-strategy.md) for entry sizing, exit policies, BTC/ETH/SOL scheduling and the order timeline.
 
+## LBank Kharaki preset
+
+On a server using a signed-in **Classic (V2) futures** account, set `LBANK_PRESET=kharaki` in the project’s local `.env`. Stop the runner, then use **Restart project** to reload the dashboard configuration. On a fresh installation, use the launcher below. Confirm **Kharaki** appears on the dashboard before pressing **Start**. Set `LBANK_PRESET=default` and repeat the restart to return to the standard strategy.
+
+Kharaki monitors gaps around the clock and sends IOC entries. It uses fixed **20×** leverage and sizes each entry against **90% of available margin** and **90% of the verified contract and tier limits**, rounded down to the quantity step. Contracts without verified 20× support are skipped. It targets a reduce-only market close after **1–2 seconds** for full and partial fills. Exchange acknowledgement, reconciliation and execution can delay the actual close. Hunter schedules and random BTC/ETH/SOL entries are disabled in this preset.
+
 ## Quick start on Windows
+
+If you are moving an LBank account to another server, first [identify its trading engine and check runner compatibility](docs/lbank-engines.md).
 
 Install Google Chrome first, then:
 

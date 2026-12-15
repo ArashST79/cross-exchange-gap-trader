@@ -74,7 +74,7 @@ test('full restart replaces the dashboard and resumes a running bot only after c
     assert.equal(a.split(' ')[1], 'first');
     assert.equal(b.split(' ')[1], 'second');
     assert.equal(a.split(' ')[2], 'false');
-    assert.equal(b.split(' ')[2], 'true');
+    assert.equal(b.split(' ')[2], 'false');
     assert.notEqual(a.split(' ')[0], b.split(' ')[0]);
     const activePid = await waitFor(async () => {
       const pid = await dashboardPid();
@@ -84,7 +84,7 @@ test('full restart replaces the dashboard and resumes a running bot only after c
     assert.equal((await post('restart-live')).status, 202);
     await waitFor(async () => (await launches()).length === 3 && (await get())?.canStop);
     const [, , c] = await launches();
-    assert.equal(c.split(' ')[2], 'true');
+    assert.equal(c.split(' ')[2], 'false');
     assert.notEqual(c.split(' ')[0], b.split(' ')[0]);
 
     await writeFile(permit, '1');

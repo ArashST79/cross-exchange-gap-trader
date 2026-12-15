@@ -53,10 +53,10 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
       const history = await readJournal(path);
       const lastTrade = history.events.findLast(row => row.event === 'entry_intent' || row.event === 'trade_terminal');
       if (history.truncatedTail || lastTrade?.event === 'entry_intent') throw Error('Previous Bitbase trade is unresolved');
-      const [account, positions] = await Promise.all([adapter.status(), adapter.positions()]);
-      if (!/^[a-z0-9]+_usdt$/.test(account.symbol) || account.reconnecting || account.positions !== 0 ||
-          account.openOrders !== 0 || positions.length !== 0 || !(account.availableMargin > 0) ||
-          !(account.leverage > 0)) throw Error('Bitbase startup requires a verified flat account');
+      const account = await adapter.status();
+      if (!/^[a-z0-9]+_usdt$/.test(account.symbol) || account.reconnecting)
+        throw Error('Bitbase futures tab is not connected');
+      if (!(account.availableMargin > 0)) throw Error('Bitbase available margin must be positive');
       if (draining) throw Error('Bitbase start canceled');
       leveragePlanner?.start(account, () => state.status === 'live' && !state.busy && !draining, reason => {
         blockedReason = state.lastReason = reason;
@@ -160,18 +160,18 @@ export function createBitbaseLive(adapter, quote, { directory = 'journals/bitbas
         return;
       }
       priceWindows?.event({ event: 'entry_dispatch', signalId: entry.id, at: dispatch, price, quantity: size.quantity });
-      let wire = null, browserSkip;
+      let wire = null, browserSkip, browserExpiry;
       const orderId = await adapter.limitEntry({ symbol, side: side === 'buy' ? 'long' : 'short',
         price, quantity: size.quantity, leverage: entry.leverage, defaultLeverage: entry.defaultLeverage,
         accountUid: leveragePlanner?.accountUid(), requiredMargin: size.estimatedMargin,
         expiresAt, timeInForce, recordTiming: value => { wire = value; },
-        recordSkip: reason => { browserSkip = reason; } });
+        recordSkip: (reason, expiry) => { browserSkip = reason; browserExpiry = expiry; } });
       if (orderId === null) {
         const reason = browserSkip ?? 'entry_skipped_in_browser';
         // A definitive risk rejection ends this attempt and the live session.
         // Do not retry, or mistake it for a lost acknowledgement on restart.
         if (reason === 'venue_risk_control') draining = true;
-        await append({ event: 'trade_terminal', reason });
+        await append({ event: 'trade_terminal', reason, browserExpiry });
         state.lastReason = reason;
         return;
       }

@@ -247,3 +247,17 @@ test('old scheduled trades cannot run or block an ordinary gap IOC', async t => 
   assert.deepEqual(f.stats(), { sent: 1, cancels: 0, closed: 1, open: false });
   assert.equal(f.runner.state.majorCycle, undefined);
 });
+
+test('start and restart ignore existing exposure and the selected tab leverage', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'bitbase-start-'));
+  const runner = createBitbaseLive({
+    status: async () => ({ symbol: 'btc_usdt', availableMargin: 50, positions: 1, openOrders: 2 }),
+    positions: async () => assert.fail('startup queried positions'),
+  }, () => null, { directory });
+  t.after(async () => { await runner.stop(); await rm(directory, { recursive: true, force: true }); });
+  for (let i = 0; i < 2; i++) {
+    await runner.start();
+    assert.equal(runner.state.status, 'live');
+    await runner.stop({ flatten: false });
+  }
+});
