@@ -17,6 +17,8 @@ runtime/
 # Harvested LBank sessions carry live tokens; never commit them.
 sessions/
 journals/
+pair-loss-locks-*.json
+pair-loss-locks-*.json.tmp
 position-timelines/
 scheduled-entry-state.json
 *.status.json

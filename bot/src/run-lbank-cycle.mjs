@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { KHARAKI } from './live/lbank-kharaki.mjs';
+import { createHash } from 'node:crypto';
+import { openPairLocks } from './live/pair-loss-locks.mjs';
 import { atFixedLeverage, supportsFixedLeverage, classicSettings } from './live/lbank-kharaki-settings.mjs';
 import { createResearchRecorder } from './research/recorder.mjs';
 import { entryPriceWeightFile, readEntryPriceWeight, validEntryPriceWeight } from './live/jump-gap-entry.mjs';
@@ -226,10 +228,16 @@ const routineDiagnostics = new Set([
 ]);
 
 let research;
+let pairLocks;
+function pairLockError(error) {
+  operatorDrain = true;
+  console.error('Kharaki pair lock update failed:', error.code ?? error.name);
+}
 async function tap(row) {
   try { research?.event(row, { diagnostic: routineDiagnostics.has(row.event) }); }
   catch (error) { console.error('Research event failed:', error.code || error.name); }
   if (routineDiagnostics.has(row.event)) return;
+  pairLocks?.observe(row);
   if (row.event === 'flat_verified' || (row.event === 'flat_verified_recovery' && row.hadExposure === true)) {
     row = { ...row, nextEntryAt: strategyRef?.globalCooldownUntil };
   }
@@ -262,6 +270,7 @@ async function tap(row) {
     flatRow = row; completedTrades++; lastFlatAt = Date.now(); exposureUnknown = false;
     haltToken++;
     console.error('trade_completed count=' + completedTrades + ' event=' + row.event);
+    if (pairLocks) await pairLocks.closed(row).catch(pairLockError);
     await refreshMargin('confirmed_close');
     // The next refresh carries the post-close balance; evaluate the target on it.
     if (profitTargetUsdt > 0 && startingBalance !== null && Number.isFinite(balance) &&
@@ -372,6 +381,11 @@ try {
   })()`));
   const originalAccount = kharaki ? await accountFingerprint() : null;
   if (kharaki && !originalAccount) throw Error('kharaki_requires_signed_in_classic_futures');
+  if (kharaki) {
+    const accountKey = createHash('sha256').update(originalAccount).digest('hex');
+    pairLocks = await openPairLocks('pair-loss-locks-' + accountKey + '.json');
+    console.error('Kharaki pair entry locks: ' + (pairLocks.blockedSymbols().join(', ') || 'none'));
+  }
   try {
     const accountUid = kharaki ? originalAccount : await transport.researchAccountUid().catch(() => null);
     research = createResearchRecorder({ market, runtime: process.cwd(), journalPath,
@@ -380,7 +394,7 @@ try {
       settings: { ...(kharaki ? {preset: KHARAKI.name} : {}), experimentProfile, legacyConstructorMoveThresholdBps: moveThresholdBps } });
   } catch (error) { console.error('Research recorder startup failed:', error.code || error.name); }
 
-  broker = new LbankFuturesBroker({ transport, journal: tap, authorization,
+  broker = new LbankFuturesBroker({ transport, journal: tap, authorization, pairLocks,
     volumeMultiple: 1, entryFillGraceMs: 800, ruleTtlMs: 30 * 60_000,
     venueSymbols: new Map(pairs.map(pair => [pair.symbol, pair.lbank.symbol])) });
   console.error('live-multi: broker ready');
@@ -408,7 +422,7 @@ try {
   let leverageChanging = false, refreshCursor=0, coldSignal=false;
   let lastIdentityAt=0;
   const walletFresh=()=>balance>0 && Date.now()-lastMarginReadAt<=15000;
-  const orderReady = symbol => (!kharaki || atFixedLeverage(settings.get(symbol))) &&
+  const orderReady = symbol => !pairLocks?.blocked(symbol) && (!kharaki || atFixedLeverage(settings.get(symbol))) &&
     broker.rulesCache.get(symbol)?.rules.contractMultiplier === 1;
   async function syncFixedLeverage(symbol) {
     const row = await settings.refresh(symbol);
@@ -503,6 +517,7 @@ try {
       balance > 0 && orderReady(signal.symbol),
     risk: { preset: kharaki ? KHARAKI.name : null,
       prepareCandidate: kharaki ? ({symbol}) => {
+        if (pairLocks.blocked(symbol)) return;
         priority.set(symbol,Date.now());
         if (settings.get(symbol) || strategy.busy || coldSignal || operatorDrain || !allowNewEntries()) return;
         coldSignal = true;
@@ -854,6 +869,16 @@ try {
       return;
     }
     const now = Date.now();
+    // Resolve completed positions away from signal dispatch. Pending pairs
+    // stay locked across restarts and are retried if fill history is delayed.
+    if (pairLocks?.due(now)) {
+      ruleRefresh = pairLocks.reconcile(broker, now).then(async result => {
+        if (!result) return;
+        console.error('Kharaki pair loss check ' + JSON.stringify(result));
+        await durable.append({ event: 'pair_loss_check', ...result, at: Date.now() });
+      }).catch(pairLockError).finally(() => { ruleRefresh = null; });
+      return;
+    }
     if (now >= nextExposureCheckAt && !strategy.halted && !strategy.entriesBlocked &&
         (strategy.exposureState !== 'ready' || (kharaki && now - lastIdentityAt >= 10000))) {
       nextExposureCheckAt = now + 2500;
@@ -884,7 +909,7 @@ try {
       // Alternate recently signalled instruments with the full catalog so a
       // restricted instrument cannot starve the rest of the scan.
       const cursor = refreshCursor++;
-      const prioritySymbol = recent.find(s => !orderReady(s));
+      const prioritySymbol = recent.find(s => !pairLocks.blocked(s) && !orderReady(s));
       const symbol = cursor % 2 === 0 && prioritySymbol ? prioritySymbol : symbols[refreshIndex++ % symbols.length];
       ruleRefresh = syncFixedLeverage(symbol)
         .catch(error => console.error('LBank leverage refresh failed for ' + symbol + ': ' + error.message))
