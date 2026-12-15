@@ -18,7 +18,7 @@ test('daily schedule API validates, persists, clears overrides and never starts 
   let child;
   async function start() {
     child = spawn(process.execPath, [fileURLToPath(new URL('./dashboard.mjs', import.meta.url)), String(port)], {
-      env: { ...process.env, DASHBOARD_ALLOW_LBANK_START: '1', LBANK_WEB_SIGNING_KEY_B64: 'offline-fixture', LBANK_RUNTIME_DIR: runtime, DASHBOARD_JOURNAL_DIR: runtime },
+      env: { ...process.env, LBANK_PRESET: 'default', DASHBOARD_ALLOW_LBANK_START: '1', LBANK_WEB_SIGNING_KEY_B64: 'offline-fixture', LBANK_RUNTIME_DIR: runtime, DASHBOARD_JOURNAL_DIR: runtime },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => { throw Error('Dashboard exited early'); }), new Promise((_, reject) => setTimeout(() => reject(Error('Dashboard startup timed out')), 10000).unref())]);

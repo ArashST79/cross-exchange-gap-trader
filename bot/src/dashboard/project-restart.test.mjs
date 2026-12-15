@@ -51,13 +51,17 @@ test('full restart replaces the dashboard and resumes a running bot only after c
       });
       process.send('running');
     `);
+    const env = { ...process.env };
+    delete env.LBANK_PRESET;
     first = spawn(process.execPath, ['src/dashboard/dashboard.mjs', String(port)], {
-      cwd: root, stdio: ['ignore', 'ignore', 'inherit'], windowsHide: true, env: { ...process.env,
+      cwd: root, stdio: ['ignore', 'ignore', 'inherit'], windowsHide: true, env: { ...env,
         DASHBOARD_ALLOW_LBANK_START: '1', LBANK_WEB_SIGNING_KEY_B64: 'offline-fixture',
         LBANK_RUNTIME_DIR: runtime, DASHBOARD_JOURNAL_DIR: runtime, RESTART_MARKER: 'first' },
     });
     await writeFile(stateFile, JSON.stringify({ root, port, pid: first.pid }));
     const initial = await waitFor(get);
+    assert.equal(initial.preset, 'Kharaki');
+    assert.equal(initial.canSetHours, false);
     assert.equal((await post('start-live')).status, 202);
     await waitFor(async () => (await get())?.canStop);
     await writeFile(join(root, '.env'), 'RESTART_MARKER=second\n');

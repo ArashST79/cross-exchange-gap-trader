@@ -32,7 +32,7 @@ const dailySchedulePath = join(runtimeDirectory, entryScheduleFile);
 let dailyEntrySchedule = await readEntrySchedule(dailySchedulePath);
 let savingEntryOverride = false;
 let savingEntryPriceWeight = false;
-const kharaki = process.env.LBANK_PRESET === 'kharaki';
+const kharaki = (process.env.LBANK_PRESET ?? 'kharaki') === 'kharaki';
 const runnerConfigured = process.env.DASHBOARD_ALLOW_LBANK_START === '1' &&
   Boolean(process.env.LBANK_WEB_SIGNING_KEY_B64);
 let runner = null;

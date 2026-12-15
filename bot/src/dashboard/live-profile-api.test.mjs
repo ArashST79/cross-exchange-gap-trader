@@ -38,7 +38,7 @@ test('dashboard applies all profiles through runner acknowledgement without repl
     }catch{process.send({type:'lbank-controls-result',id:m.id,status:'Change not applied'})}
    });
   `);
-  child=spawn(process.execPath,['src/dashboard/dashboard.mjs',String(port)],{cwd:root,windowsHide:true,stdio:['ignore','ignore','inherit'],env:{...process.env,DASHBOARD_ALLOW_LBANK_START:'1',LBANK_WEB_SIGNING_KEY_B64:'offline-fixture',LBANK_RUNTIME_DIR:runtime,DASHBOARD_JOURNAL_DIR:runtime}});
+  child=spawn(process.execPath,['src/dashboard/dashboard.mjs',String(port)],{cwd:root,windowsHide:true,stdio:['ignore','ignore','inherit'],env:{...process.env, LBANK_PRESET: 'default', DASHBOARD_ALLOW_LBANK_START:'1',LBANK_WEB_SIGNING_KEY_B64:'offline-fixture',LBANK_RUNTIME_DIR:runtime,DASHBOARD_JOURNAL_DIR:runtime}});
   await wait(get);assert.equal((await post('start-live')).status,202);
   assert.equal((await post('set-experiment-profile',enabled)).status,409);
   await writeFile(join(runtime,'ready'),'1');await wait(async()=> (await get()).canStop);

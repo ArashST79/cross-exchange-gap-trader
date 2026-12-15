@@ -8,7 +8,7 @@ The live gap runners evaluate the first qualifying Binance move and send a price
 
 ## LBank Kharaki preset
 
-On a server using a signed-in **Classic (V2) futures** account, set `LBANK_PRESET=kharaki` in the project’s local `.env`. Stop the runner, then use **Restart project** to reload the dashboard configuration. On a fresh installation, use the launcher below. Confirm **Kharaki** appears on the dashboard before pressing **Start**. Set `LBANK_PRESET=default` and repeat the restart to return to the standard strategy.
+This branch defaults to Kharaki for the LBank cycle runner and dashboard. Use a signed-in **Classic (V2) futures** account. To select the preset explicitly, set `LBANK_PRESET=kharaki` in the project’s local `.env`. Stop the runner, then use **Restart project** to reload the dashboard configuration. On a fresh installation, use the launcher below. Confirm **Kharaki** appears on the dashboard before pressing **Start**. Set `LBANK_PRESET=default` and repeat the restart to return to the standard strategy.
 
 Kharaki monitors gaps around the clock and sends IOC entries. It uses fixed **20×** leverage and sizes each entry against **90% of available margin** and **90% of the verified contract and tier limits**, rounded down to the quantity step. Contracts without verified 20× support are skipped. It targets a reduce-only market close after **1–2 seconds** for full and partial fills. Exchange acknowledgement, reconciliation and execution can delay the actual close. Hunter schedules and random BTC/ETH/SOL entries are disabled in this preset.
 

@@ -58,7 +58,7 @@ if (existsSync('lbank-live.pause')) {
 
 process.env.CDP_HOST ??= '127.0.0.1';
 process.env.CDP_PORT ??= '18800';
-const kharaki = process.env.LBANK_PRESET === 'kharaki';
+const kharaki = (process.env.LBANK_PRESET ?? 'kharaki') === 'kharaki';
 const { createLbankTransport } = await import('./live/lbank-transport.mjs');
 
 const maxSeconds = Number(process.argv[2] ?? 0); // 0 = no deadline
