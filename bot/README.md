@@ -106,3 +106,11 @@ LBank sessions now archive order journals, signal diagnostics and event-time mar
 windows to the configured private R2 bucket automatically. See
 [automatic research uploads](docs/automatic-research-uploads.md) for setup, coverage,
 account attribution, queue recovery and dashboard status.
+
+### Chrome profiles and Kharaki balances
+
+Use one Classic futures tab on the runner's configured Chrome debugging port. Drain the runner and verify the original account is flat with no open orders before replacing the profile. Sign in to the intended account, verify the port and futures tab, and start a fresh runner. A live runner stays bound to the account it started with.
+
+The Classic runner uses the lower of LBank's available and real available USDT. During a brief transport outage a matching full or abbreviated order-panel reading may bridge up to 30 seconds from the last verified API reading. Explicit errors, ambiguous labels and unverified post-close balances block new entries. The journal records the margin source and discrepancies. All successful refreshes evaluate the target, including idle and retry reads.
+
+For a deployment that continues an existing profit target, a local runtime file named `resume-margin-<account-hash>.json` can preserve the original `start` and `profitTargetUsdt` for that account. It applies while the configured profit target matches. Archive this file when intentionally beginning a new target on that same account.

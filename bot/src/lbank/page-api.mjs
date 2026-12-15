@@ -42,15 +42,24 @@ export function createPageApi(cdp, mainFrameId, installExpression) {
     return pending;
   }
 
-  async function request(path, method, body) {
+  async function request(path, method, body, uid = null) {
     const pending = prepare();
     const objectId = await pending;
     if (pending !== installation) throw Error('LBank page changed before dispatch');
     let reply;
     try {
       reply = await cdp.send('Runtime.callFunctionOn', {
-        objectId, functionDeclaration: 'function(path, method, body) { return this(path, method, body); }',
-        arguments: [{ value: path }, { value: method }, { value: body }],
+        objectId, functionDeclaration: `function(path, method, body, uid) {
+          if (uid !== null) {
+            const profile = JSON.parse(localStorage.getItem('userInfo') || '{}');
+            const root = JSON.parse(localStorage.getItem('persist:root') || '{}');
+            const other = (root.state || root).userInfo?.openId;
+            if (String(profile.openId) !== uid || (other && String(other) !== uid) ||
+                Number(profile.accountMode) !== 1) throw Error('account_changed');
+          }
+          return this(path, method, body);
+        }`,
+        arguments: [{ value: path }, { value: method }, { value: body }, { value: uid }],
         awaitPromise: true, returnByValue: true, userGesture: true,
       });
     } catch (error) {

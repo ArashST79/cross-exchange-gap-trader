@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { findPage, targets, isLbankPage } from './cdp.mjs';
 import { createSession } from "./session.mjs";
 import { NetworkTiming } from "./network-timing.mjs";
 import { createPageApi } from "./page-api.mjs";
@@ -75,7 +76,18 @@ export function pagePrelude() {
 
 const networkTiming = new NetworkTiming();
 const pageApis = new WeakMap();
-const session = createSession({onConnect: async c => {
+let classicOnly = false, boundUid = null;
+export function selectClassicFutures() { classicOnly = true; }
+export function bindClassicAccount(uid) { boundUid = uid; }
+export function singleFuturesTab(tabs) {
+  const matches=tabs.filter(t=>t.type==='page' && isLbankPage(t.url) &&
+    new URL(t.url).pathname.split('/').includes('futures'));
+  if(matches.length!==1) throw Error('expected_one_lbank_futures_tab');
+  return matches[0];
+}
+const session = createSession({
+  discover:async()=>classicOnly ? singleFuturesTab(await targets()) : findPage(),
+  onConnect: async c => {
   const { frameTree } = await c.send('Page.getFrameTree');
   pageApis.set(c, createPageApi(c, frameTree.frame.id,
     () => `(async () => { ${pagePrelude()} await prepareSigningKey(); return api; })()`));
@@ -103,7 +115,7 @@ export async function pageApi(path, method = "POST", body = {}) {
   const started=performance.now();
   return withPage(async (cdp) => {
     const ready=performance.now();
-    const raw = await pageApis.get(cdp).request(path, method, body);
+    const raw = await pageApis.get(cdp).request(path, method, body, boundUid);
     const result=JSON.parse(raw);
     const finished=performance.now();
     result.timing={...result.timing, session_setup_ms:ready-started, evaluate_roundtrip_ms:finished-ready, node_total_ms:finished-started};

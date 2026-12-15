@@ -43,3 +43,4 @@ live-rotation.request
 
 # Local investigation scratch (never committed)
 /scratch/
+resume-margin-*.json

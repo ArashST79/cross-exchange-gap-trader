@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { KHARAKI } from './live/lbank-kharaki.mjs';
+import { classicReader, readClassicPage, reachedTarget } from './live/classic-margin.mjs';
 import { createHash } from 'node:crypto';
 import { openPairLocks } from './live/pair-loss-locks.mjs';
 import { atFixedLeverage, supportsFixedLeverage, classicSettings } from './live/lbank-kharaki-settings.mjs';
@@ -15,7 +16,7 @@ import { validateDailySchedule } from './live/daily-entry-schedule.mjs';
 // flat the runner keeps watching, with a 60 s gap between completed trades. Not for
 // unattended use.
 import { existsSync } from 'node:fs';
-import { unlink } from 'node:fs/promises';
+import { readFile, unlink } from 'node:fs/promises';
 import { Market, Strategy, clock } from './strategy.mjs';
 import { discover } from './universe.mjs';
 import { selectLiveMovers } from './live-movers.mjs';
@@ -145,6 +146,7 @@ let balance = null;
 // the run. 0 disables it. Never used to kill the process directly.
 const profitTargetUsdt = Number(process.env.LBANK_PROFIT_TARGET_USDT ?? 0);
 let startingBalance = null;
+let resumeStart = null;
 let rotationPending = false;
 let majorEntryCycle;
 const conservativeSizing = new Set();
@@ -272,14 +274,6 @@ async function tap(row) {
     console.error('trade_completed count=' + completedTrades + ' event=' + row.event);
     if (pairLocks) await pairLocks.closed(row).catch(pairLockError);
     await refreshMargin('confirmed_close');
-    // The next refresh carries the post-close balance; evaluate the target on it.
-    if (profitTargetUsdt > 0 && startingBalance !== null && Number.isFinite(balance) &&
-        balance - startingBalance >= profitTargetUsdt && !operatorDrain) {
-      operatorDrain = true;
-      await durable.append({ event: 'profit_target_reached', startingBalance, balance,
-        profitUsdt: +(balance - startingBalance).toFixed(2), profitTargetUsdt });
-      console.error('profit_target_reached: draining; closing and verifying before exit');
-    }
   }
   if (row.event === 'flat_after_unfilled_entry') {
     haltToken++;
@@ -329,30 +323,45 @@ async function tap(row) {
 const transport = await createLbankTransport(kharaki ? { sessionFile: null, directOrders: false, directH2: false } : {});
 const marginRefreshIntervalMs = kharaki ? 10_000 : 30_000;
 let lastMarginReadAt = 0;
+let readKharakiMargin, lastMarginFailure, lastMarginAttempt = 0;
+const classicLib = kharaki ? await import('./lbank/lbank-lib.mjs') : null;
+if (classicLib) classicLib.selectClassicFutures();
 async function refreshMargin(reason) {
   const previousBalance = balance;
   balance = null;
   // Allow the venue's available balance to settle after a confirmed close.
   if (reason === 'confirmed_close') await new Promise(resolve => setTimeout(resolve, 750));
-  let refreshed = null;
-  try { refreshed = await transport.marginBalance(); }
-  catch (error) { console.error('live-multi: margin refresh failed ' + error.message); }
+  lastMarginAttempt = Date.now();
+  let reading;
+  try {
+    reading = kharaki ? await readKharakiMargin(reason) : {balance:await transport.marginBalance()};
+  } catch { reading = {error:'margin_transport_failed'}; }
+  const refreshed = reading.balance;
   if (!Number.isFinite(refreshed) || refreshed <= 0) {
-    if (reason === 'confirmed_close') {
-      await durable.append({ event: 'margin_refresh_unavailable', reason, previousBalance });
+    const issue=reading.error || 'no_available_margin';
+    if (lastMarginFailure !== issue || reason === 'confirmed_close') {
+      await durable.append({event:'margin_refresh_unavailable',reason,issue,previousBalance,code:reading.code});
     }
+    lastMarginFailure=issue;
     return false;
   }
-  await durable.append({ event: 'margin_balance_refreshed', reason, previousBalance, balance: refreshed });
+  lastMarginFailure=null;
+  await durable.append({event:'margin_balance_refreshed',reason,previousBalance,balance:refreshed,
+    source:reading.source, panel:reading.panel, discrepancy:reading.discrepancy});
   if (startingBalance === null && Number.isFinite(refreshed) && refreshed > 0) {
-    startingBalance = refreshed;
+    startingBalance = resumeStart ?? refreshed;
     if (profitTargetUsdt > 0) {
       console.error('profit_target armed: start=' + startingBalance + ' target=+' + profitTargetUsdt);
       await durable.append({ event: 'profit_target_armed', startingBalance, profitTargetUsdt });
     }
   }
   balance = refreshed;
-  lastMarginReadAt = Date.now();
+  lastMarginReadAt = reading.at ?? Date.now();
+  if (!operatorDrain && reachedTarget(balance, startingBalance, profitTargetUsdt)) {
+    operatorDrain = true;
+    await durable.append({event:'profit_target_reached',reason,startingBalance,balance,
+      profitUsdt:+(balance-startingBalance).toFixed(8),profitTargetUsdt});
+  }
   return true;
 }
 console.error('live-multi: transport created');
@@ -370,19 +379,21 @@ let ruleRefresh;
 try {
   await transport.warm();
   console.error('live-multi: transport warm');
-  const readClassicAccount = kharaki ? (await import('./lbank/lbank-lib.mjs')).withPage : null;
-  const accountFingerprint = () => readClassicAccount(c => c.eval(`(() => {
-    const profile = JSON.parse(localStorage.getItem('userInfo') || '{}');
-    const root = JSON.parse(localStorage.getItem('persist:root') || '{}');
-    const uid = (root.state || root).userInfo?.openId || profile.openId;
-    if (profile.openId && String(profile.openId) !== String(uid)) return null;
-    return Number(profile.accountMode) === 1 && location.pathname.split('/').includes('futures')
-      && uid ? String(uid) : null;
-  })()`));
+  const readPage = () => classicLib.withPage(c=>c.eval('('+readClassicPage.toString()+')()'));
+  const accountFingerprint = async () => (await readPage())?.uid;
   const originalAccount = kharaki ? await accountFingerprint() : null;
   if (kharaki && !originalAccount) throw Error('kharaki_requires_signed_in_classic_futures');
   if (kharaki) {
     const accountKey = createHash('sha256').update(originalAccount).digest('hex');
+    classicLib.bindClassicAccount(originalAccount);
+    readKharakiMargin = classicReader(transport, readPage, originalAccount);
+    // A deployment may resume a specific run without moving its absolute stop.
+    const baseline = 'resume-margin-' + accountKey + '.json';
+    if (existsSync(baseline)) {
+      const record=JSON.parse(await readFile(baseline,'utf8'));
+      if (record.profitTargetUsdt === profitTargetUsdt && Number.isFinite(record.start) && record.start>0)
+        resumeStart=record.start;
+    }
     pairLocks = await openPairLocks('pair-loss-locks-' + accountKey + '.json');
     console.error('Kharaki pair entry locks: ' + (pairLocks.blockedSymbols().join(', ') || 'none'));
   }
@@ -454,7 +465,7 @@ try {
   }
   if (kharaki) {
     for (const pair of new Set([pairs[0], ...movers.slice(0, 3)])) {
-      if (balance > 0) await syncFixedLeverage(pair.symbol);
+      if (!operatorDrain && balance > 0) await syncFixedLeverage(pair.symbol);
     }
     lastIdentityAt = originalAccount === await accountFingerprint() ? Date.now() : 0;
     await durable.append({ event: 'kharaki_setup', leverage: KHARAKI.leverage, verified: confirmed20.size,
@@ -863,6 +874,7 @@ try {
     if (stop.signal.aborted || operatorDrain || rotationPending || checkingSchedule || strategy.busy || ruleRefresh) return;
     const hasBalance = balance > 0;
     if (!hasBalance || Date.now() - lastMarginReadAt >= marginRefreshIntervalMs) {
+      if (kharaki && !hasBalance && Date.now()-lastMarginAttempt<3000) return;
       ruleRefresh = refreshMargin(hasBalance ? 'periodic_idle' : 'retry')
         .catch(error => console.error('live-multi: margin retry failed ' + error.message))
         .finally(() => { ruleRefresh = null; });
