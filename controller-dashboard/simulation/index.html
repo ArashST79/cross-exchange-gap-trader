@@ -1,0 +1,56 @@
+<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Kharaki 2 · A and B</title>
+<style>
+body{background:#101925;color:#e4ecf7;font:16px/1.55 system-ui;margin:5% auto;width:min(94%,960px)}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(305px,1fr));gap:20px}article{background:#1b293a;padding:24px;border-radius:15px}small,label,p{color:#b5c7da}b,output{color:#68e2ca}h1,h2{margin:6px 0}input,button{color:inherit;background:#101925;border:1px solid #425673;border-radius:7px;padding:9px;font:inherit;margin:4px}input[type=number]{width:90px;float:right}label{display:block;line-height:48px}button{cursor:pointer}button:hover{border-color:#68e2ca}output{display:block;white-space:pre-line;min-height:105px;margin-top:16px}progress{width:100%;accent-color:#68e2ca}</style>
+<small>KHARAKI 2 &nbsp; / &nbsp; OFFLINE SIMULATION</small>
+<h1>Kharaki 2 · Equity bands</h1>
+<p>Test Fee and Gap transitions with simulated account equity. These values are independent of the live dashboard.</p>
+<main></main>
+<p>Offline simulation only. The controls send no orders and do not change VPS power. Start above the band in Fee mode. Mark the account flat only after positions and open orders are both zero. A boundary triggers an exit request. The phase changes on confirmed settlement. A breach pauses entries. The first 20003 blocks entries. Two consecutive errors latch a shutdown request pending a flat account.</p>
+<script>
+function cycle(id) {
+  const [low,high] = {A:[10,16],B:[8,14]}[id]
+  let phase='Fee', entered=false, errors=0, paused=false, closing=false, breached=false
+  return function sample({wallet,pnl,fee,flat,code}) {
+    if (code!=null && errors<2) {
+      errors=code===20003 ? errors+1 : 0
+      if(code===20003) paused=true
+    }
+    if(![wallet,pnl,fee].every(Number.isFinite)||fee<0||typeof flat!=='boolean'||(flat&&(pnl!==0||fee!==0))) {
+      paused=true
+      return {phase,action:'Invalid data · pause and reconcile'}
+    }
+    const equity=Math.round((wallet+pnl)*1e8)/1e8
+    const net=Math.round((equity-fee)*1e8)/1e8
+    if(equity<=high) entered=true
+    if(equity<low || (entered && equity>high)) breached=true
+    if(!flat && (net<=low || (entered && equity>=high) || breached || paused)) closing=true
+    if(flat) {
+      closing=false
+      if(breached) paused=true
+      if(!paused && equity===low) phase='Gap'
+      if(!paused && equity===high) phase='Fee'
+    }
+    const action=errors>=2 && flat?'Stop bot and power off VPS':
+      closing?'Request reduce-only exit · verify flat':
+      paused?'Entries blocked · review':entered?'Monitor band':'Initial descent'
+    return {equity,net,phase,action,entered,errors,breached}
+  }
+}
+for(const id of ['A','B']){
+ const card=document.createElement('article')
+ document.querySelector('main').append(card)
+ card.innerHTML='<small>VPS '+id+' · '+'SIMULATED'+'</small><h2>'+(id==='A'?'$10 – $16 · 50–80%':'$8 – $14 · 40–70%')+'</h2><b>Simulation · $20 baseline</b>'+
+ ['Wallet (USDT)','Unrealized P&L','Estimated exit fee'].map((s,i)=>'<label>'+s+'<input type=number step=any value='+(i?0:20)+'></label>').join('')+
+ '<label><input type=checkbox checked> Verified flat</label><button>Sample</button><button>20003</button><button>200</button><button>Reset</button><output></output><progress max=20></progress>'
+ const [w,p,f,c]=card.querySelectorAll('input')
+ let step
+ function update(i){
+ if(i===3){step=cycle(id);w.value=20;p.value=f.value=0;c.checked=true}
+ const r=step({wallet:w.valueAsNumber,pnl:p.valueAsNumber,fee:f.valueAsNumber,flat:c.checked,code:[null,20003,200,null][i]})
+ card.querySelector('output').textContent=r.phase+' · '+r.action+(r.equity==null?'':'\nEquity $'+r.equity+' · Net exit $'+r.net+'\nConsecutive 20003s · '+r.errors+(r.breached?' · Band breached':''))
+ card.querySelector('progress').value=r.equity||0
+ }
+ card.querySelectorAll('button').forEach((b,i)=>b.onclick=()=>update(i))
+ update(3)
+}
+</script></html>

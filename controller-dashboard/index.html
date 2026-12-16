@@ -1,0 +1,14 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LBank · Controller</title><link rel="stylesheet" href="style.css"><link rel="icon" href="data:,">
+<header><nav><div class="brand"><svg viewBox="0 0 32 32" width="31" height="31"><path fill="#67e6c1" d="M2 6h7v21H2zM13 13h7v14h-7zM24 2h7v25h-7z"/></svg>LBank <span>Controller</span></div><div class="right"><span id="link">Connecting…</span><button id="refresh">↻ &nbsp;Refresh</button></div></nav></header>
+<main><div class="line"><div><small>TOKYO &nbsp; / &nbsp; LIVE TRADING</small><h1>Fleet overview</h1></div><span id="stamp">Reading controller…</span><span id="timer" aria-live="off"></span></div>
+<div id="alerts" role="status"></div><section id="stats"></section>
+<div class="line"><h2>Trading servers</h2><span>Current runs · USDT</span></div>
+<section id="cards"><article>Waiting for the first SSH snapshot…</article></section>
+<div class="line"><h2>Order activity</h2><div id="filters"></div></div>
+<section class="table"><table><thead><tr><th>Local time</th><th>Server</th><th>Pair</th><th>Action</th><th>Status</th><th>Signal to ACK</th><th>Details</th></tr></thead><tbody id="orders"></tbody></table></section>
+<dialog id="orderDetail" aria-labelledby="orderTitle"><div class="inside"><div class="row"><h2 id="orderTitle">Order details</h2><button id="closeOrder" autofocus aria-label="Close order details">✕</button></div><div id="orderBody"></div></div></dialog>
+<details class="raw"><summary>All exchange responses, including leverage changes</summary>
+<div class="line"><h2>LBank responses</h2><label class="muted"><input type="checkbox" id="errors"> Errors only</label></div>
+<section class="table"><table><thead><tr><th>Local time</th><th>Server</th><th>Action</th><th>Pair</th><th>HTTP</th><th>LBank code</th><th>Response message</th></tr></thead><tbody id="responses"></tbody></table></section>
+</details><footer>Latest 50 observed responses per server for the current run. Messages are shown in the exchange’s language with sensitive details filtered. Click a server filter above to narrow both tables.<br>lbank-controller via SSH · Refreshes every 30 seconds while open<br>Balances are the runner’s last available futures margin readings. Open positions can change available margin. Check LBank for account equity. Order history shows up to 40 recent attempts per server.</footer></main>
+<script src="ui.js"></script></html>
