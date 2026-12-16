@@ -6,7 +6,7 @@ const runtime=process.env.LBANK_RUNTIME_DIR?resolve(process.env.LBANK_RUNTIME_DI
 await mkdir(runtime,{recursive:true});process.chdir(runtime);
 const plan='fee-recovery.json';
 const {existsSync}=await import('node:fs');
-if (existsSync(plan)) {
+if (process.env.LBANK_PRESET !== 'kharaki2' && existsSync(plan)) {
   const {runPlan}=await import('../src/live/fee-recovery.mjs');
   await runPlan(plan);
 } else await import('../src/run-lbank-cycle.mjs');

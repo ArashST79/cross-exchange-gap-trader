@@ -887,8 +887,21 @@ async function refreshLbankRunner() {
       set('majorSettingsCurrent', (state.majorSettings.ordersPerMajor ?? 10) + ' orders · 20× sizing assumption');
     }
     try {
-      document.documentElement.classList.toggle('kharaki', !isBitbase && state.preset === 'Kharaki');
+      const loop = !isBitbase && state.preset === 'Kharaki2';
+      document.documentElement.classList.toggle('kharaki', loop || (!isBitbase && state.preset === 'Kharaki'));
       $('kharakiSummary').hidden = isBitbase || state.preset !== 'Kharaki';
+      $('kharaki2Summary').hidden = !loop;
+      if (loop) {
+        const s = state.kharaki2;
+        const label = s?.storageError ? 'Entries paused · state unavailable' :
+          s?.blocked ? 'Entries paused · risk control 20003' :
+          !s?.base ? 'Starts in Fee Mode at the first verified balance' :
+          s.restore ? 'Fee trade or 20× restoration in progress · ' + s.restore :
+          s.phase === 'fee' ? 'Fee Mode · 50× · 70–90% margin · 3–5 min' : 'Gap trading · 20× · 1–2 sec';
+        const threshold = s?.base ? ' · Initial ' + s.base + ' USDT · Switch at ' +
+          (s.phase === 'fee' ? '≤ ' : '≥ ') + s.target + ' USDT' : '';
+        set('kharaki2State', label + threshold);
+      }
       renderEntryHours(state.entrySchedule, state.canSetHours);
       refreshDailyHours(state);
       renderExperiment(state);

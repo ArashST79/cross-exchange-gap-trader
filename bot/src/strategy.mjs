@@ -657,7 +657,9 @@ export class Strategy {
   // the entry ignores the momentum gates, and it is held 10-30 minutes before the
   // deadline closes it. One position at a time and the stop still apply.
   async randomEntry({ symbol, orderKind = 'market', holdMsMin = 600000, holdMsMax = 1200000, majorLeverage, majorEntrySource = 'gap_count' }) {
-    if (this.risk?.entriesActive?.(this.now().wallMs) === false) return { skipped: 'schedule_idle' };
+    const feeTrade = majorEntrySource === 'kharaki_fee';
+    if (feeTrade ? !this.risk.feeEntryAllowed?.(symbol) : this.risk?.entriesActive?.(this.now().wallMs) === false)
+      return { skipped: 'schedule_idle' };
     const cooldown = this.entryCooldownReason(symbol, this.now());
     if (cooldown) return { skipped: cooldown };
     if (this.busy || this.halted || this.entriesBlocked) return { skipped: 'busy_or_blocked' };
@@ -679,12 +681,19 @@ export class Strategy {
       const quote = this.market.snapshot(symbol, side, this.now().wallMs);
       if (!quote?.lbankUsable || !positive(quote.lbank?.executablePrice)) return { skipped: 'quote_unusable' };
       const leverage = majorLeverage ?? (positive(this.risk.leverage) ? this.risk.leverage : 20);
-      const plan = this.risk.majorMarginPlan ? this.risk.majorMarginPlan() : this.risk.marginPlan?.();
-      const margin = plan ? randomInt(Math.ceil(plan.minUsdt * 100), Math.floor(plan.maxUsdt * 100) + 1) / 100 : 20;
-      const notional = margin * leverage;
       const price = quote.lbank.executablePrice;
-      const volumeTick = rules.volumeTick;
-      const quantity = Number((Math.floor(notional / (price * rules.contractMultiplier * volumeTick)) * volumeTick).toPrecision(15));
+      let quantity, notional, margin;
+      if (feeTrade) {
+        const size = this.risk.feeSize(symbol, price);
+        if (!size) return { skipped: 'fee_size_unavailable' };
+        ({ quantity, notional, margin } = size);
+      } else {
+        const plan = this.risk.majorMarginPlan ? this.risk.majorMarginPlan() : this.risk.marginPlan?.();
+        margin = plan ? randomInt(Math.ceil(plan.minUsdt * 100), Math.floor(plan.maxUsdt * 100) + 1) / 100 : 20;
+        notional = margin * leverage;
+        const volumeTick = rules.volumeTick;
+        quantity = Number((Math.floor(notional / (price * rules.contractMultiplier * volumeTick)) * volumeTick).toPrecision(15));
+      }
       if (!positive(quantity)) return { skipped: 'size_invalid' };
       if (positive(rules.maxVolume) && quantity > rules.maxVolume) return { skipped: 'above_max_volume' };
       const tick = rules.priceTick;
@@ -700,10 +709,15 @@ export class Strategy {
         marginUsdt: margin, notionalUsdt: +notional.toFixed(2), quantity, leverage, maxHoldMs: holdMs, at: this.now() });
       this.exposureState = 'entry_pending';
       entryState = { signal, side, quantity, rules, entry: null, orderId: null,
-        holdPolicy: { maxHoldMs: holdMs, gapMode: 'none' }, exitSide: side === 'buy' ? 'sell' : 'buy' };
+        holdPolicy: { maxHoldMs: holdMs, gapMode: feeTrade ? 'timed_market' : 'none' }, exitSide: side === 'buy' ? 'sell' : 'buy' };
       const entry = await this.order(signal, 'open', { price: limit, quantity, side, reduceOnly: false,
         contractMultiplier: rules.contractMultiplier, guardBps: 50, random: true, orderKind, majorEntrySource });
       const filledQty = entry.fills.reduce((sum, f) => sum + f.quantity, 0);
+      if (feeTrade) {
+        entryState.entry = entry;
+        entryState.orderId = entry.orderId;
+        if (!filledQty && !entry.noExposure) throw Error('fee_entry_needs_reconciliation');
+      }
       if (!(filledQty > 0)) {
         this.markExposureReady('random_entry_unfilled');
         return { skipped: 'unfilled' };
@@ -712,15 +726,16 @@ export class Strategy {
       const entryFees = entry.fills.reduce((sum, f) => sum + (Number.isFinite(f.fee) ? f.fee : 0), 0);
       entryState.entry = entry;
       entryState.orderId = entry.orderId ?? null;
-      const stopPolicy = this.risk.stopPolicyFor?.(symbol, entry.observed.wallMs) ?? { stopBps: EXIT_STOP_BPS };
+      const gapMode = entryState.holdPolicy.gapMode;
+      const stopPolicy = feeTrade ? {} : this.risk.stopPolicyFor?.(symbol, entry.observed.wallMs) ?? { stopBps: EXIT_STOP_BPS };
       entryState.exitPlan = { clockStart: entry.observed.wallMs, deadlineAt: entry.observed.wallMs + holdMs,
         maxHoldMs: holdMs, entryPrice, entryFees, feeRate: this.risk.feeRate ?? 0.0006,
-        quantity: filledQty, side, gapMode: 'none', ...stopPolicy };
+        quantity: filledQty, side, gapMode, ...stopPolicy };
       this.exposureState = 'open';
       await this.journal({ event: 'exit_plan', signalId: signal.id, symbol, entryFillAt: entry.observed.wallMs,
         maxHoldMs: holdMs, deadlineAt: entryState.exitPlan.deadlineAt, quantity: filledQty, entryPrice,
         entryFees: +entryFees.toFixed(8), feeRate: entryState.exitPlan.feeRate, ...stopPolicy,
-        minHoldMs: EXIT_MIN_HOLD_MS, gapMode: 'none', random: true, at: this.now() });
+        minHoldMs: feeTrade ? holdMs : EXIT_MIN_HOLD_MS, gapMode, random: true, at: this.now() });
       const outcome = await this.exitWithPolicy(entryState, rules);
       if (outcome.closed !== true) throw Error('residual_or_unknown_exposure');
       this.recordPositionClose(symbol);
@@ -736,6 +751,8 @@ export class Strategy {
       }
       await this.journal({ event: 'random_entry_failed', symbol, reason: raw.slice(0, 200), at: this.now() });
       if (entryState) {
+        if (feeTrade && !entryState.entry && this.kharakiEntryAck?.signalId === entryState.signal.id)
+          entryState.entry = { ...this.kharakiEntryAck, fills: [] };
         entryState.orderId ??= this.currentOrderId ?? null;
         await this.manageExposure(entryState, raw.slice(0, 80));
       }
@@ -1295,7 +1312,7 @@ export class Strategy {
       const feeRate = Number.isFinite(this.risk.feeRate) ? this.risk.feeRate : 0.0006;
       if (positive(qty)) {
       const clockStart = this.risk.preset === 'Kharaki' ? this.kharakiAnchor(entryState.entry) : entryState.entry?.observed?.wallMs ?? this.now().wallMs;
-      const gapMode = signal.random === true ? 'none' : holdPolicy.gapMode;
+      const gapMode = signal.random === true && holdPolicy.gapMode !== 'timed_market' ? 'none' : holdPolicy.gapMode;
       const gapGateMs = holdPolicy.gapGateMs ?? EXIT_MIN_HOLD_MS;
       const stopPolicy = this.risk.stopPolicyFor?.(signal.symbol, clockStart) ?? { stopBps: EXIT_STOP_BPS };
       entryState.exitPlan = { clockStart, deadlineAt: clockStart + maxHoldMs, maxHoldMs,
@@ -1560,7 +1577,9 @@ export class Strategy {
       entryRevalidation={...plan,originalPrice:order.price,originalQuantity:order.quantity};
       order={...order,price:plan.price,quantity};
     }
-    if (phase === 'open' && this.risk.entriesActive?.(this.now().wallMs) === false) {
+    const entryAllowed = () => order.majorEntrySource === 'kharaki_fee'
+      ? this.risk.feeEntryAllowed?.(signal.symbol) === true : this.risk.entriesActive?.(this.now().wallMs) !== false;
+    if (phase === 'open' && !entryAllowed()) {
       const error = new Error('schedule_idle');
       error.entryNotSent = true;
       throw error;
@@ -1586,7 +1605,7 @@ export class Strategy {
     }
     if(phase==='open'){
       const refuse=reason=>{const error=new Error(reason);error.entryNotSent=true;throw error};
-      if(this.risk.entriesActive?.(this.now().wallMs)===false)refuse('schedule_idle');
+      if(!entryAllowed())refuse('schedule_idle');
       if(this.risk.entryPolicyRevision&&this.risk.entryPolicyRevision()!==entryPolicyRevision)refuse('entry_policy_changed');
     }
     } catch(error){
