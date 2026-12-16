@@ -22,7 +22,8 @@ import { discover } from './universe.mjs';
 import { selectLiveMovers } from './live-movers.mjs';
 import { scanHotCoins } from './scan-hot-coins.mjs';
 import { saveSchedule } from './live/random-schedule.mjs';
-import { countGapOrder, deferMajorEntry, majorEntryCycleFile, ordersPerMajor, prepareMajorEntryCycle, readMajorEntryCycle, setMajorOrderCount, validMajorCount, verifyMajorEntryExposure } from './live/major-entry-cycle.mjs';
+import { countMajorSend, disableFeeMode, enableFeeMode, entryCooldownMultiplier, hourlyMajorDue, updateFeeBalance,
+  countGapOrder, deferMajorEntry, majorEntryCycleFile, ordersPerMajor, prepareMajorEntryCycle, readMajorEntryCycle, setMajorOrderCount, validMajorCount, verifyMajorEntryExposure } from './live/major-entry-cycle.mjs';
 import { createMarketCapture } from './live/market-capture.mjs';
 import { entryMarginPlan, entrySizingLeverage } from './live/entry-margin.mjs';
 import { MinuteVolatility, prefillMinuteVolatility } from './live/minute-volatility.mjs';
@@ -34,6 +35,9 @@ let experimentProfile = readProfile(profileFile);
 let experiment;
 let experimentError = null;
 let entryPolicyRevision=0;
+import { reachedPhase } from './live/fee-recovery.mjs';
+const phase = process.env.LBANK_PLAN_PHASE ? JSON.parse(process.env.LBANK_PLAN_PHASE) : null;
+let phaseReached = false, restricted = false;
 let operatorDrain = false;
 let restartDrain = false;
 let entryOverride = null;
@@ -51,6 +55,14 @@ process.on('message', message => {
   }
   if (message?.type === 'lbank-controls') void changeControls(message);
 });
+if (phase) {
+  if (!process.connected) throw Error('missing_plan_supervisor');
+  process.once('disconnect',()=>{operatorDrain=true;});
+  await new Promise(resolve=>{
+    process.once('message',message=>{if(message!=='phase-start') operatorDrain=true; resolve();});
+    process.send('phase-ready');
+  });
+}
 process.channel?.unref();
 
 if(process.env.LBANK_ENABLE_LIVE!=='1'){console.error('Set LBANK_ENABLE_LIVE=1 to explicitly enable the LBank cycle runner.');process.exit(1);}
@@ -62,6 +74,7 @@ if (existsSync('lbank-live.pause')) {
 process.env.CDP_HOST ??= '127.0.0.1';
 process.env.CDP_PORT ??= '18800';
 const kharaki = (process.env.LBANK_PRESET ?? 'kharaki') === 'kharaki';
+const classic = kharaki || Boolean(phase);
 const { createLbankTransport } = await import('./live/lbank-transport.mjs');
 
 const maxSeconds = Number(process.argv[2] ?? 0); // 0 = no deadline
@@ -167,6 +180,7 @@ function updateMajorCycle(update) {
 
 async function changeControls({ id, action, threshold, schedule, profile }) {
   const reply = status => process.connected && process.send({ type: 'lbank-controls-result', id, status }, () => {});
+  if (phase) return reply("Fee recovery plan controls are fixed.");
   if (kharaki && !['set-gap','set-entry-price-weight'].includes(action)) {
     reply('Kharaki uses gap entries around the clock.');
     return;
@@ -200,6 +214,18 @@ async function changeControls({ id, action, threshold, schedule, profile }) {
       experimentProfile = next;
       experiment.profile = next;
       experiment.tick();
+    } else if (action === 'fee-mode-off') {
+      await updateMajorCycle(disableFeeMode);
+    } else if (action === 'fee-mode-on' || action === 'fee-mode-on-large') {
+      if (!majorEntryCycle.feeMode) {
+        if (strategyRef.busy || rotationPending) return reply('Enable Fee mode when the account is flat and idle.');
+        await ruleRefresh;
+        const account = await broker.account('BTCUSDT');
+        if (account.flat !== true || account.openOrderCount !== 0) return reply('Fee mode needs a flat account to capture its target.');
+        if (!await refreshMargin('fee_mode_start')) return reply('Could not read the current available margin.');
+        const target = balance;
+        await updateMajorCycle(state => enableFeeMode(state, target, action === 'fee-mode-on-large'));
+      }
     } else if (action === 'defer-major') {
       await updateMajorCycle(deferMajorEntry);
     } else if (action === 'set-entry-schedule') {
@@ -259,10 +285,17 @@ async function tap(row) {
   } else {
     await durable.append(row, { sync: row.event !== 'exposure_state' && row.event !== 'order_intent' });
   }
+  if (phase && row.event === 'order_send_returned' && Number(row.code) === 20003) {
+    restricted = operatorDrain = true;
+    await durable.append({event:'fee_recovery_restricted',code:20003});
+  }
   if (row.event === 'order_send_returned' && row.reduceOnly === false && row.code === 26001) {
     conservativeSizing.add(row.symbol);
   }
-  if (!kharaki && !experimentProfile.enabled && majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
+  if (row.event === 'order_send_returned' && row.majorEntrySource && majorEntryCycle?.feeMode?.hour) {
+    await updateMajorCycle(state => countMajorSend(state, row.majorSentAt));
+  }
+  if ((!experimentProfile.enabled || majorEntryCycle?.feeMode) && majorEntryCycle && row.event === 'order_ack' && row.phase === 'open' && row.random === false &&
       row.status === 'accepted' && row.orderId) {
     await updateMajorCycle(state => countGapOrder(state, row));
   }
@@ -320,11 +353,11 @@ async function tap(row) {
   }
 }
 
-const transport = await createLbankTransport(kharaki ? { sessionFile: null, directOrders: false, directH2: false } : {});
-const marginRefreshIntervalMs = kharaki ? 10_000 : 30_000;
+const transport = await createLbankTransport(classic ? { sessionFile: null, directOrders: false, directH2: false } : {});
+const marginRefreshIntervalMs = classic ? 10_000 : 30_000;
 let lastMarginReadAt = 0;
 let readKharakiMargin, lastMarginFailure, lastMarginAttempt = 0;
-const classicLib = kharaki ? await import('./lbank/lbank-lib.mjs') : null;
+const classicLib = classic ? await import('./lbank/lbank-lib.mjs') : null;
 if (classicLib) classicLib.selectClassicFutures();
 async function refreshMargin(reason) {
   const previousBalance = balance;
@@ -334,10 +367,12 @@ async function refreshMargin(reason) {
   lastMarginAttempt = Date.now();
   let reading;
   try {
-    reading = kharaki ? await readKharakiMargin(reason) : {balance:await transport.marginBalance()};
+    reading = classic ? await readKharakiMargin(reason) : {balance:await transport.marginBalance()};
   } catch { reading = {error:'margin_transport_failed'}; }
+  if (phase && reading.source !== 'api') reading = {error:reading.error || 'api_balance_required'};
   const refreshed = reading.balance;
   if (!Number.isFinite(refreshed) || refreshed <= 0) {
+    if (phase && refreshed === 0 && reason === 'confirmed_close') operatorDrain = true;
     const issue=reading.error || 'no_available_margin';
     if (lastMarginFailure !== issue || reason === 'confirmed_close') {
       await durable.append({event:'margin_refresh_unavailable',reason,issue,previousBalance,code:reading.code});
@@ -357,10 +392,18 @@ async function refreshMargin(reason) {
   }
   balance = refreshed;
   lastMarginReadAt = reading.at ?? Date.now();
+  if (phase && !operatorDrain && reachedPhase(phase,balance)) {
+    phaseReached = operatorDrain = true;
+    await durable.append({event:'phase_threshold',stage:phase.stage,balance,target:phase.target});
+  }
   if (!operatorDrain && reachedTarget(balance, startingBalance, profitTargetUsdt)) {
     operatorDrain = true;
     await durable.append({event:'profit_target_reached',reason,startingBalance,balance,
       profitUsdt:+(balance-startingBalance).toFixed(8),profitTargetUsdt});
+  }
+  if (majorEntryCycle?.feeMode && (reason === 'confirmed_close' ||
+      (!strategyRef?.busy && strategyRef?.exposureState === 'ready'))) {
+    await updateMajorCycle(state => updateFeeBalance(state, refreshed));
   }
   return true;
 }
@@ -381,24 +424,25 @@ try {
   console.error('live-multi: transport warm');
   const readPage = () => classicLib.withPage(c=>c.eval('('+readClassicPage.toString()+')()'));
   const accountFingerprint = async () => (await readPage())?.uid;
-  const originalAccount = kharaki ? await accountFingerprint() : null;
-  if (kharaki && !originalAccount) throw Error('kharaki_requires_signed_in_classic_futures');
-  if (kharaki) {
+  const originalAccount = classic ? await accountFingerprint() : null;
+  if (classic && !originalAccount) throw Error('kharaki_requires_signed_in_classic_futures');
+  if (classic) {
     const accountKey = createHash('sha256').update(originalAccount).digest('hex');
+    if (phase && phase.account !== accountKey) throw Error('fee_recovery_account_mismatch');
     classicLib.bindClassicAccount(originalAccount);
     readKharakiMargin = classicReader(transport, readPage, originalAccount);
     // A deployment may resume a specific run without moving its absolute stop.
     const baseline = 'resume-margin-' + accountKey + '.json';
-    if (existsSync(baseline)) {
+    if (!phase && existsSync(baseline)) {
       const record=JSON.parse(await readFile(baseline,'utf8'));
       if (record.profitTargetUsdt === profitTargetUsdt && Number.isFinite(record.start) && record.start>0)
         resumeStart=record.start;
     }
-    pairLocks = await openPairLocks('pair-loss-locks-' + accountKey + '.json');
-    console.error('Kharaki pair entry locks: ' + (pairLocks.blockedSymbols().join(', ') || 'none'));
+    if (kharaki) pairLocks = await openPairLocks('pair-loss-locks-' + accountKey + '.json');
+    if (kharaki) console.error('Kharaki pair entry locks: ' + (pairLocks.blockedSymbols().join(', ') || 'none'));
   }
   try {
-    const accountUid = kharaki ? originalAccount : await transport.researchAccountUid().catch(() => null);
+    const accountUid = classic ? originalAccount : await transport.researchAccountUid().catch(() => null);
     research = createResearchRecorder({ market, runtime: process.cwd(), journalPath,
       sessionId: stamp, startedAt: started, accountUid,
       accountLabel: process.env.RESEARCH_ACCOUNT_LABEL || null,
@@ -409,17 +453,22 @@ try {
     volumeMultiple: 1, entryFillGraceMs: 800, ruleTtlMs: 30 * 60_000,
     venueSymbols: new Map(pairs.map(pair => [pair.symbol, pair.lbank.symbol])) });
   console.error('live-multi: broker ready');
+  if (phase) await durable.append({event:'fee_recovery',stage:phase.stage,preset:phase.preset,initial:phase.initial,target:phase.target});
   const startupExposureSource = kharaki ? 'kharaki_startup_flat_verified' : 'operator_managed_startup';
-  if (kharaki) {
+  if (classic) {
     const snapshot = await broker.account(pairs[0].symbol);
     if (!snapshot.flat || snapshot.openOrderCount !== 0) throw Error('account_not_flat_at_startup');
   }
   console.error('live-multi: ' + startupExposureSource);
-  if (!await refreshMargin('startup') && !kharaki) throw new Error('margin_balance_unavailable');
+  if (!await refreshMargin('startup') && (!kharaki || phase)) throw new Error('margin_balance_unavailable');
   if (!kharaki) {
     const previousMajorCycle = await readMajorEntryCycle(majorEntryCycleFile);
-    majorEntryCycle = prepareMajorEntryCycle(previousMajorCycle,
-      previousMajorCycle?.customOrderCount ? previousMajorCycle.ordersPerMajor : ordersPerMajor);
+    const normal = disableFeeMode(previousMajorCycle);
+    majorEntryCycle = prepareMajorEntryCycle(normal,
+      normal?.customOrderCount ? normal.ordersPerMajor : ordersPerMajor);
+    if (phase) {
+      majorEntryCycle = updateFeeBalance(enableFeeMode(majorEntryCycle, phase.initial), balance);
+    }
     if (majorEntryCycle !== previousMajorCycle) {
       await saveSchedule(majorEntryCycleFile, majorEntryCycle);
       await durable.append({ event: 'major_entry_cycle_reset', ordersPerMajor: majorEntryCycle.ordersPerMajor });
@@ -510,20 +559,24 @@ try {
   if (!receivedEntryOverride) entryOverride = persistedEntryOverride;
   if (!kharaki) experiment = new ExperimentProfiles(experimentProfile, profileStateFile);
   const allowNewEntries = (at = Date.now()) => {
+    if (phase && (operatorDrain || !walletFresh() || Date.now()-lastIdentityAt>15000)) return false;
     if (kharaki) return !changingControls && !operatorDrain && !leverageChanging && Date.now()-lastIdentityAt<=15000 && walletFresh();
     if(changingControls||experimentError)return false;
+    if (phase && !experimentProfile.enabled) return true;
     if (!experimentProfile.enabled) return entriesActive(at, entryOverride, dailyEntrySchedule);
     if (entryOverride?.alwaysActive === true) return true;
     try { return experiment.active(at); }
     catch { experimentError = 'experiment_persistence_failed'; return false; }
   };
   strategyRef = null;
+  const hourlyMajorAllowed = () => !changingControls && !operatorDrain && !stop.signal.aborted &&
+    allowNewEntries() && hourlyMajorDue(majorEntryCycle, balance);
   const strategy = new Strategy({ market, broker, journal: tap, now: clock,
     moveThresholdBps, globalCooldownMs: kharaki ? 0 : 60000, pairCooldownMs: kharaki ? 0 : 60000, minAttemptGapMs: kharaki ? 0 : 20000,
     cooldownJitter: 0.3,
     // Ready stays valid until a bot action invalidates it. Reconcile unknown outcomes only.
     readyMaxAgeMs: kharaki ? 15000 : Infinity,
-    canEnter: signal => !changingControls && !operatorDrain && !rotationPending && !checkingSchedule &&
+    canEnter: signal => (!phase || allowNewEntries()) && !changingControls && !operatorDrain && !rotationPending && !checkingSchedule &&
       !(!kharaki && majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
       balance > 0 && orderReady(signal.symbol),
     risk: { preset: kharaki ? KHARAKI.name : null,
@@ -539,6 +592,10 @@ try {
       maxBaseQuantity: kharaki ? Number.MAX_VALUE : 1e9, slippageBps: 10,
       holdMsMin: kharaki ? KHARAKI.minHoldMs : 3000, holdMsMax: kharaki ? KHARAKI.maxHoldMs : 5000, leveragePolicy: 'accept_current', leverage: entrySizingLeverage,
       lbankStagedExits: !kharaki,
+      hourlyMajorAllowed,
+      entryCooldownMultiplier: () => entryCooldownMultiplier(majorEntryCycle),
+      majorMarginPlan: () => majorEntryCycle?.feeMode?.largeSizing
+        ? { minUsdt: balance * 0.70, maxUsdt: balance } : marginPlan(),
       emergencySlippageBps: 30, feeRate: 0.0006,
       marketStopExit: true, closeIocFallbackMs: 1000,
       stopPolicyFor: (symbol, at) => volatility.plan(symbol, at),
@@ -892,11 +949,11 @@ try {
       return;
     }
     if (now >= nextExposureCheckAt && !strategy.halted && !strategy.entriesBlocked &&
-        (strategy.exposureState !== 'ready' || (kharaki && now - lastIdentityAt >= 10000))) {
+        (strategy.exposureState !== 'ready' || (classic && now - lastIdentityAt >= 10000))) {
       nextExposureCheckAt = now + 2500;
       const revision = strategy.exposureRevision;
       ruleRefresh = broker.account('BTCUSDT').then(async account => {
-        if (kharaki) {
+        if (classic) {
           if (originalAccount !== await accountFingerprint()) { lastIdentityAt=0; operatorDrain=true; return; }
           if (account.flat && account.openOrderCount===0) lastIdentityAt=Date.now();
         }
@@ -950,8 +1007,9 @@ try {
     checkingSchedule = true;
     try {
       const now = Date.now();
-      const slot = majorEntryCycle.pending[0];
-      if (rotationPending || !slot || slot.ordersRemaining > 0 || now < slot.at ||
+      const head = majorEntryCycle.pending[0];
+      const slot = head && !head.ordersRemaining && now >= head.at ? head : null;
+      if (rotationPending || (!slot && !hourlyMajorDue(majorEntryCycle, balance, now)) ||
           now < nextMajorEntryAttemptAt || !(balance > 0) || !strategyRef ||
           strategyRef.busy || strategyRef.halted || strategyRef.entriesBlocked) return;
       const checkedAt = clock();
@@ -959,6 +1017,9 @@ try {
         !strategyRef.entryCooldownReason(symbol, checkedAt));
       if (!eligible.length) return;
       const symbol = eligible[Math.floor(Math.random() * eligible.length)];
+      if (!slot && now - lastMarginReadAt >= marginRefreshIntervalMs) {
+        if (ruleRefresh || !await refreshMargin('fee_hourly_check') || !hourlyMajorAllowed()) return;
+      }
       if (strategyRef.exposureState !== 'ready') {
         if (now < nextMajorAccountCheckAt) return;
         const verified = await verifyMajorEntryExposure(strategyRef, symbol);
@@ -968,21 +1029,18 @@ try {
         if (stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
       }
       const orderKind = Math.random() < 0.5 ? 'market' : 'ioc';
-      const queued = majorEntryCycle;
       if (stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
-      const claimed = { ...queued, pending: queued.pending.slice(1) };
-      await saveSchedule(majorEntryCycleFile, claimed);
-      if (operatorDrain || !allowNewEntries()) {
-        await saveSchedule(majorEntryCycleFile, queued);
+      if (slot) await updateMajorCycle(state => ({ ...state, pending: state.pending.slice(1) }));
+      const restoreSlot = () => slot && updateMajorCycle(state => ({ ...state, pending: [slot, ...state.pending] }));
+      if (stop.signal.aborted || operatorDrain || !allowNewEntries() || (!slot && !hourlyMajorAllowed())) {
+        await restoreSlot();
         return;
       }
-      majorEntryCycle = claimed;
-      if (stop.signal.aborted) return;
       console.error('random_entry ' + symbol + ' ' + orderKind);
-      const result = await strategyRef.randomEntry({ symbol, orderKind, holdMsMin: 300_000, holdMsMax: 900_000 });
+      const majorEntrySource = slot ? 'gap_count' : 'fee_hourly';
+      const result = await strategyRef.randomEntry({ symbol, orderKind, majorEntrySource, holdMsMin: 300_000, holdMsMax: 900_000 });
       if (result.skipped && result.skipped !== 'unfilled') {
-        await saveSchedule(majorEntryCycleFile, queued);
-        majorEntryCycle = queued;
+        await restoreSlot();
         nextMajorEntryAttemptAt = Date.now() + 5000;
         await durable.append({ event: 'major_entry_deferred', symbol, reason: result.skipped });
       }
@@ -1070,6 +1128,9 @@ try {
   for (const ws of sockets) { try { ws.close(); } catch {} }
   await capture?.close();
   await Promise.allSettled([...pending]);
+  if (phase && phaseReached && success && drainVerified && !restricted) {
+    phaseReached = await refreshMargin('phase_exit') && reachedPhase(phase,balance);
+  }
   const summary = { mode: 'live_multi_supervised', gate: 'removed_by_owner', startedAt: started,
     finishedAt: Date.now(), elapsedMs: Date.now() - started, pairs: symbols.length,
     success, failure, haltedReason, entrySeen, fill: fillRow, moveThresholdBps,
@@ -1091,6 +1152,10 @@ try {
   console.log(JSON.stringify(summary, null, 2));
   await lock.release();
   await transport.close();
+  if (phase && process.connected) await new Promise(resolve=>process.send({
+    type:'phase-result',stage:phase.stage,success,balance,flat:finalAccount?.flat,
+    openOrders:finalAccount?.openOrderCount,verified:phaseReached && drainVerified && !restricted
+  },resolve));
   process.exitCode = success ? 0 : 1;
   if (process.connected) process.disconnect();
 } catch (error) {

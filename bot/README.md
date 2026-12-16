@@ -114,3 +114,18 @@ Use one Classic futures tab on the runner's configured Chrome debugging port. Dr
 The Classic runner uses the lower of LBank's available and real available USDT. During a brief transport outage a matching full or abbreviated order-panel reading may bridge up to 30 seconds from the last verified API reading. Explicit errors, ambiguous labels and unverified post-close balances block new entries. The journal records the margin source and discrepancies. All successful refreshes evaluate the target, including idle and retry reads.
 
 For a deployment that continues an existing profit target, a local runtime file named `resume-margin-<account-hash>.json` can preserve the original `start` and `profitTargetUsdt` for that account. It applies while the configured profit target matches. Archive this file when intentionally beginning a new target on that same account.
+
+### Two-cycle Fee Mode and Kharaki plan
+
+The fleet launcher (`scripts/run-lbank-cycle.mjs`) optionally reads
+`fee-recovery.json` from the cycle journal directory. Provision it only on a
+flat, funded account. Set `account` to the SHA-256 hex digest of the Classic
+account ID, `initial` to the USDT baseline and `stage` to 0. Keep this file
+across restarts. Stages 0 and 2 use standard Fee Mode until available margin
+is at or below half the baseline. Stages 1 and 3 use Kharaki until it reaches
+or exceeds the original baseline. Stage 4 is terminal. These are observed
+thresholds after trading, not guaranteed execution prices or returns.
+
+Each switch requires a clean exit with no positions or orders and a fresh
+API balance. An operator drain stops the sequence. LBank 20003 blocks new
+entries for the run. Review restrictions and exposure before any restart.
