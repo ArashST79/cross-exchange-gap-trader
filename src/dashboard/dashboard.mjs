@@ -1,3 +1,4 @@
+import { darkexControl } from './darkex-control.mjs';
 import { entryPriceWeightFile, readEntryPriceWeight, validEntryPriceWeight } from '../live/jump-gap-entry.mjs';
 import { profileFile, profileStateFile, readProfile, validateProfile } from '../live/experiment-profiles.mjs';
 import { createServer } from 'node:http';
@@ -34,7 +35,7 @@ let savingEntryOverride = false;
 let savingEntryPriceWeight = false;
 const kharaki2 = process.env.LBANK_PRESET === 'kharaki2';
 const kharaki = kharaki2 || process.env.LBANK_PRESET === 'kharaki';
-const runnerConfigured = process.env.DASHBOARD_ALLOW_LBANK_START === '1' &&
+const runnerConfigured = process.env.DASHBOARD_MANAGED_VENUE !== 'Darkex' && process.env.DASHBOARD_ALLOW_LBANK_START === '1' &&
   Boolean(process.env.LBANK_WEB_SIGNING_KEY_B64);
 let runner = null;
 let runnerStatus = runnerConfigured ? 'Ready to start' : 'Live launch is disabled';
@@ -144,6 +145,7 @@ const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_INITIAL_BYTES = 16 * 1024 * 1024;
 const MAX_ROWS = 3000;
 const SCHEDULE_WINDOW_MS = 2 * 60 * 60 * 1000;
+const darkex = process.env.DASHBOARD_MANAGED_VENUE === 'Darkex' ? darkexControl() : null;
 const ASSETS = new Map(await Promise.all([
   ['/', 'dashboard.html', 'text/html'],
   ['/style.css', 'dashboard.css', 'text/css'],
@@ -153,7 +155,12 @@ const ASSETS = new Map(await Promise.all([
   ['/position-stats.js', 'position-stats.js', 'text/javascript'],
 ].map(async ([path, file, type]) => {
   const body = await readFile(new URL(file, assetRoot), 'utf8');
-  return [path, { body, type }];
+  const page = darkex && path === '/' ? body
+    .replace('<body>', '<body data-trading-venue="Darkex">')
+    .replace('Start live LBank bot', 'Start live Darkex bot')
+    .replace('Cross-Exchange Execution Monitor', 'Darkex Kharaki')
+    .replace('≥80 bps / confirmed Binance jump', 'Confirmed Binance jump') : body;
+  return [path, { body: page, type }];
 })));
 
 const cache = new Map();
@@ -213,7 +220,7 @@ async function refresh() {
       return [];
     }
     return Promise.all(names.filter(name => (index === 0 && roots.length > 1
-      ? /^bitunix-(?:live|monitor)-.*\.jsonl$/.test(name) : /^(?:live-multi-orders-|bitunix-(?:live|monitor)-)[\w.-]+\.jsonl$/.test(name)
+      ? /^bitunix-(?:live|monitor)-.*\.jsonl$/.test(name) : /^(?:live-multi-orders-|bitunix-(?:live|monitor)-|binance-darkex-(?:confirmed-)?(?:paper|monitor|live)-)[\w.-]+\.jsonl$/.test(name)
     )).map(async name => {
       const url = new URL(name, root);
       try { return { name, id: index + '/' + name, url, info: await stat(url) }; }
@@ -290,7 +297,14 @@ async function poll() {
 await poll();
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://127.0.0.1').pathname;
-  if (path === '/api/lbank-runner') {
+  if (darkex && path === '/api/darkex-runner') {
+    const reply = (code, body) => res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(body));
+    if (req.headers.host !== localHost) return reply(403, { status: 'Local dashboard required' });
+    if (req.method === 'GET') return reply(200, { instance, ...darkex.state() });
+    if (req.method !== 'POST' || req.headers.origin !== localOrigin) return reply(403, { status: 'Use the local dashboard' });
+    return reply(darkex.action(req.headers['x-darkex-action']) ? 202 : 409, darkex.state());
+  }
+  if (!darkex && path === '/api/lbank-runner') {
     const reply = (status, body) => res.writeHead(status, {
       'Content-Type': 'application/json', 'Cache-Control': 'no-store',
     }).end(JSON.stringify(body));

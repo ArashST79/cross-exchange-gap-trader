@@ -1,5 +1,18 @@
 # Cross-Exchange Gap Trader
 
+## Darkex Kharaki · Windows
+
+**[Open the Darkex setup and Chrome DevTools Protocol guide](docs/darkex-kharaki.md)** · [Download the Darkex branch as a ZIP](https://github.com/ArashST79/cross-exchange-gap-trader/archive/refs/heads/darkex-kharaki.zip)
+
+1. Install Chrome and Node.js 22.18 or newer. Extract the ZIP into its own folder.
+2. Double-click `START-DARKEX.cmd`. Sign in to Darkex in the dedicated Chrome window and keep the ETHUSDT futures tab open.
+3. From the project folder run `node scripts/darkex-cdp-preflight.mjs`, then `node src/darkex/live.mjs --check 15`. Both checks are read-only at the exchange.
+4. Open [the local dashboard](http://127.0.0.1:8796/). Launching the dashboard leaves trading off. Confirm live start only when you intend to use real funds. Each entry targets **20× cross margin** and can use **up to 90% of available margin**.
+
+The separate `START-WINDOWS.bat` instructions below launch LBank. For Darkex use `START-DARKEX.cmd` on every launch.
+
+## Other venues
+
 Node.js strategy runners and local dashboards for Binance → LBank and Binance → Bitbase, with separate Bitunix tooling and historical LBank cycle research.
 
 This is the **base trading script**: one bot VPS (or your own machine), one Chrome session, one LBank account, started and stopped by hand. For the automation layer that provisions and retires fleets of such bot VPSes — controller, Kamatera API, mailbox pool, profit-target halts — see [fleet/README.md](fleet/README.md).

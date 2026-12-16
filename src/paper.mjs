@@ -42,8 +42,8 @@ function entryGate(signal, book, now) {
 }
 
 export class PaperBasket {
-  constructor({ delayMs, seed, now, book, quote, journal, schedule = setTimeout, cancel = clearTimeout }) {
-    Object.assign(this, { delayMs, seed, now, book, quote, journal, schedule, cancel });
+  constructor({ delayMs, seed, now, book, quote, journal, maxNotional = 1000, schedule = setTimeout, cancel = clearTimeout }) {
+    Object.assign(this, { delayMs, seed, now, book, quote, journal, maxNotional, schedule, cancel });
     this.cash = INITIAL_CASH;
     this.id = delayMs + 'ms';
     this.random = random(seed);
@@ -86,9 +86,9 @@ export class PaperBasket {
       at < (this.nextBySymbol.get(signal.symbol) ?? -Infinity) ? 'pair_cooldown' :
       entryGate(signal, this.book(signal.symbol), signal.at);
     if (reason) { this.reject(signal, reason); return; }
-    const notional = Math.min(1000, .95 * 18 * this.cash);
+    const notional = Math.min(this.maxNotional, .95 * 18 * this.cash);
     if (notional < 5) { this.reject(signal, 'insufficient_paper_capital'); return; }
-    const limit = signal.signalPrice * (signal.side === 'buy' ? .9988 : 1.0012);
+    const limit = signal.limitPrice ?? signal.signalPrice * (signal.side === 'buy' ? .9988 : 1.0012);
     this.pending = { signal, notional, limit, quantity: notional / limit,
       arrival: at + this.delayMs, expires: at + this.delayMs + ENTRY_WINDOW_MS };
     this.intents++;

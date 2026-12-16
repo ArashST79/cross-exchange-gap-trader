@@ -16,17 +16,18 @@ if (!adapter || typeof adapter.discover !== 'function' || typeof adapter.subscri
     !/^[a-z0-9-]+$/.test(adapter.id ?? '') || !adapter.venue || !adapter.referenceVenue) throw Error('invalid adapter');
 const symbols = [...new Set(await adapter.discover())];
 if (!symbols.length || symbols.some(symbol => typeof symbol !== 'string')) throw Error('adapter returned no compatible symbols');
-await mkdir('journals', { recursive: true });
-const path = 'journals/' + adapter.id + '-' + mode + '-' + Date.now() + '.jsonl';
+const journalDir = process.env.EXCHANGE_JOURNAL_DIR ?? 'journals';
+await mkdir(journalDir, { recursive: true });
+const path = journalDir + '/' + adapter.id + '-' + mode + '-' + Date.now() + '.jsonl';
 const out = createWriteStream(path, { flags: 'wx' });
 await once(out, 'open');
 const stop = new AbortController();
 const emit = row => {
   if (!out.write(JSON.stringify(row) + '\n') && out.writableLength > 1024 * 1024) stop.abort();
 };
-const session = createMarketSession({ ...adapter.strategy, venue: adapter.venue, referenceVenue: adapter.referenceVenue,
+const session = (adapter.createSession ?? createMarketSession)({ ...adapter.strategy, venue: adapter.venue, referenceVenue: adapter.referenceVenue,
   symbols, mode, emit });
-const close = await adapter.subscribe({ symbols, trade: session.trade, book: session.book, down: session.down,
+const close = await adapter.subscribe({ symbols, trade: session.trade, book: session.book, referenceBook: session.referenceBook, down: session.down,
   signal: stop.signal });
 const timer = setTimeout(() => stop.abort(), seconds * 1000);
 const pulse = setInterval(() => session.heartbeat(), 15000);

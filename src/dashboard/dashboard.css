@@ -148,6 +148,9 @@ footer { padding: 9px 15px; min-height: 41px; }
 .empty { padding: 20px 17px; color: var(--muted); font-size: 13px; }
 .note { padding-top: 14px; line-height: 1.5; }
 [hidden] { display: none !important; }
+body[data-trading-venue="Darkex"] :is(.entry-hours, #experimentPanel, #dailyHoursPanel,
+  #scheduledPanel, #schedulePanel, #researchUploadStatus, #restartLbank, .metric:has(#lbankMarginBalance),
+  .note, #filterTrigger option[value="cycle"]) { display: none !important; }
 @media (max-width: 860px) {
   .metrics { grid-template-columns: repeat(2, minmax(0,1fr)); }
   .panels { grid-template-columns: 1fr; }

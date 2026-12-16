@@ -24,6 +24,14 @@ export function journalModel(files) {
         ?? (row.signalId != null ? trackedOrders.get(row.signalId + '/' + (row.basket ?? '')) : undefined);
       if (linked) {
         timelineEvent(linked, row);
+        if (session.venue === 'Darkex' && ((row.event === 'order_ack' && row.status === 'rejected') ||
+            (row.event === 'close_response' && row.rejected))) {
+          const phase = row.event === 'close_response' ? 'exit' : 'entry';
+          const { code, message } = row.rejection ?? {};
+          const detail = [code, message].filter(Boolean).join(' · ') || 'No exchange reason recorded';
+          linked.reasons = [...(linked.reasons ?? []), 'Darkex ' + phase + ' · ' + detail];
+          linked.rejection = { phase, code, message };
+        }
         if (row.event === 'order_fill' && lbankMulti && numeric(row.price) !== null) {
           const executionMs = numeric(row.exchangeExecutionMs);
           (linked.venueFills ??= []).push({
@@ -96,6 +104,7 @@ export function journalModel(files) {
           if (row.nextFastRotationAt) session.nextFastRotationAt = row.nextFastRotationAt;
           break;
         case 'heartbeat':
+          if (session.venue === 'Darkex' && row.readiness) session.readiness = row.readiness;
           session.heartbeat = { at, booksPerMin: row.bookUpdates * 4, state: row.tradingState,
             ordersSubmitted: row.ordersSubmitted, tradesClosed: row.tradesClosed };
           break;
@@ -151,6 +160,11 @@ export function journalModel(files) {
             requested: numeric(row.limit ?? row.price),
             basket: row.basket, binanceDecisionPrice: numeric(signal?.reference) };
           trackedOrders.set(row.signalId + '/' + (row.basket ?? ''), attempt);
+          if (session.venue === 'Darkex') {
+            attempt.leverage = numeric(row.leverage);
+            attempt.defaultLeverage = numeric(row.defaultLeverage);
+            attempt.leverageFallback = row.leverageFallback === true;
+          }
           if (row.clientOrderId) byClientOrder.set(row.clientOrderId, attempt);
           if (source) timelineEvent(attempt, source);
           attempts.push(attempt);
@@ -204,7 +218,8 @@ export function journalModel(files) {
             }
             attempt.entryWire = row.wire;
             attempt.httpMs = numeric(row.timing?.submitToAckMs);
-            attempt.signalToAckMs = row.orderId && Number.isFinite(attempt.preSendMs) && Number.isFinite(attempt.httpMs)
+            const replied = row.orderId || (session.venue === 'Darkex' && row.status === 'rejected');
+            attempt.signalToAckMs = replied && Number.isFinite(attempt.preSendMs) && Number.isFinite(attempt.httpMs)
               ? attempt.preSendMs + attempt.httpMs : null;
             if (attempt.status === 'intent') attempt.status = row.status;
           } else if (row.event === 'paper_entry' || (row.event === 'order_fill' && row.phase === 'open')) {

@@ -81,7 +81,8 @@ function distributedPrices(data) {
 const $ = id => document.getElementById(id);
 const managedVenue = document.body.dataset.tradingVenue ?? 'LBank';
 const isBitbase = managedVenue === 'Bitbase';
-const runnerEndpoint = isBitbase ? '/api/bitbase-runner' : '/api/lbank-runner';
+const isDarkex = managedVenue === 'Darkex';
+const runnerEndpoint = isDarkex ? '/api/darkex-runner' : isBitbase ? '/api/bitbase-runner' : '/api/lbank-runner';
 const count = new Intl.NumberFormat('en-US');
 const time = new Intl.DateTimeFormat('en-GB', {
   month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'UTC',
@@ -135,7 +136,7 @@ const attemptKey = row => JSON.stringify([row.session,row.at,row.symbol]);
 
 function status(latest) {
   set('venueLabel', latest?.venue ? latest.referenceVenue + ' → ' + latest.venue +
-    (latest.mode ? ' · ' + latest.mode.toUpperCase() + ' MODE' : '') : 'Cross-exchange');
+    (latest.mode ? ' · ' + latest.mode.toUpperCase() + ' MODE' : '') : isDarkex ? 'Binance → Darkex · Kharaki' : 'Cross-exchange');
   const age = latest?.heartbeat?.at == null ? Infinity : Date.now() - latest.heartbeat.at;
   const live = !disconnected && !latest?.fatal && !latest?.ended && age < 40000;
   const label = disconnected ? 'Reconnecting' : latest?.fatal ? String(latest.fatal) :
@@ -477,7 +478,8 @@ function details(row) {
       ['Gap retained at submitted limit',format(row.entryRevalidation?.retainedGapBps,' bps',2)],
       ['Submitted limit',formatPrice(row.requested)],
       ['Order state',row.status],
-      ['Decision / venue response', row.reasons?.map(reason).join(', ') || '—'],
+      ['Decision / venue response', row.rejection ? row.reasons.join(', ') : row.reasons?.map(reason).join(', ') || '—'],
+      ...(row.venue === 'Darkex' && row.leverage ? [['Order leverage', row.leverage + '×' + (row.leverageFallback ? ' (fallback)' : '')]] : []),
       ['Gap at execution', row.gapAtExecutionBps == null ? 'Unknown' : format(row.gapAtExecutionBps,' bps')],
       ['Reference event → execution',range(latency.binanceEventToExecutionWindowMs)],
       ['Reference trade → execution',range(latency.binanceTradeToExecutionWindowMs)],
@@ -565,7 +567,8 @@ function table(rows) {
     const side = row.side?.toUpperCase() ?? '—';
     const skipReason = row.status === 'skipped' ? row.reasons?.map(reason).join(', ') : '';
     const cells = orders
-      ? [date(row.at),row.symbol,side,skipReason ? 'Skipped · ' + skipReason : row.status,
+      ? [date(row.at),row.symbol,side,skipReason ? 'Skipped · ' + skipReason :
+          row.rejection?.code ? row.status + ' · ' + row.rejection.code : row.status,
         format(row.gapBps,' bps'),format(row.captureBps,' bps'),
         format(row.tradeMoveBps,' bps'),format(row.preSendMs,' ms',2),format(row.httpMs,' ms',0),
         format(row.fillObservedMs,' ms',0),closedPosition(row) ? reason(row.closeReason ?? 'reason_unavailable') : '—',
@@ -625,6 +628,11 @@ function render() {
   const sessionIds = new Set(sessions.map(session => session.id));
   const latest = sessions[0];
   status(latest);
+  if (isDarkex && latest?.readiness?.entryLeverage && !latest.ended && Date.now() - latest.heartbeat.at < 40000) {
+    const { ready, total, entryLeverage } = latest.readiness;
+    set('venueLabel', 'Binance → Darkex · ' + latest.mode.toUpperCase() +
+      ' · ' + entryLeverage + '× · ' + ready + '/' + total + ' ready');
+  }
   renderLbankSchedule(snapshot.schedule, sessions.some(session => session.venue === managedVenue && session.mode === 'live'));
   if (isBitbase) {
     $('deferMajor').hidden = true;
@@ -825,6 +833,14 @@ async function refreshLbankRunner() {
     if (!response.ok || typeof state.status !== 'string' || typeof state.canStart !== 'boolean' ||
         typeof state.canStop !== 'boolean') throw Error('Invalid runner status response (' + response.status + ')');
     dashboardInstance = state.instance ?? null;
+    if (isDarkex) {
+      startLbankButton.disabled = lbankStartPending || !state.canStart;
+      stopLbankButton.disabled = lbankStartPending || !state.canStop;
+      if (!lbankStartConfirmed) startLbankButton.textContent = 'Start live Darkex bot';
+      if (!lbankStartConfirmed) lbankRunnerStatus.textContent = lbankStartError || state.status;
+      restartLbankButton.hidden = true;
+      return;
+    }
     if (isBitbase && $('bitbaseLeverageProgress')) {
       const planner = state.leveragePlanner;
       set('bitbaseLeverageProgress', planner?.active
@@ -934,7 +950,7 @@ async function sendLbankAction(action, threshold) {
   $('lbankEntryPriceWeight').disabled = $('applyLbankEntryPrice').disabled = true;
   lbankRunnerStatus.textContent = 'Sending request…';
   try {
-    const headers = { [isBitbase ? 'X-Bitbase-Action' : 'X-LBank-Action']: action };
+    const headers = { [isDarkex ? 'X-Darkex-Action' : isBitbase ? 'X-Bitbase-Action' : 'X-LBank-Action']: action };
     if (action === 'set-major') {
       headers['X-LBank-Major-Count'] = String(threshold);
     } else if (action === 'set-entry-price-weight') {
@@ -978,7 +994,7 @@ startLbankButton.addEventListener('click', () => {
   lbankStartConfirmed = true;
   startLbankButton.textContent = 'Confirm live start';
   cancelLbankStart.hidden = false;
-  lbankRunnerStatus.textContent = isBitbase ? 'This can change leverage and place real Bitbase futures orders using up to 90% of available margin.' :
+  lbankRunnerStatus.textContent = isDarkex ? 'Continuous live session · client-side immediate cancel · fixed 20× entries · up to 90% of available margin.' : isBitbase ? 'This can change leverage and place real Bitbase futures orders using up to 90% of available margin.' :
     'This can place real futures orders using the signed-in account’s existing contract leverage.';
 });
 stopLbankButton.addEventListener('click', () => void sendLbankAction('stop-live'));
