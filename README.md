@@ -6,6 +6,18 @@ This is the **base trading script**: one bot VPS (or your own machine), one Chro
 
 The live gap runners evaluate the first qualifying Binance move and send a price-capped IOC order when the execution venue still offers sufficient edge. See the [current strategy and risk rules](docs/live-strategy.md) for entry sizing, exit policies, BTC/ETH/SOL scheduling and the order timeline.
 
+## LBank Kharaki2
+
+Set `LBANK_PRESET=kharaki2` in the bot’s local `.env` and restart the project. Check the dashboard for **Kharaki2** before starting. This opt-in preset uses a signed-in Classic futures account. Existing presets keep their own behavior.
+
+The first positive, verified available USDT balance while flat becomes the fixed starting balance. The dashboard shows the phase, starting balance and next threshold.
+
+1. **Fee Mode** starts first. Each market entry randomly chooses long or short. TRXUSDT has a 50% selection weight. SOLUSDT, BTCUSDT and ETHUSDT each have a one-sixth weight. Orders use 70–90% of available margin at verified 50× within the exchange limits. If sizing or leverage cannot be verified, the runner skips that attempt. It targets a reduce-only market exit after 3–5 minutes and waits at least 60 seconds after closing before another fee entry.
+2. At or below **50% of the starting balance**, the runner restores 20× and uses Kharaki gap trades. The two-loss lock applies only to gap trades. Fee trades leave gap streaks unchanged.
+3. At or above **100% of the starting balance**, it returns to Fee Mode. The same thresholds apply for every subsequent cycle.
+
+The thresholds are evaluated while flat. They do not force intratrade exits or guarantee a particular balance. A deposit or withdrawal can change the phase. The runner saves the starting balance, phase, cooldown, leverage restoration and risk-control block per account under `kharaki2-<account-hash>.json` in the runtime directory. A restart resumes the saved cycle. There is no cycle count limit. Stop requests, LBank risk control, insufficient funds and configured external stops still apply.
+
 ## LBank Kharaki preset
 
 On a server using a signed-in **Classic (V2) futures** account, set `LBANK_PRESET=kharaki` in the project’s local `.env`. Stop the runner, then use **Restart project** to reload the dashboard configuration. On a fresh installation, use the launcher below. Confirm **Kharaki** appears on the dashboard before pressing **Start**. Set `LBANK_PRESET=default` and repeat the restart to return to the standard strategy.

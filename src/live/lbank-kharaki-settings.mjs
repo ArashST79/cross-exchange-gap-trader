@@ -11,7 +11,7 @@ export function tiersFrom(response) {
   if (tiers.some(t => !integer(t.leverage) || !pos(t.cap))) throw Error('kharaki_tier_invalid');
   return tiers;
 }
-const tierCap = (tiers,l) => Math.max(0,...tiers.filter(t=>t.leverage>=l).map(t=>t.cap));
+export const tierCap = (tiers,l) => Math.max(0,...tiers.filter(t=>t.leverage>=l).map(t=>t.cap));
 export function supportsFixedLeverage(row) {
   return Boolean(row && row.max >= KHARAKI.leverage && tierCap(row.tiers, KHARAKI.leverage) > 0);
 }

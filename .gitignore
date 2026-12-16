@@ -19,6 +19,8 @@ sessions/
 journals/
 pair-loss-locks-*.json
 pair-loss-locks-*.json.tmp
+kharaki2-*.json
+kharaki2-*.json.tmp
 position-timelines/
 scheduled-entry-state.json
 *.status.json

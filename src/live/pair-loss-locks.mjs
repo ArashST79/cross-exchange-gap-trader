@@ -46,6 +46,8 @@ export async function openPairLocks(file) {
     blockedSymbols: () => Object.keys(pairs).filter(blocked),
     observe(row) {
       if (row.event === 'order_intent' && row.phase === 'open' && current?.signalId !== row.signalId) {
+        // Fee positions neither consume nor reset the gap trade streak.
+        if (row.majorEntrySource === 'kharaki_fee') { current = null; return; }
         current = { symbol: row.symbol, signalId: row.signalId, side: row.side, open: [], close: [] };
       }
       if (!current || current.signalId !== row.signalId) return;

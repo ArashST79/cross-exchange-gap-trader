@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { openKharaki2, drawFeeSymbol, feeSymbols, feeLeverage, feeQuantity, prepareFeeLeverage } from './live/kharaki2.mjs';
 import { KHARAKI } from './live/lbank-kharaki.mjs';
 import { createHash } from 'node:crypto';
 import { openPairLocks } from './live/pair-loss-locks.mjs';
@@ -60,7 +61,8 @@ if (existsSync('lbank-live.pause')) {
 
 process.env.CDP_HOST ??= '127.0.0.1';
 process.env.CDP_PORT ??= '18800';
-const kharaki = process.env.LBANK_PRESET === 'kharaki';
+const kharaki2 = process.env.LBANK_PRESET === 'kharaki2';
+const kharaki = kharaki2 || process.env.LBANK_PRESET === 'kharaki';
 const { createLbankTransport } = await import('./live/lbank-transport.mjs');
 
 const maxSeconds = Number(process.argv[2] ?? 0); // 0 = no deadline
@@ -117,6 +119,7 @@ const authorization = {
 };
 
 if (kharaki) {
+  if (kharaki2) authorization.scope.feeSymbols = feeSymbols;
   Object.assign(authorization.scope, { preset: KHARAKI.name, leveragePolicy: 'fixed', leverage: KHARAKI.leverage,
     maxOrderNotionalUsdt: Number.MAX_VALUE, maxBaseQuantity: Number.MAX_VALUE, maxTotalNotionalUsdt: Number.MAX_VALUE });
   authorization.exit = { holdMsMin: KHARAKI.minHoldMs, holdMsMax: KHARAKI.maxHoldMs };
@@ -229,6 +232,12 @@ const routineDiagnostics = new Set([
 
 let research;
 let pairLocks;
+let loop, verifyLoopAccount;
+function publishLoop(state) {
+  if (process.connected) process.send({ type: 'kharaki2', state }, () => {});
+  console.error('Kharaki2 phase=' + state.phase + ' base=' + state.base + ' target=' + state.target +
+    ' blocked=' + state.blocked + ' restore=' + state.restore);
+}
 function pairLockError(error) {
   operatorDrain = true;
   console.error('Kharaki pair lock update failed:', error.code ?? error.name);
@@ -270,7 +279,8 @@ async function tap(row) {
     flatRow = row; completedTrades++; lastFlatAt = Date.now(); exposureUnknown = false;
     haltToken++;
     console.error('trade_completed count=' + completedTrades + ' event=' + row.event);
-    if (pairLocks) await pairLocks.closed(row).catch(pairLockError);
+    if (loop?.snapshot().restore) await loop.closed(lastFlatAt).catch(pairLockError);
+    else if (pairLocks) await pairLocks.closed(row).catch(pairLockError);
     await refreshMargin('confirmed_close');
     // The next refresh carries the post-close balance; evaluate the target on it.
     if (profitTargetUsdt > 0 && startingBalance !== null && Number.isFinite(balance) &&
@@ -351,6 +361,20 @@ async function refreshMargin(reason) {
       await durable.append({ event: 'profit_target_armed', startingBalance, profitTargetUsdt });
     }
   }
+  if (loop) {
+    // Margin is reserved while a position is open. Never treat this as a loss.
+    if (reason !== 'startup' && reason !== 'confirmed_close' && reason !== 'fee_preflight') {
+      const account = await broker.account('BTCUSDT');
+      if (!account.flat || account.openOrderCount !== 0 || strategyRef?.busy) return false;
+    }
+    if (!await verifyLoopAccount()) { operatorDrain = true; return false; }
+    const before = loop.snapshot();
+    await loop.observe(refreshed).catch(pairLockError);
+    const state = loop.snapshot();
+    if (state.blocked || state.saving) return false;
+    if (before.base !== state.base || before.phase !== state.phase)
+      await durable.append({ event: 'kharaki2_phase', phase: state.phase, base: state.base, target: state.target, balance: refreshed });
+  }
   balance = refreshed;
   lastMarginReadAt = Date.now();
   return true;
@@ -383,6 +407,20 @@ try {
   if (kharaki && !originalAccount) throw Error('kharaki_requires_signed_in_classic_futures');
   if (kharaki) {
     const accountKey = createHash('sha256').update(originalAccount).digest('hex');
+    if (kharaki2) {
+      verifyLoopAccount = async () => originalAccount === await accountFingerprint();
+      loop = await openKharaki2('kharaki2-' + accountKey + '.json', publishLoop);
+      if (loop.snapshot().blocked) throw Error('kharaki2_risk_control_20003');
+      const request = transport.request.bind(transport);
+      transport.request = async options => {
+        const response = await request(options);
+        if (Number(response?.code) === 20003 && !loop.snapshot().blocked) {
+          await loop.block().catch(pairLockError);
+          console.error('Kharaki2 entries paused by LBank risk control (20003)');
+        }
+        return response;
+      };
+    }
     pairLocks = await openPairLocks('pair-loss-locks-' + accountKey + '.json');
     console.error('Kharaki pair entry locks: ' + (pairLocks.blockedSymbols().join(', ') || 'none'));
   }
@@ -391,10 +429,10 @@ try {
     research = createResearchRecorder({ market, runtime: process.cwd(), journalPath,
       sessionId: stamp, startedAt: started, accountUid,
       accountLabel: process.env.RESEARCH_ACCOUNT_LABEL || null,
-      settings: { ...(kharaki ? {preset: KHARAKI.name} : {}), experimentProfile, legacyConstructorMoveThresholdBps: moveThresholdBps } });
+      settings: { ...(kharaki ? {preset: kharaki2 ? 'Kharaki2' : KHARAKI.name} : {}), experimentProfile, legacyConstructorMoveThresholdBps: moveThresholdBps } });
   } catch (error) { console.error('Research recorder startup failed:', error.code || error.name); }
 
-  broker = new LbankFuturesBroker({ transport, journal: tap, authorization, pairLocks,
+  broker = new LbankFuturesBroker({ transport, journal: tap, authorization, pairLocks, feeEntryAllowed,
     volumeMultiple: 1, entryFillGraceMs: 800, ruleTtlMs: 30 * 60_000,
     venueSymbols: new Map(pairs.map(pair => [pair.symbol, pair.lbank.symbol])) });
   console.error('live-multi: broker ready');
@@ -422,6 +460,12 @@ try {
   let leverageChanging = false, refreshCursor=0, coldSignal=false;
   let lastIdentityAt=0;
   const walletFresh=()=>balance>0 && Date.now()-lastMarginReadAt<=15000;
+  function feeEntryAllowed(symbol) {
+    if (!loop?.canFee(symbol) || !feeSymbols.includes(symbol) || !checkingSchedule || !walletFresh() ||
+        operatorDrain || changingControls || stop.signal.aborted || rotationPending || Date.now()-lastIdentityAt > 15000) return false;
+    const row = settings.get(symbol);
+    return row?.long === feeLeverage && row.short === feeLeverage;
+  }
   const orderReady = symbol => !pairLocks?.blocked(symbol) && (!kharaki || atFixedLeverage(settings.get(symbol))) &&
     broker.rulesCache.get(symbol)?.rules.contractMultiplier === 1;
   async function syncFixedLeverage(symbol) {
@@ -454,6 +498,7 @@ try {
   }
   if (kharaki) {
     for (const pair of new Set([pairs[0], ...movers.slice(0, 3)])) {
+      if (loop && !loop.canGap()) break;
       if (balance > 0) await syncFixedLeverage(pair.symbol);
     }
     lastIdentityAt = originalAccount === await accountFingerprint() ? Date.now() : 0;
@@ -499,6 +544,7 @@ try {
   if (!receivedEntryOverride) entryOverride = persistedEntryOverride;
   if (!kharaki) experiment = new ExperimentProfiles(experimentProfile, profileStateFile);
   const allowNewEntries = (at = Date.now()) => {
+    if (loop && !loop.canGap()) return false;
     if (kharaki) return !changingControls && !operatorDrain && !leverageChanging && Date.now()-lastIdentityAt<=15000 && walletFresh();
     if(changingControls||experimentError)return false;
     if (!experimentProfile.enabled) return entriesActive(at, entryOverride, dailyEntrySchedule);
@@ -516,7 +562,10 @@ try {
       !(!kharaki && majorEntryCycle.pending[0]?.at <= Date.now() && !majorEntryCycle.pending[0].ordersRemaining) &&
       balance > 0 && orderReady(signal.symbol),
     risk: { preset: kharaki ? KHARAKI.name : null,
+      feeEntryAllowed,
+      feeSize: (symbol, price) => feeEntryAllowed(symbol) ? feeQuantity(settings.get(symbol), balance, price) : null,
       prepareCandidate: kharaki ? ({symbol}) => {
+        if (loop && !loop.canGap()) return;
         if (pairLocks.blocked(symbol)) return;
         priority.set(symbol,Date.now());
         if (settings.get(symbol) || strategy.busy || coldSignal || operatorDrain || !allowNewEntries()) return;
@@ -909,6 +958,7 @@ try {
       // Alternate recently signalled instruments with the full catalog so a
       // restricted instrument cannot starve the rest of the scan.
       const cursor = refreshCursor++;
+      if (loop && !loop.canGap()) return;
       const prioritySymbol = recent.find(s => !pairLocks.blocked(s) && !orderReady(s));
       const symbol = cursor % 2 === 0 && prioritySymbol ? prioritySymbol : symbols[refreshIndex++ % symbols.length];
       ruleRefresh = syncFixedLeverage(symbol)
@@ -933,7 +983,54 @@ try {
   // is ready and idle, and the signal path is blocked while it holds.
   let nextMajorAccountCheckAt = 0;
   let nextMajorEntryAttemptAt = 0;
+  async function serviceKharaki2() {
+    const state = loop.snapshot();
+    if ((!state.restore && !loop.canFee()) || state.blocked || state.saving || checkingSchedule ||
+        changingControls || ruleRefresh || rotationPending || rotationWork || coldSignal || leverageChanging ||
+        stop.signal.aborted || operatorDrain || strategy.busy || strategy.halted || strategy.entriesBlocked ||
+        Date.now() < nextMajorEntryAttemptAt || !strategy.hasFreshExposure() || !walletFresh()) return;
+    checkingSchedule = true;
+    try {
+      nextMajorEntryAttemptAt = Date.now() + 5000;
+      const symbol = state.restore ?? drawFeeSymbol();
+      if (!symbols.includes(symbol)) return;
+      const verifyFlat = async () => {
+        const account = await broker.account(symbol);
+        if (!account.flat || account.openOrderCount !== 0) {
+          strategy.markExposureUnknown('kharaki2_account_not_flat');
+          return false;
+        }
+        if (originalAccount !== await accountFingerprint()) { operatorDrain = true; return false; }
+        lastIdentityAt = Date.now();
+        strategy.markExposureReady('kharaki2_verified');
+        return true;
+      };
+      if (!await verifyFlat()) return;
+      // Restore 20x even if the last close changed the phase or the process restarted.
+      if (state.restore) {
+        if (await syncFixedLeverage(symbol)) await loop.restored();
+        return;
+      }
+      if (!await refreshMargin('fee_preflight')) return;
+      const canProceed = () => (loop.canFee() || loop.canFee(symbol)) && !operatorDrain &&
+        !changingControls && !stop.signal.aborted && walletFresh() && strategy.hasFreshExposure();
+      if (!canProceed() || !await prepareFeeLeverage({ symbol, broker, settings, cycle: loop, canProceed })) return;
+      if (!canProceed() || !await verifyFlat() || !canProceed()) return;
+      const result = await strategy.randomEntry({ symbol, orderKind: 'market', majorLeverage: feeLeverage,
+        majorEntrySource: 'kharaki_fee', holdMsMin: 180000, holdMsMax: 300000 });
+      await durable.append({ event: 'kharaki2_fee_result', symbol, ...result, at: Date.now() });
+      if (result.closed && !operatorDrain && !loop.snapshot().blocked && await syncFixedLeverage(symbol)) {
+        await loop.restored();
+      }
+    } catch (error) {
+      console.error('Kharaki2 Fee Mode deferred:', error.message);
+      if (loop.snapshot().storageError) operatorDrain = true;
+    } finally {
+      checkingSchedule = false;
+    }
+  }
   const randomTimer = setInterval(async () => {
+    if (loop) return serviceKharaki2();
     if (kharaki || checkingSchedule || changingControls || stop.signal.aborted || operatorDrain || !allowNewEntries()) return;
     checkingSchedule = true;
     try {

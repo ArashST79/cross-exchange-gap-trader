@@ -32,13 +32,15 @@ const dailySchedulePath = join(runtimeDirectory, entryScheduleFile);
 let dailyEntrySchedule = await readEntrySchedule(dailySchedulePath);
 let savingEntryOverride = false;
 let savingEntryPriceWeight = false;
-const kharaki = process.env.LBANK_PRESET === 'kharaki';
+const kharaki2 = process.env.LBANK_PRESET === 'kharaki2';
+const kharaki = kharaki2 || process.env.LBANK_PRESET === 'kharaki';
 const runnerConfigured = process.env.DASHBOARD_ALLOW_LBANK_START === '1' &&
   Boolean(process.env.LBANK_WEB_SIGNING_KEY_B64);
 let runner = null;
 let runnerStatus = runnerConfigured ? 'Ready to start' : 'Live launch is disabled';
 let drainAction = null;
 let runnerReady = false;
+let loopState = null;
 let restartingProject = false;
 
 async function restartProject(resumeLive) {
@@ -106,9 +108,11 @@ function startLbankRunner() {
     windowsHide: true,
   });
   runner = child;
+  loopState = null;
   runnerReady = false;
   runnerStatus = 'Live runner starting';
   child.on('message', message => {
+    if (runner === child && message?.type === 'kharaki2') loopState = message.state;
     if (message === 'running') {
       runnerReady = true;
       if (!drainAction) runnerStatus = 'Live runner active';
@@ -300,7 +304,8 @@ const server = createServer(async (req, res) => {
       canRestartProject: runnerConfigured && !drainAction && !restartingProject && (!runner || runner.connected),
       canStop: Boolean(runnerReady && runner?.connected && !drainAction), status: runnerStatus,
       researchUpload: await readFile(join(runtimeDirectory, 'research-upload/status.json'), 'utf8').then(JSON.parse).catch(() => null),
-      preset: kharaki ? 'Kharaki' : null,
+      preset: kharaki2 ? 'Kharaki2' : kharaki ? 'Kharaki' : null,
+      kharaki2: kharaki2 ? loopState : null,
       canSetHours: runnerConfigured && !kharaki,
       entrySchedule: kharaki ? { active:true, alwaysActive:true, nextAt:null } : entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
       experimentProfile,
@@ -325,7 +330,7 @@ const server = createServer(async (req, res) => {
     }
     if (kharaki && ['hours-active','hours-idle','hours-scheduled','hours-always','defer-major','set-major',
       'set-entry-schedule','set-experiment-profile','set-hunter-variation','reset-hunter-usage'].includes(action)) {
-      return reply(409, {status:'Kharaki runs around the clock with signal-driven entries.'});
+      return reply(409, {status:'This preset runs around the clock and manages its own entries.'});
     }
     if (!runnerConfigured) return reply(409, { status: runnerStatus });
     if (restartingProject) return reply(409, { status: runnerStatus });

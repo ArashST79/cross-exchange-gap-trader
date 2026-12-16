@@ -117,7 +117,7 @@ export class LbankFuturesBroker {
     now = clock, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
     pollMs = 250, reconcileTimeoutMs = 5000, cancelTimeoutMs = 3000,
     entryFillGraceMs = 0, flatConfirmMs = 400, closeFillGraceMs = 350, capabilities = null,
-    ruleTtlMs = 300000, venueSymbols = new Map(), pairLocks = null } = {}) {
+    ruleTtlMs = 300000, venueSymbols = new Map(), pairLocks = null, feeEntryAllowed = null } = {}) {
     if (!transport || typeof transport.request !== 'function') throw new Error('transport_required');
     if (!journal || typeof journal !== 'function') throw new Error('journal_required');
     this.transport = transport;
@@ -126,6 +126,7 @@ export class LbankFuturesBroker {
     this.volumeMultiple = volumeMultiple;
     this.venueSymbols = venueSymbols;
     this.pairLocks = pairLocks;
+    this.feeEntryAllowed = feeEntryAllowed;
     this.now = now;
     this.sleep = sleep;
     this.pollMs = pollMs;
@@ -307,7 +308,11 @@ export class LbankFuturesBroker {
     if (typeof clientOrderId !== 'string' || !/^[\w-]{1,120}$/.test(clientOrderId)) throw new GateError('client_order_id_invalid');
     if (side !== 'buy' && side !== 'sell') throw new GateError('order_side_invalid');
     if (typeof reduceOnly !== 'boolean') throw new GateError('reduce_only_flag_invalid');
-    if (!reduceOnly && this.pairLocks?.blocked(symbol)) throw new GateError('pair_entry_locked');
+    const feeEntry = !reduceOnly && request.majorEntrySource === 'kharaki_fee';
+    if (feeEntry && !(auth.scope.preset === 'Kharaki' && auth.scope.feeSymbols?.includes(symbol) &&
+        request.random === true && request.phase === 'open' && orderKind === 'market' &&
+        this.feeEntryAllowed?.(symbol))) throw new GateError('fee_entry_unavailable');
+    if (!reduceOnly && !feeEntry && this.pairLocks?.blocked(symbol)) throw new GateError('pair_entry_locked');
     this.#assertOrderWithinLimits({ symbol, side, price, quantity, reduceOnly });
     const scheduled = SCHEDULED_ORDER_TYPES.get(orderKind);
     const close = reduceOnly && request.phase?.startsWith('close');
@@ -793,7 +798,7 @@ export class LbankFuturesBroker {
   }
 
   // Leverage change is never automatic. Kept for an explicitly approved action.
-  async setLeverage(symbol, leverage) {
+  async setLeverage(symbol, leverage, verifiedMax = null) {
     const auth = this.#approved();
     if (auth.grants.setLeverage !== true) throw new GateError('authorization_leverage_change_not_granted');
     const allowed = Array.isArray(auth.scope?.symbols) ? auth.scope.symbols : [auth.scope?.symbol];
@@ -803,7 +808,9 @@ export class LbankFuturesBroker {
         throw new GateError('supervised_leverage_out_of_range');
       }
     } else if (leverage !== auth.scope.leverage) {
-      throw new GateError('authorization_leverage_mismatch');
+      const feeAllowed = auth.scope.preset === 'Kharaki' && leverage === 50 &&
+        auth.scope.feeSymbols?.includes(symbol) && Number.isSafeInteger(verifiedMax) && verifiedMax >= leverage;
+      if (!feeAllowed) throw new GateError('authorization_leverage_mismatch');
     }
     await this.journal({ event: 'leverage_change_request', symbol, leverage, at: this.now() });
     const response = await this.transport.request({ path: '/cfd/position/v1/setMultiLeverage', method: 'POST',
