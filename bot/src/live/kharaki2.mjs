@@ -24,7 +24,7 @@ export function feeQuantity(row, balance, price, share = randomInt(7000, 9001) /
   return { quantity, margin, notional };
 }
 
-// One account, one fixed starting balance, no cycle limit. Only call observe
+// One account, one fixed starting balance, optional four-stage stop. Only call observe
 // with available USDT after verifying flat exposure and account identity.
 export function nextPhase(phase, base, balance) {
   if (!Number.isFinite(balance) || balance <= 0) return phase;
@@ -33,7 +33,7 @@ export function nextPhase(phase, base, balance) {
   return phase;
 }
 
-export async function openKharaki2(file, publish = () => {}) {
+export async function openKharaki2(file, publish = () => {}, requireFourStages = false) {
   let state;
   try { state = JSON.parse(await readFile(file, 'utf8')); }
   catch (error) {
@@ -44,6 +44,14 @@ export async function openKharaki2(file, publish = () => {}) {
       !['fee', 'gap'].includes(state.phase) || (state.phase === 'gap' && !state.base) ||
       !Number.isSafeInteger(state.nextAt) || state.nextAt < 0 || typeof state.blocked !== 'boolean' ||
       !(state.restore === null || feeSymbols.includes(state.restore))) throw Error('invalid_kharaki2_state');
+  // A provisioned stage is one-based. Never recreate a missing plan from a
+  // different account or silently fall back to unlimited trading.
+  const limited = Object.hasOwn(state, 'stage');
+  if ((requireFourStages && !limited) || (limited && (
+      !state.base || ![1,2,3,4].includes(state.stage) ||
+      state.phase !== (state.stage % 2 ? 'fee' : 'gap') ||
+      typeof state.complete !== 'boolean' || (state.complete && state.stage !== 4))))
+    throw Error('invalid_kharaki2_four_stage_plan');
   let failed = false, saving = 0, writes = Promise.resolve();
   function snapshot() {
     return { ...state, blocked: state.blocked || failed, saving: saving > 0, storageError: failed,
@@ -63,13 +71,17 @@ export async function openKharaki2(file, publish = () => {}) {
   return {
     snapshot,
     observe(balance) {
-      if (!Number.isFinite(balance) || balance <= 0 || failed || state.blocked) return writes;
+      if (!Number.isFinite(balance) || balance <= 0 || failed || state.blocked || state.complete) return writes;
       const base = state.base ?? balance;
       const phase = nextPhase(state.phase, base, balance);
+      if (limited && phase !== state.phase) {
+        // Commit the stop with the transition so Fee cannot start a fifth time.
+        return state.stage === 4 ? update({ complete: true }) : update({ phase, stage: state.stage + 1 });
+      }
       return base === state.base && phase === state.phase ? writes : update({ base, phase });
     },
-    canGap: () => !failed && !saving && !state.blocked && !state.restore && state.phase === 'gap',
-    canFee: (symbol = null, now = Date.now()) => !failed && !saving && !state.blocked && state.base > 0 &&
+    canGap: () => !failed && !saving && !state.complete && !state.blocked && !state.restore && state.phase === 'gap',
+    canFee: (symbol = null, now = Date.now()) => !failed && !saving && !state.complete && !state.blocked && state.base > 0 &&
       state.phase === 'fee' && state.restore === symbol && now >= state.nextAt,
     restoreAfter: symbol => update({ restore: symbol }),
     restored: () => update({ restore: null }),

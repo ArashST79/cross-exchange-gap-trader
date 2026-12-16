@@ -16,7 +16,12 @@ The first positive, verified available USDT balance while flat becomes the fixed
 2. At or below **50% of the starting balance**, the runner restores 20× and uses Kharaki gap trades. The two-loss lock applies only to gap trades. Fee trades leave gap streaks unchanged.
 3. At or above **100% of the starting balance**, it returns to Fee Mode. The same thresholds apply for every subsequent cycle.
 
-The thresholds are evaluated while flat. They do not force intratrade exits or guarantee a particular balance. A deposit or withdrawal can change the phase. The runner saves the starting balance, phase, cooldown, leverage restoration and risk-control block per account under `kharaki2-<account-hash>.json` in the runtime directory. A restart resumes the saved cycle. There is no cycle count limit. Stop requests, LBank risk control, insufficient funds and configured external stops still apply.
+The thresholds are evaluated while flat. They do not force intratrade exits or guarantee a particular balance. A deposit or withdrawal can change the phase. The runner saves the starting balance, phase, cooldown, leverage restoration and risk-control block per account under `kharaki2-<account-hash>.json` in the runtime directory. A restart resumes the saved cycle. By default cycles repeat indefinitely. For exactly two cycles set
+`LBANK_KHARAKI2_FOUR_STAGE=1` and provision the account state before starting
+with the verified positive `base`, `stage: 1`, `complete: false`, `phase: "fee"`,
+`nextAt: 0`, `restore: null` and `blocked: false`. The runner refuses a missing
+plan in this configuration. The second Gap recovery saves completion and drains.
+A completed plan cannot resume trading on restart. Stop requests, LBank risk control, insufficient funds and configured external stops still apply.
 
 On automation installations, explicit Kharaki2 selection takes precedence over the older two-cycle `fee-recovery.json` plan. The saved plan stays unchanged.
 

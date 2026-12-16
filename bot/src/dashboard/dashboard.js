@@ -894,13 +894,14 @@ async function refreshLbankRunner() {
       if (loop) {
         const s = state.kharaki2;
         const label = s?.storageError ? 'Entries paused · state unavailable' :
+          s?.complete ? 'Four stages complete' :
           s?.blocked ? 'Entries paused · risk control 20003' :
           !s?.base ? 'Starts in Fee Mode at the first verified balance' :
           s.restore ? 'Fee trade or 20× restoration in progress · ' + s.restore :
           s.phase === 'fee' ? 'Fee Mode · 50× · 70–90% margin · 3–5 min' : 'Gap trading · 20× · 1–2 sec';
         const threshold = s?.base ? ' · Initial ' + s.base + ' USDT · Switch at ' +
           (s.phase === 'fee' ? '≤ ' : '≥ ') + s.target + ' USDT' : '';
-        set('kharaki2State', label + threshold);
+        set('kharaki2State', (s?.stage ? 'Stage ' + s.stage + '/4 · ' : '') + label + (s?.complete ? '' : threshold));
       }
       renderEntryHours(state.entrySchedule, state.canSetHours);
       refreshDailyHours(state);

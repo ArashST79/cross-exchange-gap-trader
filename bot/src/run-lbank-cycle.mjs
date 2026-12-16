@@ -411,8 +411,9 @@ async function refreshMargin(reason) {
     await loop.observe(refreshed).catch(pairLockError);
     const state = loop.snapshot();
     if (state.blocked || state.saving) return false;
-    if (before.base !== state.base || before.phase !== state.phase)
-      await durable.append({ event: 'kharaki2_phase', phase: state.phase, base: state.base, target: state.target, balance: refreshed });
+    if (state.complete) operatorDrain = true;
+    if (reason === 'startup' || before.base !== state.base || before.phase !== state.phase || state.complete)
+      await durable.append({ event: 'kharaki2_phase', phase: state.phase, stage: state.stage, complete: state.complete, base: state.base, target: state.target, balance: refreshed });
   }
   balance = refreshed;
   lastMarginReadAt = reading.at ?? Date.now();
@@ -454,7 +455,8 @@ try {
     const accountKey = createHash('sha256').update(originalAccount).digest('hex');
     if (kharaki2) {
       verifyLoopAccount = async () => originalAccount === await accountFingerprint();
-      loop = await openKharaki2('kharaki2-' + accountKey + '.json', publishLoop);
+      loop = await openKharaki2('kharaki2-' + accountKey + '.json', publishLoop, process.env.LBANK_KHARAKI2_FOUR_STAGE === '1');
+      if (loop.snapshot().complete) throw Error('kharaki2_plan_complete');
       if (loop.snapshot().blocked) throw Error('kharaki2_risk_control_20003');
       const request = transport.request.bind(transport);
       transport.request = async options => {

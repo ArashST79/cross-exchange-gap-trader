@@ -135,3 +135,25 @@ test('fee entry and partial-fill market close use 3–5 minutes while gap entrie
   assert.equal(sent[1].orderKind,'market');
   assert.ok(sent[1].time-sent[0].time>=180000 && sent[1].time-sent[0].time<=300000);
 });
+
+test('provisioned four-stage plan survives restarts and never opens a fifth stage',async t=>{
+  const {writeFile}=await import('node:fs/promises');
+  const dir=await mkdtemp(join(tmpdir(),'k2-plan-'));
+  const file=join(dir,'plan.json');
+  t.after(async()=>{await unlink(file);await rmdir(dir)});
+  const reopen=()=>openKharaki2(file,undefined,true);
+  await assert.rejects(reopen(),/four_stage_plan/);
+  const plan={base:26.80287036,phase:'fee',stage:1,complete:false,restore:null,nextAt:0,blocked:false};
+  await writeFile(file,JSON.stringify({...plan,stage:2}));
+  await assert.rejects(reopen(),/four_stage_plan/);
+  await writeFile(file,JSON.stringify(plan));
+  for(const [balance,stage,complete=false] of [[13.40143519,1],[0,1],[13.40143518,2],
+      [26.80287035,2],[26.80287036,3],[12,4],[28,4,true],[12,4,true]]){
+    await (await reopen()).observe(balance);
+    const loop=await reopen();
+    assert.equal(loop.snapshot().stage,stage);
+    assert.equal(loop.snapshot().complete,complete);
+    assert.equal(loop.canGap(),!complete && stage%2===0);
+    assert.equal(loop.canFee(),!complete && stage%2===1);
+  }
+});
