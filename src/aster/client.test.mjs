@@ -60,3 +60,8 @@ test('rate-limit headers pause account polling without replaying the rejected re
  let calls=0;const c=new AsterClient({now:()=>10000,fetcher:async()=>{calls++;return Response.json({code:-1003,msg:'rate limit'},{status:429,headers:{'retry-after':'120','x-mbx-used-weight-1m':'2400'}});}});
  await assert.rejects(c.public('/fapi/v3/time'));assert.equal(c.rate.usedWeight,2400);assert.equal(c.rate.retryAt,130000);await assert.rejects(c.account(),/cooldown/);assert.equal(calls,1);
 });
+
+test('margin sizing reserves adverse mark-price loss for both long and short entries',()=>{
+ const rules={step:'0.001',minQty:0.001,maxQty:1000,minNotional:5},prepared={leverage:5,maxNotional:10000,takerFee:0.0004};
+ for(const [side,price,markPrice]of[['buy',110,100],['sell',90,100]]){const result=sizeMarket({balance:15,price,markPrice,side,rules,prepared});const cost=Number(result.quantity)*(Math.max(price,markPrice)/5+price*.0004+10);assert.ok(cost<=13.5);assert.ok(result.margin<=13.5);}
+});

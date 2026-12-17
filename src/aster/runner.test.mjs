@@ -12,7 +12,7 @@ async function fixture(t,{unknown=false,unresolved=false,rejected=false,hedge=fa
    position=params.side==='BUY'?Number(amount):0;
    if(unknown&&calls.length===1)throw new AsterError('timeout',{unknown:true});return row;},
   async order(_,id){if(!known.has(id))throw new AsterError('not found',{code:-2013});return known.get(id)},async cancel(){throw Error('unexpected cancel')}};
- const feeds={markets:new Map([['BTCUSDT',{symbol:'BTCUSDT',filters:[{filterType:'PRICE_FILTER',tickSize:'0.01',minPrice:'0.01',maxPrice:'1000000'},{filterType:'LOT_SIZE',stepSize:'0.001',minQty:'0.001',maxQty:'10000'},{filterType:'MIN_NOTIONAL',notional:'5'}]}]]),quote(){return{aster:{bid:100,ask:100},binance:{bid:100,ask:100}}}};
+ const feeds={markets:new Map([['BTCUSDT',{symbol:'BTCUSDT',filters:[{filterType:'PRICE_FILTER',tickSize:'0.01',minPrice:'0.01',maxPrice:'1000000'},{filterType:'LOT_SIZE',stepSize:'0.001',minQty:'0.001',maxQty:'10000'},{filterType:'MIN_NOTIONAL',notional:'5'}]}]]),quote(){return{mark:{price:100,at:now},aster:{bid:100,ask:100},binance:{bid:100,ask:100}}}};
  const runner=new AsterRunner({client,feeds,directory,user:'test-user',now:()=>now,sleep:async ms=>{now+=ms},random:()=>0.5});
  t.after(async()=>{await runner.stop();await rm(directory,{recursive:true,force:true})});
  return{runner,calls,accountReads,entry:()=>({symbol:'BTCUSDT',side:'buy',at:now,id:'signal-1',thresholdBps:100}),advance:ms=>{now+=ms}};

@@ -117,3 +117,5 @@ Strategy entries use LIMIT + IOC with the price 40% from the fresh Aster touch t
 Account polling is coalesced and cached for 4.5 seconds, keeping its original observation time. Position mode is cached for 60 seconds. Startup and post-trade flat checks force a new account read. New entries pause at reported weight 1800 to reserve room for closes, and HTTP 429/418 causes an account polling cooldown. Unknown order results are queried by their client ID and never blindly replayed.
 
 After stopping the runner, `node scripts/aster-reconcile.mjs` reads the last unresolved entry and its recorded close from the exchange. `--record` appends recovery only when both terminal outcomes match and the account is flat; it sends no orders.
+
+Sizing also reserves margin for an adverse entry-to-mark-price difference, using fresh Aster websocket mark prices. Mark data older than three seconds pauses new entries. This changes the initial calculated quantity; rejected orders are not automatically resubmitted or repeatedly shrunk.

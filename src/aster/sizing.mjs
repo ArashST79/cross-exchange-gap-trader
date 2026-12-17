@@ -8,12 +8,13 @@ export function ceilQuantity(value,step){const[v,vd]=fraction(value),[s,sd]=frac
 export function marketRules(symbol){const f=Object.fromEntries(symbol.filters.map(r=>[r.filterType,r]));const lot=Number(f.MARKET_LOT_SIZE?.stepSize)>0?f.MARKET_LOT_SIZE:f.LOT_SIZE;
   if(!lot||!(Number(lot.stepSize)>0)||!(Number(lot.minQty)>0)||!(Number(lot.maxQty)>0))throw Error('Aster market lot filters unavailable');
   return {symbol:symbol.symbol,step:lot.stepSize,minQty:Number(lot.minQty),maxQty:Number(lot.maxQty),minNotional:Number(f.MIN_NOTIONAL?.notional??f.NOTIONAL?.minNotional??0)};}
-export function sizeMarket({balance,price,rules,prepared}){
-  if(![balance,price,prepared.leverage,prepared.maxNotional].every(n=>Number.isFinite(n)&&n>0)||!Number.isFinite(prepared.takerFee)||prepared.takerFee<0)return null;
-  const notional=Math.min(balance*0.9/(1/prepared.leverage+prepared.takerFee),prepared.maxNotional*0.9);
+export function sizeMarket({balance,price,markPrice=price,side='buy',rules,prepared}){
+  if(![balance,price,markPrice,prepared.leverage,prepared.maxNotional].every(n=>Number.isFinite(n)&&n>0)||!Number.isFinite(prepared.takerFee)||prepared.takerFee<0)return null;
+  const unitCost=Math.max(price,markPrice)/prepared.leverage+price*prepared.takerFee+Math.max(0,side==='buy'?price-markPrice:markPrice-price);
+  const notional=Math.min(balance*0.9/unitCost*price,prepared.maxNotional*0.9/Math.max(price,markPrice)*price);
   const quantity=floorQuantity(Math.min(notional/price,rules.maxQty),rules.step),q=Number(quantity);
-  if(!(q>=rules.minQty)||q*price<rules.minNotional||q*price/prepared.leverage+q*price*prepared.takerFee>balance*0.9+1e-9)return null;
-  return {quantity,notional:q*price,margin:q*price/prepared.leverage};
+  if(!(q>=rules.minQty)||q*price<rules.minNotional||q*unitCost>balance*0.9+1e-9)return null;
+  return {quantity,notional:q*price,margin:q*unitCost};
 }
 
 export function limitRules(symbol){const copy={...symbol,filters:symbol.filters.filter(f=>f.filterType!=='MARKET_LOT_SIZE')};return marketRules(copy);}
