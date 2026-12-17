@@ -1,4 +1,5 @@
 import { Wallet } from 'ethers';
+import { Agent } from 'undici';
 export const API = 'https://fapi.asterdex.com';
 export const signingDomain = Object.freeze({name:'AsterSignTransaction',version:'1',chainId:1666,verifyingContract:'0x0000000000000000000000000000000000000000'});
 export const signingTypes = Object.freeze({Message:[{name:'msg',type:'string'}]});
@@ -6,7 +7,7 @@ export class AsterError extends Error {
   constructor(message,{code=null,unknown=false,httpStatus=null}={}) { super(message);this.code=code;this.unknown=unknown;this.httpStatus=httpStatus; }
 }
 export class AsterClient {
-  constructor({agent=()=>null,fetcher=fetch,now=Date.now}={}) { this.agent=agent;this.fetcher=fetcher;this.now=now;this.nonce=0n;this.accountWork=null;this.accountCache=null;this.modeCache=null;this.rate={usedWeight:null,retryAt:0}; }
+  constructor({agent=()=>null,fetcher=fetch,now=Date.now}={}) { this.agent=agent;this.fetcher=fetcher;this.dispatcher=fetcher===fetch?new Agent({connections:4,pipelining:1,keepAliveTimeout:60000,keepAliveMaxTimeout:60000}):null;this.now=now;this.nonce=0n;this.accountWork=null;this.accountCache=null;this.modeCache=null;this.rate={usedWeight:null,retryAt:0}; }
   async request(method,path,params={},signed=false) {
     if (!/^\/fapi\/v3\/[a-zA-Z/]+$/.test(path)) throw Error('Unsupported Aster endpoint');
     const query=new URLSearchParams();
@@ -22,7 +23,7 @@ export class AsterClient {
     const reading=method==='GET';
     const url=API+path+(reading&&query.size?'?'+query:'');
     let response;
-    try { response=await this.fetcher(url,{method,headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    try { response=await this.fetcher(url,{method,...(this.dispatcher?{dispatcher:this.dispatcher}:{}),headers:{'Content-Type':'application/x-www-form-urlencoded'},
       ...(!reading?{body:query.toString()}:{}),signal:AbortSignal.timeout(8000)}); }
     catch { throw new AsterError('Aster network request failed',{unknown:!reading}); }
     const weightHeader=response.headers?.get('x-mbx-used-weight-1m')??response.headers?.get('x-mbx-used-weight');const used=weightHeader===null||weightHeader===undefined?NaN:Number(weightHeader);if(Number.isFinite(used))this.rate.usedWeight=used;
@@ -34,6 +35,7 @@ export class AsterClient {
     }
     return data;
   }
+  async close(){await this.dispatcher?.close();}
   public(path,params){return this.request('GET',path,params);}
   private(method,path,params){return this.request(method,path,params,true);}
   async account({fresh=false}={}){

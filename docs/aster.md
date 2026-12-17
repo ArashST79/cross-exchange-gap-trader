@@ -119,3 +119,5 @@ Account polling is coalesced and cached for 4.5 seconds, keeping its original ob
 After stopping the runner, `node scripts/aster-reconcile.mjs` reads the last unresolved entry and its recorded close from the exchange. `--record` appends recovery only when both terminal outcomes match and the account is flat; it sends no orders.
 
 Sizing also reserves margin for an adverse entry-to-mark-price difference, using fresh Aster websocket mark prices. Mark data older than three seconds pauses new entries. This changes the initial calculated quantity; rejected orders are not automatically resubmitted or repeatedly shrunk.
+
+The direct HTTP client keeps up to four connections warm for 60 seconds with pipelining disabled. This avoids repeatedly opening TCP/TLS connections between five-second account checks. It does not retry order submissions. A three-sample public-endpoint probe showed warm requests around 12–20 ms versus 22–23 ms after default idle connection expiry; this is a transport measurement, not a claim about order acknowledgement latency.

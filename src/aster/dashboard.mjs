@@ -103,7 +103,7 @@ export async function createAsterDashboard({port=8798,directory=join(root,'journ
   const bootWork=(async()=>{feeds.setThreshold(await readJumpThreshold(join(directory,jumpThresholdFile)));while(!closing){
     try{await feeds.start();feedsReady=true;feedError=null;refreshAccount();return;}catch(e){feedError=e.message;feeds.stop();await new Promise(r=>setTimeout(r,5000));}}})();
   timer=setInterval(refreshAccount,5000);timer.unref();
-  return {server,feeds,store,bootWork,runnerState,get engine(){return engine},async close(){closing=true;clearInterval(timer);await engine.stop();feeds.stop();await priceWindows.flush();if(server.listening)await new Promise(r=>{server.close(r);server.closeAllConnections()});}};
+  return {server,feeds,store,bootWork,runnerState,get engine(){return engine},async close(){closing=true;clearInterval(timer);await engine.stop();feeds.stop();await priceWindows.flush();await client.close?.();if(server.listening)await new Promise(r=>{server.close(r);server.closeAllConnections()});}};
 }
 export async function runAsterDashboard(){
   process.chdir(root);const port=Number(process.env.ASTER_DASHBOARD_PORT??8798);let app;
