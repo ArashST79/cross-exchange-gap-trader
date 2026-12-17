@@ -75,12 +75,14 @@ export class AsterRunner {
       if(!size){this.state.lastReason='size_below_venue_limits';return;}
       const referencePrice=side==='buy'?q.binance.bid:q.binance.ask,touch=side==='buy'?q.aster.ask:q.aster.bid;
       const decisionGapBps=(side==='buy'?referencePrice/touch-1:touch/referencePrice-1)*10000;
+      const retainedGapBps=(side==='buy'?referencePrice/price-1:price/referencePrice-1)*10000,roundTripFeeBps=prepared.takerFee*20000;
+      if(retainedGapBps<=roundTripFeeBps){this.state.lastReason='entry_edge_below_round_trip_fees';await this.record({event:'entry_skipped',symbol,reason:this.state.lastReason,gapBps:decisionGapBps,retainedGapBps,roundTripFeeBps});return;}
       const hedge=this.state.account.hedge,positionSide=hedge?(side==='buy'?'LONG':'SHORT'):'BOTH';
       const id='aster-'+randomUUID().replaceAll('-','').slice(0,28);
       this.priceWindows?.event({event:'signal',signalId:entry.id,symbol,at:entry.at});
       await this.record({event:'entry_intent',symbol,side,quantity:Number(size.quantity),price,signalId:entry.id,signalAt:entry.at,moveBps:entry.moveBps,
         thresholdBps:entry.thresholdBps,timeInForce:'IOC',orderType:'LIMIT',entryPriceWeight:0.4,marginBudget:this.state.account.availableMargin*0.9,estimatedMargin:size.margin,
-        leverage:prepared.leverage,takerFee:prepared.takerFee,markPrice:q.mark.price,markAgeMs:this.now()-q.mark.at,touch,referencePrice,gapBps:decisionGapBps,signalGapBps:entry.gapBps,asterBookAgeMs:this.now()-q.aster.at,binanceBookAgeMs:this.now()-q.binance.at,newClientOrderId:id,user:this.user});
+        leverage:prepared.leverage,takerFee:prepared.takerFee,markPrice:q.mark.price,markAgeMs:this.now()-q.mark.at,touch,referencePrice,retainedGapBps,roundTripFeeBps,gapBps:decisionGapBps,signalGapBps:entry.gapBps,asterBookAgeMs:this.now()-q.aster.at,binanceBookAgeMs:this.now()-q.binance.at,newClientOrderId:id,user:this.user});
       if(this.draining||!this.healthy()||this.now()-entry.at>500||!this.feeds.quote(symbol).aster||!this.feeds.quote(symbol).binance){await this.record({event:'trade_terminal',reason:'entry_data_stale_before_dispatch'});return;}
       intent=true;
       const dispatch=this.now();

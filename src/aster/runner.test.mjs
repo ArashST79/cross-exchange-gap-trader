@@ -1,7 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';import {tmpdir} from 'node:os';import {join} from 'node:path';
 import {AsterRunner} from './runner.mjs';import {AsterError} from './client.mjs';
-async function fixture(t,{unknown=false,unresolved=false,rejected=false,hedge=false,slowPrepare=false,missingPrice=false,partial=false,unfilled=false}={}){
+async function fixture(t,{unknown=false,unresolved=false,rejected=false,hedge=false,slowPrepare=false,missingPrice=false,partial=false,unfilled=false,negativeEdge=false}={}){
  const directory=await mkdtemp(join(tmpdir(),'aster-runner-'));let now=10000,position=0;const calls=[],accountReads=[],known=new Map();
  const client={async account(options){accountReads.push(options);return{availableMargin:100,canTrade:true,hedge,positions:position?[{positionAmt:String(position)}]:[],openOrders:[]}},
   async prepare(){if(slowPrepare)now+=600;return{leverage:20,maxNotional:100000,takerFee:0.001}},
@@ -12,7 +12,7 @@ async function fixture(t,{unknown=false,unresolved=false,rejected=false,hedge=fa
    position=params.side==='BUY'?Number(amount):0;
    if(unknown&&calls.length===1)throw new AsterError('timeout',{unknown:true});return row;},
   async order(_,id){if(!known.has(id))throw new AsterError('not found',{code:-2013});return known.get(id)},async cancel(){throw Error('unexpected cancel')}};
- const feeds={markets:new Map([['BTCUSDT',{symbol:'BTCUSDT',filters:[{filterType:'PRICE_FILTER',tickSize:'0.01',minPrice:'0.01',maxPrice:'1000000'},{filterType:'LOT_SIZE',stepSize:'0.001',minQty:'0.001',maxQty:'10000'},{filterType:'MIN_NOTIONAL',notional:'5'}]}]]),quote(){return{mark:{price:100,at:now},aster:{bid:100,ask:100},binance:{bid:100,ask:100}}}};
+ const feeds={markets:new Map([['BTCUSDT',{symbol:'BTCUSDT',filters:[{filterType:'PRICE_FILTER',tickSize:'0.01',minPrice:'0.01',maxPrice:'1000000'},{filterType:'LOT_SIZE',stepSize:'0.001',minQty:'0.001',maxQty:'10000'},{filterType:'MIN_NOTIONAL',notional:'5'}]}]]),quote(){return{mark:{price:100,at:now},aster:{bid:100,ask:100},binance:{bid:negativeEdge?99:101,ask:negativeEdge?99:101}}}};
  const runner=new AsterRunner({client,feeds,directory,user:'test-user',now:()=>now,sleep:async ms=>{now+=ms},random:()=>0.5});
  t.after(async()=>{await runner.stop();await rm(directory,{recursive:true,force:true})});
  return{runner,calls,accountReads,entry:()=>({symbol:'BTCUSDT',side:'buy',at:now,id:'signal-1',thresholdBps:100}),advance:ms=>{now+=ms}};
@@ -50,4 +50,8 @@ test('IOC partial fills close only executed quantity and unfilled IOC never crea
 
 test('entry requests preserve an exit reserve when reported exchange weight is high',async t=>{
  const f=await fixture(t);await f.runner.start();f.runner.client.rate={usedWeight:1800,retryAt:0};await f.runner.candidate(f.entry());assert.equal(f.calls.length,0);assert.equal(f.runner.state.lastReason,'rate_budget_reserved_for_exits');
+});
+
+test('IOC entry is skipped when the current retained gap cannot cover both taker fees',async t=>{
+ const f=await fixture(t,{negativeEdge:true});await f.runner.start();await f.runner.candidate(f.entry());assert.equal(f.calls.length,0);assert.equal(f.runner.state.lastReason,'entry_edge_below_round_trip_fees');assert.equal(f.runner.state.status,'live');
 });

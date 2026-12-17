@@ -9,7 +9,7 @@ A normal Chrome window is used only for the account's Pro API setup.
 - Binance USDT perpetual trade prints trigger a 100 bps move within 300 ms, with
   one confirmation, matching the selected WEEX/Bitbase preset.
 - Fresh Aster and Binance top-of-book quotes are required. A positive intervenue
-  gap is recorded but is not an additional entry gate for this preset.
+  gap is rechecked after contract preparation. At the IOC limit, the retained gap must exceed the quoted round-trip taker fees; otherwise the signal is skipped.
 - Entry is a price-capped LIMIT order with IOC time in force. There is one managed position at a time.
 - Quantity uses 90% of available USDT including taker fees, decimal limit-lot
   filters, and 90% of the contract's confirmed notional cap. Requested leverage
