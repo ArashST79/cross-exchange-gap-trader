@@ -1,0 +1,48 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {Wallet,verifyTypedData} from 'ethers';
+import {AsterClient,AsterError,signingDomain,signingTypes} from './client.mjs';
+import {validateAgent} from './agent.mjs';
+import {floorQuantity,ceilQuantity,marketRules,sizeMarket} from './sizing.mjs';
+const key='0x'+'11'.repeat(32),wallet=new Wallet(key),user=new Wallet('0x'+'22'.repeat(32)).address;
+const config=validateAgent({user,privateKey:key});
+test('Aster V3 signs the exact submitted query and allocates distinct microsecond nonces',async()=>{
+ const calls=[];const c=new AsterClient({agent:()=>config,now:()=>1700000000000,fetcher:async(url,options)=>{calls.push({url,options});return Response.json({orderId:1})}});
+ await Promise.all([c.private('POST','/fapi/v3/order',{symbol:'BTCUSDT',side:'BUY',quantity:'0.001',type:'MARKET'}),c.private('POST','/fapi/v3/order',{symbol:'ETHUSDT',side:'SELL',quantity:'0.01',type:'MARKET'})]);
+ const nonces=[];for(const call of calls){const q=new URLSearchParams(call.options.body),sig=q.get('signature');q.delete('signature');
+  assert.equal(verifyTypedData(signingDomain,signingTypes,{msg:q.toString()},sig),wallet.address);assert.equal(q.get('user'),user);assert.equal(q.get('signer'),wallet.address);
+  assert.ok(!call.options.body.includes(key));nonces.push(q.get('nonce'));assert.ok(BigInt(q.get('nonce'))>=1700000000000000n);}
+ assert.equal(new Set(nonces).size,2);
+});
+test('POST timeout and server error preserve an unknown outcome and never replay an order',async()=>{
+ for(const server of [false,true]){let count=0;const c=new AsterClient({agent:()=>config,fetcher:async()=>{count++;if(!server)throw Error('timeout');return Response.json({msg:'unavailable'},{status:503})}});
+ await assert.rejects(c.create({symbol:'BTCUSDT'}),e=>e instanceof AsterError&&e.unknown);assert.equal(count,1);}
+});
+test('registered Agent-only authentication omits an unavailable main address',async()=>{
+ const only=validateAgent({signer:wallet.address,privateKey:key});let sent;
+ const c=new AsterClient({agent:()=>only,fetcher:async(url)=>{sent=new URL(url);return Response.json({})}});
+ await c.private('GET','/fapi/v3/account');assert.equal(sent.searchParams.has('user'),false);assert.equal(sent.searchParams.get('signer'),wallet.address);
+ const q=new URLSearchParams(sent.searchParams),signature=q.get('signature');q.delete('signature');
+ assert.equal(verifyTypedData(signingDomain,signingTypes,{msg:q.toString()},signature),wallet.address);
+});
+test('account status uses available USDT and actual positions, not wallet balance or order status',async()=>{
+ const c=new AsterClient();c.private=async(_,path)=>path.endsWith('/account')?{canTrade:true,assets:[{asset:'USDT',availableBalance:'12',walletBalance:'1000'}],positions:[{symbol:'BTCUSDT',positionAmt:'0.002'},{symbol:'ETHUSDT',positionAmt:'0'}]}:path.endsWith('/openOrders')?[]:{dualSidePosition:false};
+ const a=await c.account();assert.equal(a.availableMargin,12);assert.equal(a.walletBalance,1000);assert.equal(a.positions.length,1);assert.equal(a.openOrders.length,0);
+ c.private=async()=>({});await assert.rejects(c.account(),/Incomplete/);
+});
+test('contract preparation waits for the venue-capped leverage acknowledgement',async()=>{
+ const c=new AsterClient(),calls=[];c.private=async(method,path,params)=>{calls.push({method,path,params});if(path.endsWith('/leverageBrackets'))return[{symbol:'BTCUSDT',brackets:[{initialLeverage:25}]}];if(path.endsWith('/commissionRate'))return{takerCommissionRate:'0.0004'};return{leverage:25,maxNotionalValue:'100000'}};
+ const result=await c.prepare('BTCUSDT',50);assert.equal(result.leverage,25);assert.equal(calls.at(-1).params.leverage,25);assert.equal(result.takerFee,0.0004);
+});
+test('configuration rejects the main wallet key and never includes secrets in validation errors',()=>{
+ assert.throws(()=>validateAgent({user:wallet.address,privateKey:key}),/dedicated/);
+ try{validateAgent({user,privateKey:'SECRET_INVALID_VALUE'})}catch(e){assert.ok(!e.message.includes('SECRET_INVALID_VALUE'))}
+ assert.throws(()=>validateAgent({user,privateKey:key,signer:user}),/does not match/);
+});
+test('market sizing floors decimal steps and includes taker fees and venue caps',()=>{
+ assert.equal(floorQuantity(0.3,'0.1'),'0.3');assert.equal(floorQuantity('0.00129','0.0001'),'0.0012');
+ assert.equal(ceilQuantity(0.3,'0.1'),'0.3');assert.equal(ceilQuantity('0.00121','0.0001'),'0.0013');
+ const rules={step:'0.001',minQty:0.001,maxQty:1000,minNotional:5},prepared={leverage:10,maxNotional:10000,takerFee:0.001};
+ const r=sizeMarket({balance:100,price:100,rules,prepared});assert.ok(Number(r.quantity)*100*(1/10+0.001)<=90);
+ assert.equal(sizeMarket({balance:0.01,price:100,rules,prepared}),null);
+ const filters=marketRules({symbol:'BTCUSDT',filters:[{filterType:'MARKET_LOT_SIZE',stepSize:'0',minQty:'0',maxQty:'0'},{filterType:'LOT_SIZE',stepSize:'0.001',minQty:'0.001',maxQty:'100'},{filterType:'MIN_NOTIONAL',notional:'5'}]});assert.equal(filters.step,'0.001');
+});

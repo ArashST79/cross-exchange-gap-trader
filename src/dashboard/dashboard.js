@@ -37,7 +37,7 @@ function priceTable(data,order) {
   const markers=[{at:data.anchor,label:order.attemptNumber>1?'Retry entry decision.':'Bot detected the signal.',marker:'signal'}];
   if(order.triggerMode==='lbank_cycle'&&Number.isFinite(order.measurementStartAt)&&order.measurementStartAt>=data.start)markers.push({at:order.measurementStartAt,label:'LBank cycle starts · Binance baseline '+order.baselinePrice,marker:'baseline'});
   for(const event of order.timeline??[]){if(event.at<data.start||event.at>data.end||event.precision==='venue second')continue;
-    if(/^(Entry order dispatched|Order submission recorded|(?:LBank|Bitbase) acknowledged|Bot confirmed the entry fill)/.test(event.label))markers.push({at:event.at,label:event.label,marker:eventTone(event.label)[0]});}
+    if(/^(Entry order dispatched|Order submission recorded|(?:LBank|Bitbase|Aster) acknowledged|Bot confirmed the entry fill)/.test(event.label))markers.push({at:event.at,label:event.label,marker:eventTone(event.label)[0]});}
   let index=0,binance=null,lbank=null;
   const venue = order.venue ?? 'LBank';
   for(const marker of markers.sort((a,b)=>a.at-b.at)){while(index<records.length&&records[index].receiptMs<=marker.at){const r=records[index++];if(r.venue==='binance')binance=r;if(r.venue===venue.toLowerCase())lbank=r;}samples.push({...marker,binance,lbank});}
@@ -80,8 +80,10 @@ function distributedPrices(data) {
 
 const $ = id => document.getElementById(id);
 const managedVenue = document.body.dataset.tradingVenue ?? 'LBank';
-const isBitbase = managedVenue === 'Bitbase';
-const runnerEndpoint = isBitbase ? '/api/bitbase-runner' : '/api/lbank-runner';
+const isAster = managedVenue === 'Aster';
+const isBitbase = managedVenue === 'Bitbase' || isAster;
+const actionHeader = isAster ? 'X-Aster-Action' : isBitbase ? 'X-Bitbase-Action' : 'X-LBank-Action';
+const runnerEndpoint = isAster ? '/api/aster-runner' : isBitbase ? '/api/bitbase-runner' : '/api/lbank-runner';
 const count = new Intl.NumberFormat('en-US');
 const time = new Intl.DateTimeFormat('en-GB', {
   month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'UTC',
@@ -627,6 +629,7 @@ function render() {
   status(latest);
   renderLbankSchedule(snapshot.schedule, sessions.some(session => session.venue === managedVenue && session.mode === 'live'));
   if (isBitbase) {
+    $('scheduledPanel').hidden = true;
     $('deferMajor').hidden = true;
     $('majorSettings').hidden = true;
     $('majorSettings').style.display = 'none';
@@ -650,7 +653,7 @@ function render() {
   }
   const window = $('filterTime').value;
   const strategy = $('filterStrategy');
-  const hasScheduled = Boolean(latest?.schedule || snapshot.attempts.some(row => row.strategy === 'scheduled'));
+  const hasScheduled = Boolean(latest?.schedule || snapshot.attempts.some(row => ['scheduled','micro'].includes(row.strategy)));
   $('strategyFilter').hidden = !hasScheduled;
   if (!hasScheduled) strategy.value = 'all';
   renderSchedule(latest?.schedule);
@@ -700,7 +703,8 @@ function render() {
   if (latest?.signalMode === 'confirmed_binance_jump') {
     const count = latest.signalConfirmations ?? 3;
     set('strategy', 'Binance move ≥' + (currentLbankGap ?? latest.signalThresholdBps ?? 80) +
-      ' bps · ' + (count === 1 ? 'First qualifying trade' : count + ' qualifying trades') + ' · Gap ≥30 bps');
+      ' bps · ' + (count === 1 ? 'First qualifying trade' : count + ' qualifying trades') +
+      (latest.marketEntry ? ' · Market entry · 1–2 sec exit' : ' · Gap ≥30 bps'));
   }
   distribution('closeReasons', attempts.filter(closedPosition), row => reason(row.closeReason ?? 'reason_unavailable'));
   distribution('orderOutcomes', attempts, row => row.opened && !closedPosition(row) ? 'Position opened' : reason(row.status));
@@ -854,7 +858,7 @@ async function refreshLbankRunner() {
     set('lbankEntryPriceCurrent', Number.isInteger(entryPriceWeight)
       ? 'Current: ' + (100 - entryPriceWeight) + '% ' + managedVenue + ' / ' + entryPriceWeight + '% Binance' : '');
     entryPriceInput.disabled = $('applyLbankEntryPrice').disabled =
-      lbankStartPending || !(state.canStart || state.canChangeControls);
+      lbankStartPending || state.canSetEntryPriceWeight === false || !(state.canStart || state.canChangeControls);
     const gapInput = $('lbankGap');
     if (!gapInput.value && Number.isFinite(currentLbankGap)) gapInput.value = currentLbankGap;
     set('lbankGapCurrent', Number.isFinite(currentLbankGap) ? 'Current: ' + currentLbankGap + ' bps' : '');
@@ -934,7 +938,7 @@ async function sendLbankAction(action, threshold) {
   $('lbankEntryPriceWeight').disabled = $('applyLbankEntryPrice').disabled = true;
   lbankRunnerStatus.textContent = 'Sending request…';
   try {
-    const headers = { [isBitbase ? 'X-Bitbase-Action' : 'X-LBank-Action']: action };
+    const headers = { [actionHeader]: action };
     if (action === 'set-major') {
       headers['X-LBank-Major-Count'] = String(threshold);
     } else if (action === 'set-entry-price-weight') {
@@ -978,7 +982,7 @@ startLbankButton.addEventListener('click', () => {
   lbankStartConfirmed = true;
   startLbankButton.textContent = 'Confirm live start';
   cancelLbankStart.hidden = false;
-  lbankRunnerStatus.textContent = isBitbase ? 'This can change leverage and place real Bitbase futures orders using up to 90% of available margin.' :
+  lbankRunnerStatus.textContent = isBitbase ? 'This can change leverage and place real ' + managedVenue + ' futures orders using up to 90% of available margin.' :
     'This can place real futures orders using the signed-in account’s existing contract leverage.';
 });
 stopLbankButton.addEventListener('click', () => void sendLbankAction('stop-live'));
@@ -1067,7 +1071,7 @@ async function saveDailyHours(buildSchedule) {
   $('dailyHoursMessage').textContent = 'Saving schedule…';
   try {
     const response = await fetch(runnerEndpoint, { method: 'POST',
-      headers: { 'Content-Type': 'application/json', [isBitbase ? 'X-Bitbase-Action' : 'X-LBank-Action']: 'set-entry-schedule' },
+      headers: { 'Content-Type': 'application/json', [actionHeader]: 'set-entry-schedule' },
       body: JSON.stringify(buildSchedule()),
     });
     const result = await response.json();

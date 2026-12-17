@@ -1,0 +1,9 @@
+.aster-account summary{cursor:pointer;font-weight:600;display:flex;gap:12px;flex-wrap:wrap;align-items:center;list-style:revert}
+.aster-account summary span{font-weight:400;overflow-wrap:anywhere}
+.aster-account p{line-height:1.6;overflow-wrap:anywhere;margin:14px 0}
+.aster-account a{color:#a6efce}
+.aster-agent-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;align-items:end}
+.aster-agent-form label{display:grid;gap:7px;color:#b8c7c1;font-size:13px}
+.aster-agent-form input{width:100%;min-width:0;box-sizing:border-box;padding:10px 12px;border:1px solid #354a42;border-radius:8px;background:#10251e;color:#e9f5ee;font:inherit}
+.aster-agent-form button{min-height:39px}
+@media(max-width:600px){.aster-agent-form{grid-template-columns:minmax(0,1fr)}}

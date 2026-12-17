@@ -28,6 +28,13 @@ Kharaki monitors gaps around the clock and sends IOC entries. It uses fixed **20
 
 Locks have no automatic expiry. The runner stores them per account in `pair-loss-locks-<account-hash>.json` under the local LBank runtime directory (normally `journals/lbank-cycle/`). They survive restarts on the same installation. A fresh installation starts with no pair history.
 
+## Aster
+
+Aster uses the same execution dashboard with the Binance 100 bps jump, market entry,
+and 1–2 second timed close preset. See [Aster setup and execution rules](docs/aster.md).
+Open `START-ASTER-WINDOWS.bat` for the dashboard; connect a dedicated Pro API Agent
+locally before enabling live trading.
+
 ## Quick start on Windows
 
 If you are moving an LBank account to another server, first [identify its trading engine and check runner compatibility](docs/lbank-engines.md).

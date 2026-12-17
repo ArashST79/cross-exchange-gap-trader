@@ -1,0 +1,26 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {once} from 'node:events';
+import {createServer} from 'node:net';import {mkdtemp,rm,readFile} from 'node:fs/promises';import{join}from'node:path';import{tmpdir}from'node:os';
+import{createAsterDashboard}from'./dashboard.mjs';import{Wallet}from'ethers';
+test('Aster serves the shared dashboard, keeps Agent secrets local, and blocks cross-origin controls',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'aster-dashboard-'));const listener=createServer();listener.listen(0,'127.0.0.1');await once(listener,'listening');const port=listener.address().port;await new Promise(r=>listener.close(r));
+ const state={thresholdBps:100,symbols:['BTCUSDT'],pairs:1,lastTradeAt:Date.now(),lastAsterBookAt:Date.now()};
+ const feeds={state,markets:new Map(),async start(){},stop(){},setThreshold(n){state.thresholdBps=n}};
+ const client={async account(){return{availableMargin:50,positions:[],openOrders:[],canTrade:true,hedge:false}}};
+ const app=await createAsterDashboard({port,directory:join(dir,'journals'),agentPath:join(dir,'runtime/agent.json'),client,feedsFactory:()=>feeds});
+ t.after(async()=>{await app.close();await rm(dir,{recursive:true,force:true})});await app.bootWork;
+ app.server.listen(port,'127.0.0.1');await once(app.server,'listening');const origin='http://127.0.0.1:'+port;
+ const request=(path,body,headers={})=>fetch(origin+path,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',...headers},...(body?{body:JSON.stringify(body)}:{})});
+ const html=await(await fetch(origin)).text();assert.ok(html.includes('data-trading-venue="Aster"'));assert.ok(html.includes('asterAgentForm'));
+ for(const[url,file]of[['/style.css','dashboard.css'],['/app.js','dashboard.js']])assert.equal(await(await fetch(origin+url)).text(),await readFile(new URL('../dashboard/'+file,import.meta.url),'utf8'));
+ let s=await(await fetch(origin+'/api/aster-runner')).json();assert.equal(s.canStart,false);
+ const key='0x'+'11'.repeat(32),user=new Wallet('0x'+'22'.repeat(32)).address;
+ assert.equal((await request('/api/aster-setup',{user,privateKey:key},{Origin:'https://other.invalid'})).status,403);
+ assert.equal((await request('/api/aster-setup',{user,privateKey:key})).status,200);
+ await new Promise(r=>setTimeout(r,25));const setup=await(await fetch(origin+'/api/aster-setup')).text();assert.ok(!setup.includes(key));assert.ok(setup.includes('configured'));
+ s=await(await fetch(origin+'/api/aster-runner')).json();assert.equal(s.canStart,true);assert.equal(s.canSetEntryPriceWeight,false);
+ assert.equal((await request('/api/aster-runner',null,{'X-Aster-Action':'set-gap','X-LBank-Gap-Bps':'125'})).status,200);assert.equal(state.thresholdBps,125);
+ assert.equal((await request('/api/aster-runner',null,{'X-Aster-Action':'start-live'})).status,200);
+ assert.equal((await request('/api/aster-setup',{user,privateKey:key})).status,409);
+ assert.equal((await request('/api/aster-runner',null,{'X-Aster-Action':'stop-live'})).status,200);
+ const snapshot=await(await fetch(origin+'/api/snapshot')).json();assert.equal(snapshot.sessions[0].venue,'Aster');assert.equal(snapshot.sessions[0].marginBalance.usdt,50);
+});

@@ -23,9 +23,12 @@
     "rc:forensics": "node scripts/rc-forensics.mjs",
     "rc:watch": "node scripts/rc-auto-watch.mjs",
     "research:status": "node scripts/research-storage.mjs status",
-    "research:probe": "node scripts/research-storage.mjs probe"
+    "research:probe": "node scripts/research-storage.mjs probe",
+    "dashboard:aster": "node src/aster/dashboard.mjs",
+    "aster:check": "node scripts/aster-check.mjs"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1182.0"
+    "@aws-sdk/client-s3": "^3.1182.0",
+    "ethers": "^6.17.0"
   }
 }

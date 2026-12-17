@@ -1,0 +1,17 @@
+function fraction(value){const text=String(value);if(!/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?$/i.test(text))throw Error('Invalid quantity');
+  const [m,e='0']=text.toLowerCase().split('e'),[a,b='']=m.split('.');const scale=b.length-Number(e);
+  return scale>=0?[BigInt((a||'0')+b),10n**BigInt(scale)]:[BigInt((a||'0')+b)*10n**BigInt(-scale),1n];}
+export function floorQuantity(value,step){const[v,vd]=fraction(value),[s,sd]=fraction(step);if(s<=0n)throw Error('Invalid step');const units=v*sd/(vd*s),n=units*s;
+  const decimals=sd.toString().length-1,text=n.toString().padStart(decimals+1,'0');return decimals?text.slice(0,-decimals)+'.'+text.slice(-decimals):text;}
+export function ceilQuantity(value,step){const[v,vd]=fraction(value),[s,sd]=fraction(step);if(s<=0n)throw Error('Invalid step');const denominator=vd*s,units=(v*sd+denominator-1n)/denominator,n=units*s;
+  const decimals=sd.toString().length-1,text=n.toString().padStart(decimals+1,'0');return decimals?text.slice(0,-decimals)+'.'+text.slice(-decimals):text;}
+export function marketRules(symbol){const f=Object.fromEntries(symbol.filters.map(r=>[r.filterType,r]));const lot=Number(f.MARKET_LOT_SIZE?.stepSize)>0?f.MARKET_LOT_SIZE:f.LOT_SIZE;
+  if(!lot||!(Number(lot.stepSize)>0)||!(Number(lot.minQty)>0)||!(Number(lot.maxQty)>0))throw Error('Aster market lot filters unavailable');
+  return {symbol:symbol.symbol,step:lot.stepSize,minQty:Number(lot.minQty),maxQty:Number(lot.maxQty),minNotional:Number(f.MIN_NOTIONAL?.notional??f.NOTIONAL?.minNotional??0)};}
+export function sizeMarket({balance,price,rules,prepared}){
+  if(![balance,price,prepared.leverage,prepared.maxNotional].every(n=>Number.isFinite(n)&&n>0)||!Number.isFinite(prepared.takerFee)||prepared.takerFee<0)return null;
+  const notional=Math.min(balance*0.9/(1/prepared.leverage+prepared.takerFee),prepared.maxNotional*0.9);
+  const quantity=floorQuantity(Math.min(notional/price,rules.maxQty),rules.step),q=Number(quantity);
+  if(!(q>=rules.minQty)||q*price<rules.minNotional||q*price/prepared.leverage+q*price*prepared.takerFee>balance*0.9+1e-9)return null;
+  return {quantity,notional:q*price,margin:q*price/prepared.leverage};
+}
