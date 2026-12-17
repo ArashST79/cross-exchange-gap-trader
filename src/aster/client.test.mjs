@@ -65,3 +65,9 @@ test('margin sizing reserves adverse mark-price loss for both long and short ent
  const rules={step:'0.001',minQty:0.001,maxQty:1000,minNotional:5},prepared={leverage:5,maxNotional:10000,takerFee:0.0004};
  for(const [side,price,markPrice]of[['buy',110,100],['sell',90,100]]){const result=sizeMarket({balance:15,price,markPrice,side,rules,prepared});const cost=Number(result.quantity)*(Math.max(price,markPrice)/5+price*.0004+10);assert.ok(cost<=13.5);assert.ok(result.margin<=13.5);}
 });
+
+test('a replacement Agent cannot inherit an in-flight previous account balance or mode',async()=>{
+ let owner={signer:'old'},release;const gate=new Promise(r=>release=r);const c=new AsterClient({agent:()=>owner});let first=true;
+ c.private=async(_,path)=>{const captured=owner.signer;if(path.endsWith('/account')){if(first){first=false;await gate;}return{canTrade:true,assets:[{asset:'USDT',availableBalance:captured==='old'?'12':'99',walletBalance:'100'}],positions:[]};}if(path.endsWith('/openOrders'))return[];return{dualSidePosition:captured==='new'};};
+ const old=c.account();owner={signer:'new'};const next=c.account();release();assert.equal((await old).accountUid,'old');const a=await next;assert.equal(a.accountUid,'new');assert.equal(a.availableMargin,99);assert.equal(a.hedge,true);
+});

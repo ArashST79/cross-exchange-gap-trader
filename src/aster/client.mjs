@@ -41,20 +41,22 @@ export class AsterClient {
   async account({fresh=false}={}){
     const owner=this.agent();const key=String(owner?.signer??'')+':'+String(owner?.user??'');
     if(this.accountOwner!==key){this.accountOwner=key;this.accountCache=null;this.modeCache=null;}
-    if(this.accountWork){const data=await this.accountWork;if(!fresh)return data;}
-    if(!fresh&&this.accountCache&&this.now()-this.accountCache.observedAt<4500)return this.accountCache;
+    const expectedUid=owner?.user??owner?.signer;
+    if(this.accountWork){const data=await this.accountWork;if(!fresh&&data.accountUid===expectedUid)return data;}
+    if(!fresh&&this.accountCache?.accountUid===expectedUid&&this.accountCache&&this.now()-this.accountCache.observedAt<4500)return this.accountCache;
     if(this.now()<this.rate.retryAt)throw new AsterError('Aster rate-limit cooldown; new entries paused',{code:-1003});
-    this.accountWork=this.readAccount();try{this.accountCache=await this.accountWork;return this.accountCache;}finally{this.accountWork=null;}
+    const work=this.readAccount(owner);this.accountWork=work;try{const data=await work;if(this.accountOwner===key)this.accountCache=data;return data;}finally{if(this.accountWork===work)this.accountWork=null;}
   }
-  async readAccount(){
-    const [account,orders,mode]=await Promise.all([this.private('GET','/fapi/v3/account'),this.private('GET','/fapi/v3/openOrders'),this.modeCache&&this.now()-this.modeCache.at<60000?Promise.resolve(this.modeCache.value):this.private('GET','/fapi/v3/positionSide/dual').then(value=>{this.modeCache={value,at:this.now()};return value;})]);
+  async readAccount(owner){
+    const ownerKey=String(owner?.signer??'')+':'+String(owner?.user??'');
+    const [account,orders,mode]=await Promise.all([this.private('GET','/fapi/v3/account'),this.private('GET','/fapi/v3/openOrders'),this.modeCache?.ownerKey===ownerKey&&this.now()-this.modeCache.at<60000?Promise.resolve(this.modeCache.value):this.private('GET','/fapi/v3/positionSide/dual').then(value=>{this.modeCache={value,at:this.now(),ownerKey};return value;})]);
     if(!Array.isArray(account.assets)||!Array.isArray(account.positions)||!Array.isArray(orders)||typeof mode.dualSidePosition!=='boolean')throw Error('Incomplete Aster account response');
     const asset=account.assets.find(a=>a.asset==='USDT'),available=Number(asset?.availableBalance);
     if(!Number.isFinite(available)||available<0)throw Error('Aster available USDT balance is unavailable');
     const positions=account.positions.filter(p=>Number(p.positionAmt)!==0);
     if(positions.some(p=>!Number.isFinite(Number(p.positionAmt))))throw Error('Invalid Aster positions');
     return {availableMargin:available,walletBalance:Number(asset.walletBalance),positions,openOrders:orders,hedge:mode.dualSidePosition,
-      canTrade:account.canTrade===true,observedAt:this.now(),accountUid:this.agent()?.user??this.agent()?.signer};
+      canTrade:account.canTrade===true,observedAt:this.now(),accountUid:owner?.user??owner?.signer};
   }
   async prepare(symbol,desired=50){
     const [data,fee]=await Promise.all([this.private('GET','/fapi/v3/leverageBrackets',{symbol}),this.private('GET','/fapi/v3/commissionRate',{symbol})]);
