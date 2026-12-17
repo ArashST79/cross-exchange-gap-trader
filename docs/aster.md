@@ -10,15 +10,15 @@ A normal Chrome window is used only for the account's Pro API setup.
   one confirmation, matching the selected WEEX/Bitbase preset.
 - Fresh Aster and Binance top-of-book quotes are required. A positive intervenue
   gap is recorded but is not an additional entry gate for this preset.
-- Entry is a market order. There is one managed position at a time.
-- Quantity uses 90% of available USDT including taker fees, decimal market-lot
+- Entry is a price-capped LIMIT order with IOC time in force. There is one managed position at a time.
+- Quantity uses 90% of available USDT including taker fees, decimal limit-lot
   filters, and 90% of the contract's confirmed notional cap. Requested leverage
   is up to 50x, capped by venue tiers and confirmed before sizing.
 - A contract prepared too late for a fresh signal waits for the next signal.
 - After the entry fill is verified, a randomly selected 1–2 second deadline
   triggers a market close. One-way closes use reduce-only; hedge closes specify
   the matching position side. The account must then verify flat.
-- Stale account data blocks new entries. A market request with an unknown outcome
+- Stale account data blocks new entries. An order request with an unknown outcome
   is queried by its unique client order ID, never blindly resubmitted. An
   unresolved trade halts the runner and prevents a blind restart.
 
@@ -65,7 +65,7 @@ places an order, changes leverage, or creates an API Agent.
 - Price windows: `journals/aster/price-windows/`. These are bounded samples of
   locally received prices around attempts, with exchange timestamps retained.
 - Controls: Start, Stop, Restart live, Restart project, and live Binance jump
-  threshold. Limit-price weighting is disabled for market entries. LBank-only
+  threshold. IOC price weighting is fixed at 40% toward Binance. LBank-only
   experimental schedules and Fee Mode are not Aster controls.
 - This integration currently records locally. R2 upload is not configured by
   merely connecting an Aster Agent.
@@ -109,3 +109,11 @@ entry fill, sends the matching market close, and verifies no remaining positions
 or open orders. Unknown outcomes are never blindly replayed. The shared journal
 labels these orders **Micro test**, separately from Binance-jump strategy entries.
 The verification report is local at `runtime/aster-micro-verification.json`.
+
+## IOC entries and request budget
+
+Strategy entries use LIMIT + IOC with the price 40% from the fresh Aster touch toward the Binance opposite touch. Buy limits round down and sell limits round up to the exchange tick. Unfilled quantity cancels; partial fills close only the actual executed quantity after the existing 1–2 second hold. Exits remain reduce-only market orders in one-way mode, or matching position-side market orders in hedge mode.
+
+Account polling is coalesced and cached for 4.5 seconds, keeping its original observation time. Position mode is cached for 60 seconds. Startup and post-trade flat checks force a new account read. New entries pause at reported weight 1800 to reserve room for closes, and HTTP 429/418 causes an account polling cooldown. Unknown order results are queried by their client ID and never blindly replayed.
+
+After stopping the runner, `node scripts/aster-reconcile.mjs` reads the last unresolved entry and its recorded close from the exchange. `--record` appends recovery only when both terminal outcomes match and the account is flat; it sends no orders.

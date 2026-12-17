@@ -10,7 +10,7 @@ export async function microAster({execute=false}={}){
  try{
   const history=await readJournal(join(directory,'live-orders.jsonl'));
   if(history.truncatedTail||history.events.findLast(r=>['entry_intent','trade_terminal'].includes(r.event))?.event==='entry_intent')throw Error('Resolve the prior order before another micro test');
-  const before=await client.account();if(!before.canTrade||before.positions.length||before.openOrders.length)throw Error('Micro test requires a verified flat trading account');
+  const before=await client.account({fresh:true});if(!before.canTrade||before.positions.length||before.openOrders.length)throw Error('Micro test requires a verified flat trading account');
   const meta=await client.public('/fapi/v3/exchangeInfo');let plan;
   for(const symbol of ['ETHUSDT','BNBUSDT','ASTERUSDT']){
    const row=meta.symbols.find(r=>r.symbol===symbol&&r.status==='TRADING');if(!row)continue;
@@ -32,11 +32,11 @@ export async function microAster({execute=false}={}){
   const ackMs=Date.now()-sentAt;await journal.append({event:'entry_ack',orderId:String(response.orderId??''),latencyMs:ackMs,dispatchAt:sentAt});
   const fill=await executor.settled(plan.symbol,id,response),quantity=Number(fill.executedQty);
   await journal.append({event:'entry_terminal',orderId:String(fill.orderId??''),filled:quantity,fillPrice:Number(fill.avgPrice)>0?Number(fill.avgPrice):null,state:fill.status});
-  if(!(quantity>0)){const a=await client.account();if(a.positions.length||a.openOrders.length)throw Error('Unfilled micro did not verify flat');await journal.append({event:'trade_terminal',reason:'entry_unfilled'});completed=true;throw Error('Micro entry did not fill');}
+  if(!(quantity>0)){const a=await client.account({fresh:true});if(a.positions.length||a.openOrders.length)throw Error('Unfilled micro did not verify flat');await journal.append({event:'trade_terminal',reason:'entry_unfilled'});completed=true;throw Error('Micro entry did not fill');}
   const closeId='micro-'+randomUUID().replaceAll('-','').slice(0,28);
   await journal.append({event:'close_intent',symbol:plan.symbol,quantity,reason:'micro_test_close',newClientOrderId:closeId});
   const closeResponse=await executor.send({symbol:plan.symbol,side:'SELL',positionSide,type:'MARKET',quantity:String(fill.executedQty),...(!before.hedge?{reduceOnly:true}:{}),newClientOrderId:closeId});
-  const close=await executor.settled(plan.symbol,closeId,closeResponse);const after=await client.account();
+  const close=await executor.settled(plan.symbol,closeId,closeResponse);const after=await client.account({fresh:true});
   if(Number(close.executedQty)!==quantity||after.positions.length||after.openOrders.length)throw Error('Micro close has not verified flat');
   await journal.append({event:'trade_terminal',orderId:String(fill.orderId??''),reason:'micro_test_close',exitPrice:Number(close.avgPrice)});completed=true;
   report={success:true,symbol:plan.symbol,quantity,leverage:prepared.leverage,entryPrice:Number(fill.avgPrice),closePrice:Number(close.avgPrice),

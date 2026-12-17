@@ -704,7 +704,7 @@ function render() {
     const count = latest.signalConfirmations ?? 3;
     set('strategy', 'Binance move ≥' + (currentLbankGap ?? latest.signalThresholdBps ?? 80) +
       ' bps · ' + (count === 1 ? 'First qualifying trade' : count + ' qualifying trades') +
-      (latest.marketEntry ? ' · Market entry · 1–2 sec exit' : ' · Gap ≥30 bps'));
+      (latest.iocEntry ? ' · IOC limit entry · 1–2 sec exit' : latest.marketEntry ? ' · Market entry · 1–2 sec exit' : ' · Gap ≥30 bps'));
   }
   distribution('closeReasons', attempts.filter(closedPosition), row => reason(row.closeReason ?? 'reason_unavailable'));
   distribution('orderOutcomes', attempts, row => row.opened && !closedPosition(row) ? 'Position opened' : reason(row.status));

@@ -2,7 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {Wallet,verifyTypedData} from 'ethers';
 import {AsterClient,AsterError,signingDomain,signingTypes} from './client.mjs';
 import {validateAgent} from './agent.mjs';
-import {floorQuantity,ceilQuantity,marketRules,sizeMarket} from './sizing.mjs';
+import {floorQuantity,ceilQuantity,marketRules,sizeMarket,iocPrice,limitRules} from './sizing.mjs';
 const key='0x'+'11'.repeat(32),wallet=new Wallet(key),user=new Wallet('0x'+'22'.repeat(32)).address;
 const config=validateAgent({user,privateKey:key});
 test('Aster V3 signs the exact submitted query and allocates distinct microsecond nonces',async()=>{
@@ -27,7 +27,7 @@ test('registered Agent-only authentication omits an unavailable main address',as
 test('account status uses available USDT and actual positions, not wallet balance or order status',async()=>{
  const c=new AsterClient();c.private=async(_,path)=>path.endsWith('/account')?{canTrade:true,assets:[{asset:'USDT',availableBalance:'12',walletBalance:'1000'}],positions:[{symbol:'BTCUSDT',positionAmt:'0.002'},{symbol:'ETHUSDT',positionAmt:'0'}]}:path.endsWith('/openOrders')?[]:{dualSidePosition:false};
  const a=await c.account();assert.equal(a.availableMargin,12);assert.equal(a.walletBalance,1000);assert.equal(a.positions.length,1);assert.equal(a.openOrders.length,0);
- c.private=async()=>({});await assert.rejects(c.account(),/Incomplete/);
+ c.private=async()=>({});await assert.rejects(c.account({fresh:true}),/Incomplete/);
 });
 test('contract preparation waits for the venue-capped leverage acknowledgement',async()=>{
  const c=new AsterClient(),calls=[];c.private=async(method,path,params)=>{calls.push({method,path,params});if(path.endsWith('/leverageBrackets'))return[{symbol:'BTCUSDT',brackets:[{initialLeverage:25}]}];if(path.endsWith('/commissionRate'))return{takerCommissionRate:'0.0004'};return{leverage:25,maxNotionalValue:'100000'}};
@@ -45,4 +45,18 @@ test('market sizing floors decimal steps and includes taker fees and venue caps'
  const r=sizeMarket({balance:100,price:100,rules,prepared});assert.ok(Number(r.quantity)*100*(1/10+0.001)<=90);
  assert.equal(sizeMarket({balance:0.01,price:100,rules,prepared}),null);
  const filters=marketRules({symbol:'BTCUSDT',filters:[{filterType:'MARKET_LOT_SIZE',stepSize:'0',minQty:'0',maxQty:'0'},{filterType:'LOT_SIZE',stepSize:'0.001',minQty:'0.001',maxQty:'100'},{filterType:'MIN_NOTIONAL',notional:'5'}]});assert.equal(filters.step,'0.001');
+});
+
+test('account polling coalesces and caches without making old observations fresh; mode is cached',async()=>{
+ let now=10000;const calls=[];const c=new AsterClient({now:()=>now});c.private=async(_,path)=>{calls.push(path);return path.endsWith('/account')?{canTrade:true,assets:[{asset:'USDT',availableBalance:'12',walletBalance:'12'}],positions:[]}:path.endsWith('/openOrders')?[]:{dualSidePosition:false};};
+ const [a,b]=await Promise.all([c.account(),c.account()]);assert.equal(calls.length,3);assert.equal(a,b);now+=1000;assert.equal((await c.account()).observedAt,10000);assert.equal(calls.length,3);await c.account({fresh:true});assert.equal(calls.length,5);assert.equal(c.accountCache.observedAt,11000);
+});
+test('IOC price uses conservative tick rounding and limit quantity filters',()=>{
+ const symbol={symbol:'BTCUSDT',filters:[{filterType:'PRICE_FILTER',tickSize:'0.1',minPrice:'0.1',maxPrice:'10000'},{filterType:'LOT_SIZE',stepSize:'0.01',minQty:'0.01',maxQty:'10'},{filterType:'MARKET_LOT_SIZE',stepSize:'1',minQty:'1',maxQty:'10'}]};
+ assert.equal(iocPrice(symbol,'buy',{aster:{ask:100},binance:{bid:101.1}}),'100.4');assert.equal(iocPrice(symbol,'sell',{aster:{bid:100},binance:{ask:98.9}}),'99.6');assert.equal(limitRules(symbol).step,'0.01');
+});
+
+test('rate-limit headers pause account polling without replaying the rejected request',async()=>{
+ let calls=0;const c=new AsterClient({now:()=>10000,fetcher:async()=>{calls++;return Response.json({code:-1003,msg:'rate limit'},{status:429,headers:{'retry-after':'120','x-mbx-used-weight-1m':'2400'}});}});
+ await assert.rejects(c.public('/fapi/v3/time'));assert.equal(c.rate.usedWeight,2400);assert.equal(c.rate.retryAt,130000);await assert.rejects(c.account(),/cooldown/);assert.equal(calls,1);
 });

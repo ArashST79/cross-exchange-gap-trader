@@ -31,7 +31,7 @@ export async function createAsterDashboard({port=8798,directory=join(root,'journ
     .replace('<title>Cross-Exchange Execution Monitor</title>','<title>Aster Execution Monitor</title>')
     .replace('id="experimentPanel"','id="experimentPanel" hidden')
     .replace('<option value="scheduled">Scheduled</option>','<option value="scheduled">Scheduled</option><option value="micro">Micro test</option>')
-    .replace('0% targets Aster. 100% targets Binance, subject to the retained gap and tick size.','Aster uses market entries; limit-price weighting is not applicable.')
+    .replace('0% targets Aster. 100% targets Binance, subject to the retained gap and tick size.','IOC entry prices use 40% of the distance from Aster to Binance. Timed exits use market orders.')
     .replace('<div class="toolbar">',setup+'<div class="toolbar">')
     .replace('</head>','<link rel="stylesheet" href="/aster.css"><script src="/aster-setup.js" type="module"></script></head>');
   const assets=new Map(await Promise.all([
@@ -47,10 +47,10 @@ export async function createAsterDashboard({port=8798,directory=join(root,'journ
       canStart:!!(store.value&&feedsReady&&!restarting&&live==='off'&&healthy&&a?.canTrade&&engine.flat(a)&&a.availableMargin>0),
       canStop:!restarting&&['live','starting'].includes(live),canRestartProject:!!onRestart&&!restarting,canChangeControls:feedsReady&&!restarting,
       canSetHours:false,canSetEntryPriceWeight:false,gapThreshold:feeds.state.thresholdBps,entryPriceWeight:null,researchUpload:null,
-      entrySchedule:{active:true,alwaysActive:true,timeZone:'Asia/Tokyo'},accountHealthy:!!healthy,accountError:engine.state.accountError};
+      entrySchedule:{active:true,alwaysActive:true,timeZone:'Asia/Tokyo'},accountHealthy:!!healthy,accountError:engine.state.accountError,rate:client.rate??null};
   }
   async function restart(project){const resume=engine.state.status==='live';restarting=true;
-    try{await engine.stop();if(engine.state.status==='halted')throw Error('Review the unresolved Aster trade before restarting');
+    try{await engine.stop();if(!project&&engine.state.status==='halted')throw Error('Review the unresolved Aster trade before restarting');
       if(project)await onRestart(resume);else if(resume)await engine.start();
     }catch(error){engine.state.lastReason=error.message;}finally{restarting=false;}}
   const server=createServer(async(req,res)=>{
@@ -65,11 +65,11 @@ export async function createAsterDashboard({port=8798,directory=join(root,'journ
         positions:engine.state.account?.positions.length??null,paper:feeds.state,error:engine.state.accountError??feedError});
       if(req.method==='GET'&&path==='/api/snapshot'){
         const history=await readJournal(join(accountDirectory(),'live-orders.jsonl'));
-        const orders=bitbaseJournal(history.events,{venue:'Aster',entryLabel:'Market entry prepared'});
+        const orders=bitbaseJournal(history.events,{venue:'Aster',entryLabel:'IOC limit entry prepared'});
         const a=engine.state.account;
         const data=executionSnapshot({venue:'Aster',session:'aster-'+(store.value?.signer??'monitor'),orders,candidates,symbols:feeds.state.symbols,
           paper:{...feeds.state,lastBitbaseBookAt:feeds.state.lastAsterBookAt},live:engine.state,account:a?{...a,observedAt:a.at}:null});
-        Object.assign(data.sessions[0],{moveBps:feeds.state.thresholdBps,minGapBps:0,sides:['buy','sell'],signalConfirmations:1,marketEntry:true});return json(200,data);
+        Object.assign(data.sessions[0],{moveBps:feeds.state.thresholdBps,minGapBps:0,sides:['buy','sell'],signalConfirmations:1,marketEntry:false,iocEntry:true});return json(200,data);
       }
       if(req.method==='GET'&&path.startsWith('/api/price-window/')){const id=path.slice('/api/price-window/'.length);if(!/^[a-f0-9-]{36}$/i.test(id))return res.writeHead(404).end();
         try{return json(200,JSON.parse(await readFile(join(directory,'price-windows',id+'.json'),'utf8')))}catch{return res.writeHead(404).end()}}

@@ -6,7 +6,7 @@ export class AsterError extends Error {
   constructor(message,{code=null,unknown=false,httpStatus=null}={}) { super(message);this.code=code;this.unknown=unknown;this.httpStatus=httpStatus; }
 }
 export class AsterClient {
-  constructor({agent=()=>null,fetcher=fetch,now=Date.now}={}) { this.agent=agent;this.fetcher=fetcher;this.now=now;this.nonce=0n; }
+  constructor({agent=()=>null,fetcher=fetch,now=Date.now}={}) { this.agent=agent;this.fetcher=fetcher;this.now=now;this.nonce=0n;this.accountWork=null;this.accountCache=null;this.modeCache=null;this.rate={usedWeight:null,retryAt:0}; }
   async request(method,path,params={},signed=false) {
     if (!/^\/fapi\/v3\/[a-zA-Z/]+$/.test(path)) throw Error('Unsupported Aster endpoint');
     const query=new URLSearchParams();
@@ -25,6 +25,8 @@ export class AsterClient {
     try { response=await this.fetcher(url,{method,headers:{'Content-Type':'application/x-www-form-urlencoded'},
       ...(!reading?{body:query.toString()}:{}),signal:AbortSignal.timeout(8000)}); }
     catch { throw new AsterError('Aster network request failed',{unknown:!reading}); }
+    const weightHeader=response.headers?.get('x-mbx-used-weight-1m')??response.headers?.get('x-mbx-used-weight');const used=weightHeader===null||weightHeader===undefined?NaN:Number(weightHeader);if(Number.isFinite(used))this.rate.usedWeight=used;
+    if(response.status===429||response.status===418)this.rate.retryAt=this.now()+Math.max(60000,Number(response.headers?.get('retry-after')??60)*1000);
     let data;try{data=await response.json();}catch{throw new AsterError('Invalid Aster response',{unknown:!reading,httpStatus:response.status});}
     if(!response.ok||typeof data.code==='number'&&data.code<0){
       throw new AsterError('Aster '+(data.code??response.status)+': '+(data.msg??'Request failed'),
@@ -34,15 +36,23 @@ export class AsterClient {
   }
   public(path,params){return this.request('GET',path,params);}
   private(method,path,params){return this.request(method,path,params,true);}
-  async account(){
-    const [account,orders,mode]=await Promise.all([this.private('GET','/fapi/v3/account'),this.private('GET','/fapi/v3/openOrders'),this.private('GET','/fapi/v3/positionSide/dual')]);
+  async account({fresh=false}={}){
+    const owner=this.agent();const key=String(owner?.signer??'')+':'+String(owner?.user??'');
+    if(this.accountOwner!==key){this.accountOwner=key;this.accountCache=null;this.modeCache=null;}
+    if(this.accountWork){const data=await this.accountWork;if(!fresh)return data;}
+    if(!fresh&&this.accountCache&&this.now()-this.accountCache.observedAt<4500)return this.accountCache;
+    if(this.now()<this.rate.retryAt)throw new AsterError('Aster rate-limit cooldown; new entries paused',{code:-1003});
+    this.accountWork=this.readAccount();try{this.accountCache=await this.accountWork;return this.accountCache;}finally{this.accountWork=null;}
+  }
+  async readAccount(){
+    const [account,orders,mode]=await Promise.all([this.private('GET','/fapi/v3/account'),this.private('GET','/fapi/v3/openOrders'),this.modeCache&&this.now()-this.modeCache.at<60000?Promise.resolve(this.modeCache.value):this.private('GET','/fapi/v3/positionSide/dual').then(value=>{this.modeCache={value,at:this.now()};return value;})]);
     if(!Array.isArray(account.assets)||!Array.isArray(account.positions)||!Array.isArray(orders)||typeof mode.dualSidePosition!=='boolean')throw Error('Incomplete Aster account response');
     const asset=account.assets.find(a=>a.asset==='USDT'),available=Number(asset?.availableBalance);
     if(!Number.isFinite(available)||available<0)throw Error('Aster available USDT balance is unavailable');
     const positions=account.positions.filter(p=>Number(p.positionAmt)!==0);
     if(positions.some(p=>!Number.isFinite(Number(p.positionAmt))))throw Error('Invalid Aster positions');
     return {availableMargin:available,walletBalance:Number(asset.walletBalance),positions,openOrders:orders,hedge:mode.dualSidePosition,
-      canTrade:account.canTrade===true,observedAt:Date.now(),accountUid:this.agent()?.user??this.agent()?.signer};
+      canTrade:account.canTrade===true,observedAt:this.now(),accountUid:this.agent()?.user??this.agent()?.signer};
   }
   async prepare(symbol,desired=50){
     const [data,fee]=await Promise.all([this.private('GET','/fapi/v3/leverageBrackets',{symbol}),this.private('GET','/fapi/v3/commissionRate',{symbol})]);

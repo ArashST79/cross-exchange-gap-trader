@@ -15,3 +15,13 @@ export function sizeMarket({balance,price,rules,prepared}){
   if(!(q>=rules.minQty)||q*price<rules.minNotional||q*price/prepared.leverage+q*price*prepared.takerFee>balance*0.9+1e-9)return null;
   return {quantity,notional:q*price,margin:q*price/prepared.leverage};
 }
+
+export function limitRules(symbol){const copy={...symbol,filters:symbol.filters.filter(f=>f.filterType!=='MARKET_LOT_SIZE')};return marketRules(copy);}
+export function iocPrice(symbol,side,quote,weight=0.4){
+ const filter=symbol.filters.find(f=>f.filterType==='PRICE_FILTER');if(!(Number(filter?.tickSize)>0))throw Error('Aster price tick unavailable');
+ const touch=Number(side==='buy'?quote.aster.ask:quote.aster.bid),reference=Number(side==='buy'?quote.binance.bid:quote.binance.ask);
+ if(![touch,reference].every(x=>Number.isFinite(x)&&x>0))throw Error('Invalid IOC reference price');
+ const raw=touch+(reference-touch)*weight,price=side==='buy'?floorQuantity(raw,filter.tickSize):ceilQuantity(raw,filter.tickSize);
+ if(!(Number(price)>0)||Number(filter.minPrice)>Number(price)||(Number(filter.maxPrice)>0&&Number(price)>Number(filter.maxPrice)))throw Error('IOC price outside venue limits');
+ return price;
+}
