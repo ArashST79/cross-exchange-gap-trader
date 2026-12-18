@@ -54,10 +54,9 @@ export async function lbankAccountPage({ operation = 'identity', params = {}, id
     try {
       let data;
       if (operation === 'catalog') {
-        const response = await fetch('https://uuapi.rerrkvifj.com/cfd/instrment/v1/instrumentConfig?productGroup=SwapU');
-        const reply = await response.json();
-        if (!response.ok || Number(reply.code) !== 200) return { ok: false, code: Number(reply.code) || null };
-        data = reply.data;
+        bridge.catalog ??= bridge.load(229214).createService({ urlMode: 'uuapi' });
+        data = await bridge.catalog.Get('/cfd/instrment/v1/instrumentConfig',
+          { params: { productGroup: 'SwapU' }, retry: 0 });
       } else if (operation === 'rules') {
         data = await bridge.load(811618).getCfdInstrmentV1TradeRuleDetail(params, { retry: 0 });
       } else if (operation === 'tiers') {

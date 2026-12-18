@@ -25,7 +25,7 @@ export async function createLbankAccountTransport({ library, legacyTransport, ..
       const client = async (operation, params = {}) => {
         const started = performance.now();
         const result = await lib.accountPageRequest({ operation, params, id: randomUUID(), pinnedUid: identity.uid });
-        if (!result?.ok && !result?.code) throw Error('lbank_v3_request_outcome_unknown');
+        if (!result?.ok && !result?.code) throw Error('lbank_v3_request_outcome_unknown:' + operation);
         return { status: 200, code: result.ok ? 200 : result.code, data: result.data,
           timing: { node_total_ms: performance.now() - started, page_total_ms: result.elapsedMs,
             fetch_started_wall_ms: result.sentAt } };
