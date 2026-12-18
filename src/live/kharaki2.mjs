@@ -5,6 +5,10 @@ import { tierCap } from './lbank-kharaki-settings.mjs';
 
 export const feeSymbols = ['TRXUSDT', 'SOLUSDT', 'BTCUSDT', 'ETHUSDT'];
 export const feeLeverage = 50;
+export function kharaki2RunPolicy(env) {
+  const gapOnly = env.LBANK_PRESET === 'kharaki2' && env.LBANK_KHARAKI2_GAP_ONLY === '1';
+  return { gapOnly, profitTargetUsdt: gapOnly ? 0 : Number(env.LBANK_PROFIT_TARGET_USDT ?? 0) };
+}
 export function drawFeeSymbol(draw = randomInt(6)) {
   return draw < 3 ? feeSymbols[0] : feeSymbols[draw - 2];
 }
@@ -33,7 +37,7 @@ export function nextPhase(phase, base, balance) {
   return phase;
 }
 
-export async function openKharaki2(file, publish = () => {}) {
+export async function openKharaki2(file, publish = () => {}, { gapOnly = false } = {}) {
   let state;
   try { state = JSON.parse(await readFile(file, 'utf8')); }
   catch (error) {
@@ -41,13 +45,13 @@ export async function openKharaki2(file, publish = () => {}) {
     state = { base: null, phase: 'fee', nextAt: 0, restore: null, blocked: false };
   }
   if (!(state.base === null || (Number.isFinite(state.base) && state.base > 0)) ||
-      !['fee', 'gap'].includes(state.phase) || (state.phase === 'gap' && !state.base) ||
+      !['fee', 'gap'].includes(state.phase) || (state.phase === 'gap' && !state.base && !gapOnly) ||
       !Number.isSafeInteger(state.nextAt) || state.nextAt < 0 || typeof state.blocked !== 'boolean' ||
       !(state.restore === null || feeSymbols.includes(state.restore))) throw Error('invalid_kharaki2_state');
   let failed = false, saving = 0, writes = Promise.resolve();
   function snapshot() {
-    return { ...state, blocked: state.blocked || failed, saving: saving > 0, storageError: failed,
-      target: state.base === null ? null : state.phase === 'fee' ? state.base / 2 : state.base };
+    return { ...state, gapOnly, blocked: state.blocked || failed, saving: saving > 0, storageError: failed,
+      target: gapOnly || state.base === null ? null : state.phase === 'fee' ? state.base / 2 : state.base };
   }
   function update(changes) {
     const next = { ...state, ...changes };
@@ -59,17 +63,20 @@ export async function openKharaki2(file, publish = () => {}) {
     }).finally(() => { saving--; publish(snapshot()); });
     return writes;
   }
-  publish(snapshot());
+  // Migrate a saved fee cycle without dropping a pending 20x restoration or a
+  // recorded exchange restriction. Gap-only has no balance-driven transitions.
+  if (gapOnly && state.phase !== 'gap') await update({ phase: 'gap' });
+  else publish(snapshot());
   return {
     snapshot,
     observe(balance) {
       if (!Number.isFinite(balance) || balance <= 0 || failed || state.blocked) return writes;
       const base = state.base ?? balance;
-      const phase = nextPhase(state.phase, base, balance);
+      const phase = gapOnly ? 'gap' : nextPhase(state.phase, base, balance);
       return base === state.base && phase === state.phase ? writes : update({ base, phase });
     },
     canGap: () => !failed && !saving && !state.blocked && !state.restore && state.phase === 'gap',
-    canFee: (symbol = null, now = Date.now()) => !failed && !saving && !state.blocked && state.base > 0 &&
+    canFee: (symbol = null, now = Date.now()) => !gapOnly && !failed && !saving && !state.blocked && state.base > 0 &&
       state.phase === 'fee' && state.restore === symbol && now >= state.nextAt,
     restoreAfter: symbol => update({ restore: symbol }),
     restored: () => update({ restore: null }),

@@ -871,12 +871,15 @@ async function refreshLbankRunner() {
       $('kharaki2Summary').hidden = !loop;
       if (loop) {
         const s = state.kharaki2;
+        const gapOnly = s?.gapOnly ?? state.kharaki2GapOnly;
         const label = s?.storageError ? 'Entries paused · state unavailable' :
           s?.blocked ? 'Entries paused · risk control 20003' :
+          gapOnly && s?.restore ? 'Restoring 20× before gap trading · ' + s.restore :
+          gapOnly ? 'Gap only · 20× · 1–2 sec · Fee Mode off · No balance target' :
           !s?.base ? 'Starts in Fee Mode at the first verified balance' :
           s.restore ? 'Fee trade or 20× restoration in progress · ' + s.restore :
           s.phase === 'fee' ? 'Fee Mode · 50× · 70–90% margin · 3–5 min' : 'Gap trading · 20× · 1–2 sec';
-        const threshold = s?.base ? ' · Initial ' + s.base + ' USDT · Switch at ' +
+        const threshold = !gapOnly && s?.base ? ' · Initial ' + s.base + ' USDT · Switch at ' +
           (s.phase === 'fee' ? '≤ ' : '≥ ') + s.target + ' USDT' : '';
         set('kharaki2State', label + threshold);
       }

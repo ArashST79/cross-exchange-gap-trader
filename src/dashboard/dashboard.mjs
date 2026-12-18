@@ -33,6 +33,7 @@ let dailyEntrySchedule = await readEntrySchedule(dailySchedulePath);
 let savingEntryOverride = false;
 let savingEntryPriceWeight = false;
 const kharaki2 = process.env.LBANK_PRESET === 'kharaki2';
+const kharaki2GapOnly = kharaki2 && process.env.LBANK_KHARAKI2_GAP_ONLY === '1';
 const kharaki = kharaki2 || process.env.LBANK_PRESET === 'kharaki';
 const runnerConfigured = process.env.DASHBOARD_ALLOW_LBANK_START === '1' &&
   Boolean(process.env.LBANK_WEB_SIGNING_KEY_B64);
@@ -306,6 +307,7 @@ const server = createServer(async (req, res) => {
       researchUpload: await readFile(join(runtimeDirectory, 'research-upload/status.json'), 'utf8').then(JSON.parse).catch(() => null),
       preset: kharaki2 ? 'Kharaki2' : kharaki ? 'Kharaki' : null,
       kharaki2: kharaki2 ? loopState : null,
+      kharaki2GapOnly,
       canSetHours: runnerConfigured && !kharaki,
       entrySchedule: kharaki ? { active:true, alwaysActive:true, nextAt:null } : entryScheduleStatus(Date.now(), entryOverride, dailyEntrySchedule),
       experimentProfile,

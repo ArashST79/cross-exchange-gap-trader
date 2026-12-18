@@ -1,15 +1,67 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, unlink, rmdir } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Strategy } from '../strategy.mjs';
 import { LbankFuturesBroker } from './lbank-broker.mjs';
-import { drawFeeSymbol, feeQuantity, openKharaki2, prepareFeeLeverage } from './kharaki2.mjs';
+import { drawFeeSymbol, feeQuantity, kharaki2RunPolicy, openKharaki2, prepareFeeLeverage } from './kharaki2.mjs';
 
 const rules = { volumeTick: 0.01, minVolume: 0.01, minNotional: 1, maxVolume: 10000,
   priceTick: 0.01, contractMultiplier: 1, riskLimit: 20000 };
 const row = { rules, tiers: [{ leverage: 50, cap: 15000 }], long: 50, short: 50, max: 100 };
+
+test('gap-only ignores a configured profit target only for the opted-in Kharaki2 instance', () => {
+  const env = { LBANK_PRESET: 'kharaki2', LBANK_KHARAKI2_GAP_ONLY: '1', LBANK_PROFIT_TARGET_USDT: '100' };
+  assert.deepEqual(kharaki2RunPolicy(env), { gapOnly: true, profitTargetUsdt: 0 });
+  assert.deepEqual(kharaki2RunPolicy({ ...env, LBANK_KHARAKI2_GAP_ONLY: '0' }),
+    { gapOnly: false, profitTargetUsdt: 100 });
+  assert.deepEqual(kharaki2RunPolicy({ ...env, LBANK_PRESET: 'default' }),
+    { gapOnly: false, profitTargetUsdt: 100 });
+});
+
+test('gap-only never enables a fee order or target after balance changes and restarts', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'kharaki2-gap-'));
+  const file = join(dir, 'state.json');
+  t.after(async () => { await unlink(file); await rmdir(dir); });
+  let loop = await openKharaki2(file, () => {}, { gapOnly: true });
+  assert.equal(loop.snapshot().base, null);
+  // A restart before the first wallet read also remains valid.
+  loop = await openKharaki2(file, () => {}, { gapOnly: true });
+  for (const balance of [100, 49, 100, 1000, 1, 100000]) {
+    await loop.observe(balance);
+    loop = await openKharaki2(file, () => {}, { gapOnly: true });
+    assert.equal(loop.snapshot().phase, 'gap');
+    assert.equal(loop.snapshot().target, null);
+    assert.equal(loop.snapshot().base, 100);
+    assert.equal(loop.canGap(), true);
+    for (const symbol of [null, ...feeSymbolsForTest]) assert.equal(loop.canFee(symbol), false);
+  }
+});
+
+const feeSymbolsForTest = ['TRXUSDT', 'SOLUSDT', 'BTCUSDT', 'ETHUSDT'];
+test('gap-only migrates saved fee state and preserves unfinished restoration and exchange restriction', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'kharaki2-migrate-'));
+  const file = join(dir, 'state.json');
+  t.after(async () => { await unlink(file); await rmdir(dir); });
+  await writeFile(file, JSON.stringify({ base: 100, phase: 'fee', nextAt: 123456,
+    restore: 'TRXUSDT', blocked: false }));
+  let loop = await openKharaki2(file, () => {}, { gapOnly: true });
+  assert.equal(loop.canGap(), false);
+  assert.equal(loop.canFee('TRXUSDT', 999999), false);
+  assert.equal(loop.snapshot().nextAt, 123456);
+  assert.equal(loop.snapshot().restore, 'TRXUSDT');
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).phase, 'gap');
+  await loop.restored();
+  assert.equal(loop.canGap(), true);
+  await loop.block();
+  loop = await openKharaki2(file, () => {}, { gapOnly: true });
+  await loop.observe(1000);
+  assert.equal(loop.snapshot().blocked, true);
+  assert.equal(loop.canGap(), false);
+  assert.equal(loop.canFee(), false);
+  assert.equal(loop.snapshot().target, null);
+});
 
 test('50% TRX and one sixth per remaining symbol, sizing and venue ceilings', () => {
   assert.deepEqual([0,1,2,3,4,5].map(drawFeeSymbol),

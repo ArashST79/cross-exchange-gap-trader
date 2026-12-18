@@ -8,7 +8,11 @@ The live gap runners evaluate the first qualifying Binance move and send a price
 
 ## LBank Kharaki2
 
-Set `LBANK_PRESET=kharaki2` in the bot’s local `.env` and restart the project. Check the dashboard for **Kharaki2** before starting. This opt-in preset uses a signed-in Classic futures account. Existing presets keep their own behavior.
+Set `LBANK_PRESET=kharaki2` in the bot’s local `.env` and restart the project. Check the dashboard for **Kharaki2** before starting. This opt-in preset uses the signed-in V2 or V3 futures account. Existing presets keep their own behavior.
+
+For continuous **gap-only Kharaki2**, also set `LBANK_KHARAKI2_GAP_ONLY=1`. The dashboard shows **Gap only · Fee Mode off · No balance target**. This setting disables all new fee entries, all balance-driven phase switches, and `LBANK_PROFIT_TARGET_USDT` for this preset. Gap entries keep their existing sizing, 20× leverage, 1–2 second exits and pair-loss rules. Saved history is retained; a pending leverage restoration is completed before gap entries resume. Stop the runner while flat, save the setting, then use **Restart project** to load it before starting again.
+
+Without the gap-only setting, the original cycle below remains available:
 
 The first positive, verified available USDT balance while flat becomes the fixed starting balance. The dashboard shows the phase, starting balance and next threshold.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { openKharaki2, drawFeeSymbol, feeSymbols, feeLeverage, feeQuantity, prepareFeeLeverage } from './live/kharaki2.mjs';
+import { openKharaki2, kharaki2RunPolicy, drawFeeSymbol, feeSymbols, feeLeverage, feeQuantity, prepareFeeLeverage } from './live/kharaki2.mjs';
 import { KHARAKI } from './live/lbank-kharaki.mjs';
 import { createHash } from 'node:crypto';
 import { openPairLocks } from './live/pair-loss-locks.mjs';
@@ -63,6 +63,7 @@ process.env.CDP_HOST ??= '127.0.0.1';
 process.env.CDP_PORT ??= '18800';
 const kharaki2 = process.env.LBANK_PRESET === 'kharaki2';
 const kharaki = kharaki2 || process.env.LBANK_PRESET === 'kharaki';
+const { gapOnly: kharaki2GapOnly, profitTargetUsdt } = kharaki2RunPolicy(process.env);
 const { createLbankTransport } = await import('./live/lbank-transport.mjs');
 
 const maxSeconds = Number(process.argv[2] ?? 0); // 0 = no deadline
@@ -119,7 +120,7 @@ const authorization = {
 };
 
 if (kharaki) {
-  if (kharaki2) authorization.scope.feeSymbols = feeSymbols;
+  if (kharaki2 && !kharaki2GapOnly) authorization.scope.feeSymbols = feeSymbols;
   Object.assign(authorization.scope, { preset: KHARAKI.name, leveragePolicy: 'fixed', leverage: KHARAKI.leverage,
     maxOrderNotionalUsdt: Number.MAX_VALUE, maxBaseQuantity: Number.MAX_VALUE, maxTotalNotionalUsdt: Number.MAX_VALUE });
   authorization.exit = { holdMsMin: KHARAKI.minHoldMs, holdMsMax: KHARAKI.maxHoldMs };
@@ -146,7 +147,6 @@ let balance = null;
 // Profit-target drain: when the balance has grown this much above the session's
 // starting balance, block new entries and let the verified-flat drain path close
 // the run. 0 disables it. Never used to kill the process directly.
-const profitTargetUsdt = Number(process.env.LBANK_PROFIT_TARGET_USDT ?? 0);
 let startingBalance = null;
 let rotationPending = false;
 let majorEntryCycle;
@@ -404,7 +404,7 @@ try {
     const accountKey = createHash('sha256').update(originalAccount).digest('hex');
     if (kharaki2) {
       verifyLoopAccount = async () => originalAccount === await accountFingerprint();
-      loop = await openKharaki2('kharaki2-' + accountKey + '.json', publishLoop);
+      loop = await openKharaki2('kharaki2-' + accountKey + '.json', publishLoop, { gapOnly: kharaki2GapOnly });
       if (loop.snapshot().blocked) throw Error('kharaki2_risk_control_20003');
       const request = transport.request.bind(transport);
       transport.request = async options => {
@@ -456,7 +456,7 @@ try {
   let lastIdentityAt=0;
   const walletFresh=()=>balance>0 && Date.now()-lastMarginReadAt<=15000;
   function feeEntryAllowed(symbol) {
-    if (!loop?.canFee(symbol) || !feeSymbols.includes(symbol) || !checkingSchedule || !walletFresh() ||
+    if (kharaki2GapOnly || !loop?.canFee(symbol) || !feeSymbols.includes(symbol) || !checkingSchedule || !walletFresh() ||
         operatorDrain || changingControls || stop.signal.aborted || rotationPending || Date.now()-lastIdentityAt > 15000) return false;
     const row = settings.get(symbol);
     return row?.long === feeLeverage && row.short === feeLeverage;
