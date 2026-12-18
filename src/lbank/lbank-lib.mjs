@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { createSession } from "./session.mjs";
 import { NetworkTiming } from "./network-timing.mjs";
 import { createPageApi } from "./page-api.mjs";
+import { lbankAccountPage } from "./v3-page.mjs";
 
 const SECRET_B64 = process.env.LBANK_WEB_SIGNING_KEY_B64;
 
@@ -75,10 +76,13 @@ export function pagePrelude() {
 
 const networkTiming = new NetworkTiming();
 const pageApis = new WeakMap();
+const accountApis = new WeakMap();
 const session = createSession({onConnect: async c => {
   const { frameTree } = await c.send('Page.getFrameTree');
   pageApis.set(c, createPageApi(c, frameTree.frame.id,
     () => `(async () => { ${pagePrelude()} await prepareSigningKey(); return api; })()`));
+  accountApis.set(c, createPageApi(c, frameTree.frame.id,
+    () => `(operation, method, input) => (${lbankAccountPage.toString()})({operation, ...input})`));
   networkTiming.attach(c);
   await Promise.all([c.send('Page.enable'), c.send('Runtime.enable'), c.send('Network.enable')]);
 }});
@@ -91,6 +95,12 @@ export const closePage = () => session.close();
 export const takeNetworkTimings = () => networkTiming.drain();
 export const takeNetworkTiming = (path, method, since) => networkTiming.take(path, method, since);
 export async function withPage(fn) { return session.run(fn); }
+export async function accountPageRequest(input) {
+  return withPage(c => accountApis.get(c).request(input.operation ?? 'identity', null, input));
+}
+export async function disableLegacyNetworkTiming() {
+  await withPage(c => c.send('Network.disable'));
+}
 
 export async function pageRun(code) {
   return withPage(async (cdp) => {

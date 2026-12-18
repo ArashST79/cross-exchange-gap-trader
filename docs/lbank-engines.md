@@ -20,11 +20,19 @@ LBank assigns the engine to the account. To upgrade an existing V2 account or re
 
 ## V3 support in this release
 
-The [V3 transport](../src/live/lbank-new-engine-transport.mjs) translates broker operations for IOC entries, reduce-only market exits, cancellation, position and wallet reads, fills, and leverage verification. It expects an authenticated client supplied by its caller. The GitHub dashboard still starts the Classic transport. A fresh clone cannot start live V3 trading by changing an environment variable or clicking **Restart project**.
+Kharaki and Kharaki2 select V2 or V3 from the signed-in account at startup. V3 uses LBank's own authenticated website client in the dedicated Chrome session. No API key or copied login token is required. The existing thresholds, sizing, fee/gap phases, cooldowns and exits are unchanged.
 
-For a V3 account, leave the Classic runner stopped. This release includes the order mapping. The installed Chrome session client that sends the private web requests is outside this release.
+The V3 adapter translates IOC/limit/market orders, reduce-only exits, cancellation, wallet, positions, order/fill history, leverage and margin tiers. It handles the V3 price/leverage units and hedge position indexes. A verified leverage read prepares the instrument even when its leverage already matches. Account reads follow cursor pages; an incomplete read is never interpreted as an empty account. An uncertain submission is not automatically retried.
 
-To check the published adapter offline, run `node --test src/live/lbank-new-engine-transport.test.mjs` from the repository root. The test uses simulated exchange responses.
+Before starting, run `npm run lbank:engine-check` from the project root. It reads the engine, available USDT, positions, orders, history, and BTC/ETH/SOL/TRX settings. It does not place orders or change leverage. Then use the existing dashboard Start control. The installed website client/module names can change with LBank frontend deployments; a failed check reports an error rather than routing V3 orders to V2.
+
+Offline protocol and strategy regressions:
+
+```sh
+node --test src/lbank/v3-page.test.mjs src/live/lbank-account-transport.test.mjs src/live/lbank-new-engine-transport.test.mjs src/live/lbank-transport.test.mjs src/lbank/page-api.test.mjs src/live/lbank-kharaki.test.mjs src/live/kharaki2.test.mjs scripts/start.test.mjs
+```
+
+The general non-Kharaki runner and direct/session-file V2 transports retain their existing routing. This bridge supports V3 futures account mode 2, not Super/unified account mode 3.
 
 ### Check a V3 fill in Chrome
 

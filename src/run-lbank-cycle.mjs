@@ -336,7 +336,9 @@ async function tap(row) {
   }
 }
 
-const transport = await createLbankTransport(kharaki ? { sessionFile: null, directOrders: false, directH2: false } : {});
+const transport = kharaki
+  ? await (await import('./live/lbank-account-transport.mjs')).createLbankAccountTransport({ sessionFile: null, directOrders: false, directH2: false })
+  : await createLbankTransport();
 const marginRefreshIntervalMs = kharaki ? 10_000 : 30_000;
 let lastMarginReadAt = 0;
 async function refreshMargin(reason) {
@@ -394,17 +396,10 @@ let ruleRefresh;
 try {
   await transport.warm();
   console.error('live-multi: transport warm');
-  const readClassicAccount = kharaki ? (await import('./lbank/lbank-lib.mjs')).withPage : null;
-  const accountFingerprint = () => readClassicAccount(c => c.eval(`(() => {
-    const profile = JSON.parse(localStorage.getItem('userInfo') || '{}');
-    const root = JSON.parse(localStorage.getItem('persist:root') || '{}');
-    const uid = (root.state || root).userInfo?.openId || profile.openId;
-    if (profile.openId && String(profile.openId) !== String(uid)) return null;
-    return Number(profile.accountMode) === 1 && location.pathname.split('/').includes('futures')
-      && uid ? String(uid) : null;
-  })()`));
+  const accountFingerprint = () => transport.accountFingerprint();
+  console.error('live-multi: account engine ' + (transport.engine ?? 'V2'));
   const originalAccount = kharaki ? await accountFingerprint() : null;
-  if (kharaki && !originalAccount) throw Error('kharaki_requires_signed_in_classic_futures');
+  if (kharaki && !originalAccount) throw Error('kharaki_requires_signed_in_futures');
   if (kharaki) {
     const accountKey = createHash('sha256').update(originalAccount).digest('hex');
     if (kharaki2) {
