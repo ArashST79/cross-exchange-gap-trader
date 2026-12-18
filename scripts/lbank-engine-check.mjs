@@ -7,7 +7,7 @@ const transport = await createLbankAccountTransport({ sessionFile: null, directO
 try {
   await transport.warm();
   const symbols = process.argv.slice(2).length ? process.argv.slice(2) : ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'TRXUSDT'];
-  const broker = new LbankFuturesBroker({ transport, volumeMultiple: 1, venueSymbols: new Map(symbols.map(s => [s, s])) });
+  const broker = new LbankFuturesBroker({ transport, journal: async () => {}, volumeMultiple: 1, venueSymbols: new Map(symbols.map(s => [s, s])) });
   const settings = classicSettings(broker);
   const [balance, account] = await Promise.all([transport.marginBalance(), broker.account(symbols[0])]);
   if (!Number.isFinite(balance)) throw Error('balance_unavailable');
