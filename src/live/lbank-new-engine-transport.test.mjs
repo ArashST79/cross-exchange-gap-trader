@@ -68,7 +68,7 @@ test('V3 settings prime both hedge sides; 50x fee orders and partial position ac
       return { code: 200, data: {
         tiers: { list: [{ leverageMultiplierLimit: '100', riskLimit: '1000000' }] },
         positions: { perpetualPositions: body.queryPositionConfig
-          ? [1, 2].map(positionIdx => ({ symbol, positionIdx, positionMode: 3, leverage, userTag: '0' }))
+          ? [1, 2].map(positionIdx => ({ symbol, positionIdx, positionMode: 3, leverage, userTag: '' }))
           : [{ symbol, positionIdx: 2, side: 'SHORT', qty: '-0.01', leverage: '5000', entryPrice: '5000000000000', isIsolated: false }], cursor: '' },
         orders: { orders: [{ orderId: '1234', symbol, side: 'Sell', reduceOnly: true, orderQty: '0.05',
           cumulativeExecutedQty: '0.01', leavesQty: '0.04', averagePrice: '50000', orderStatus: 'PARTIALLY_FILLED' }] },

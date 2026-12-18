@@ -71,7 +71,7 @@ export function createLbankNewEngineTransport(legacy, { connect, publicRequest =
     const r = await client('positions', { category: 2, symbolId, queryPositionConfig: true });
     if (r.code !== 200) throw new Error('lbank_new_engine_position_config_failed');
     const rows = completeRows(r, 'perpetualPositions').filter(row => row.symbol === symbol &&
-      String(row.userTag ?? accountTag) === accountTag);
+      String(row.userTag || accountTag) === accountTag);
     const indexes = new Set(rows.map(row => Number(row.positionIdx)));
     const net = rows.length === 1 && indexes.has(0) && Number(rows[0].positionMode) === 0;
     const hedge = rows.length === 2 && indexes.has(1) && indexes.has(2) &&
